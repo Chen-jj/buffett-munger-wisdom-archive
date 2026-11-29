@@ -43,6 +43,7 @@ from transcription.domain.fusion import (
     ExcludedAsrWord,
     MoneyAmount,
     OfficialSentenceSpan,
+    asr_sentence_tail_anchors,
     equivalent_fusion_text,
     fusion_candidate_readings,
     fusion_candidate_text,
@@ -878,6 +879,7 @@ class TranscriptFusionService:
                 "chapters_sha256": chapters_sha256,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
+                "sentence_tail_punctuation": "asr-sentence-tail.v1",
                 "official_aligner": (
                     self.official_aligner.identity.to_dict()
                     if self.official_aligner is not None
@@ -958,6 +960,29 @@ class TranscriptFusionService:
             )
             raise
 
+        words = list(build.words)
+        for left_index, right_index in asr_sentence_tail_anchors(
+            build.words, aligned.artifact.words, official_tokens
+        ):
+            left, right = words[left_index], words[right_index]
+            words[left_index] = replace(left, text=left.text[:-1])
+            self._emit_mapping(
+                asset_id,
+                EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION,
+                EventSeverity.INFO,
+                words[left_index],
+                source_text=left.text,
+                result_text=words[left_index].text,
+                action="remove_early_official_period",
+                reason="retained ASR sentence tail and both sources share the next sentence start",
+                additional_related_ids={
+                    "tail_word_ids": ",".join(word.id for word in words[left_index + 1:right_index]),
+                    "right_timed_word_id": right.id,
+                    "right_asr_word_id": right.asr_word_ids[0],
+                    "right_official_word_id": right.official_token_ids[0],
+                },
+            )
+
         artifact = TranscriptFusionArtifact(
             audio_duration_ms=aligned.artifact.audio_duration_ms,
             aligned_asr_sha256=aligned_record.sha256,
@@ -973,7 +998,7 @@ class TranscriptFusionService:
             official_alignment_config=official_alignment_config,
             official_tokens=official_tokens,
             ignored_content=ignored_content,
-            words=build.words,
+            words=tuple(words),
             excluded_official=build.exclusions,
             local_validations=build.validations,
             cache_key=cache_key,

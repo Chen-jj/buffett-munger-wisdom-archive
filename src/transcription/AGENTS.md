@@ -1,5 +1,9 @@
 # transcription AGENTS.md
 
+2026-11-29：ADR-0019 在融合发布前协调 ASR 句尾补词的标点。当前融合身份为
+`monotonic-local-dp.v9`，句界仍使用 `sentence-boundary.v3`。两场完整句界回放及完整离线套件均通过，
+验收见 `docs/archive/tasks/NB-18-fusion-sentence-tail-punctuation.md`。
+
 2026-11-28：ADR-0017 已由子 agent 实现、负责人独立验收。句界为 `sentence-boundary.v3`，
 按最终融合标点处理；融合 `monotonic-local-dp.v8` 只补跨句组合的真实逐词时间发布。
 完整离线 3010 passed / 1 skipped / 6 deselected；CNBC 两场回放 28 个反例、4 个连续样例通过，
@@ -139,7 +143,7 @@
   双侧词汇锚点才可纳入，保留声学时间、ASR ID 和官网 token ID。保留官网拼写的撇号，
   不将普通动词 `sees` 当作该别名；无官网的 identity 路径不改写。清单已纳入融合缓存身份，
   不使 audio/VAD/ASR/alignment 失效。需重新切词或涉及官网编辑插注的疑似专名不自动猜测。
-- `monotonic-local-dp.v8` 按顺序对同一段里的差异配对。定位需要至少两个可靠声学匹配，且匹配
+- `monotonic-local-dp.v9` 按顺序对同一段里的差异配对。定位需要至少两个可靠声学匹配，且匹配
   的相对位置在局部窗口内唯一。相邻保留词的声学时间或音频端点限定差异，窗口上限 5 秒。
   句端可使用一侧同章段的定位证据。大段无可靠锚点冲突硬失败。
 - 官网连续增词按同一差异组发布，全部取得独立区间且对齐分均达到 `0.20` 可直接写入。完整
@@ -158,6 +162,10 @@
   不按字符或原 ASR 切点均分。ASR 来源按与候选区间的最大重叠、无重叠时最近区间唯一归属，
   归属必须保序；无 ASR 来源的候选词记录 `official_only`。如 `See's. And` 拆成独立两词，
   原 `a / season.` 两个 ID 归 `See's.`，`And` 使用候选自身声学时间。证据不足则保留组合并明确 warning。
+- 融合选词与词时完成后，可用相邻官网词与连续 ASR 词共同定位 ASR 句尾补词。官网左锚以有效
+  句号结束、ASR 同词词末无标点、已保留的补词仅在尾部有有效句号，且双边共享下一句首词时，
+  只去掉左锚融合词上的句号。逐词时间、来源、词序和补词句号照原样发布。判断依据是词与标点，
+  可靠换人及章节边界由句界恢复独立处理。
 - `transcript_fusion.json` v3 仅官网路径持久化，正文为 `words`，并记录官网词表、非口述内容、
   排除词、对齐验证和只含来源 ID 的 `official_sentence_spans`。`excluded_asr` 记录经验证移出的
   ASR ID、原词时间及原因。写入和复用都需按原顺序完整对账。没有 `chapters.json` 时返回

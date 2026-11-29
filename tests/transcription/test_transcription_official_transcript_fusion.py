@@ -11,6 +11,7 @@ import pytest
 from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId
 from archive_core.interfaces import (
+    BoundarySource,
     MatchType,
     StructuredTranscriptDTO,
     TextSource,
@@ -35,6 +36,7 @@ from transcription.application import (
     TranscriptionReport,
     TranscriptionReportAggregator,
     plan_transcript_fusion,
+    recover_sentences,
 )
 from transcription.domain import (
     AlignedAsrArtifact,
@@ -48,12 +50,18 @@ from transcription.domain import (
     OfficialAlignmentCandidate,
     OfficialAlignmentConfig,
     ProviderIdentity,
+    SentenceBoundaryPolicy,
     TranscriptFusionArtifact,
     build_official_tokens,
+    derive_effective_chapters,
+    document_section_boundaries,
     normalize_token,
     tokenize_surface_text,
 )
-from transcription.infrastructure import WhisperXOfficialTranscriptAligner
+from transcription.infrastructure import (
+    RuleBasedSentenceBoundaryDetector,
+    WhisperXOfficialTranscriptAligner,
+)
 from transcription.domain.fusion_acoustics import AcousticCandidateEvidence, AcousticWordEvidence
 
 
@@ -335,6 +343,129 @@ def _service(
         output_root=str(output_root),
     )
     return service, log, report
+
+
+@pytest.mark.parametrize("boundary", ("paragraph", "chapter", "speaker"))
+def test_asr_sentence_tail_moves_only_official_period(
+    tmp_path: Path, boundary: str
+) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(
+        store, tmp_path, ("They", "were", "long", "ago.", "But", "not", "today.")
+    )
+    first = TranscriptParagraphDTO("They were.", speaker_label="Warren Buffett")
+    second = TranscriptParagraphDTO(
+        "But not today.",
+        speaker_label="Charlie Munger" if boundary == "speaker" else "Warren Buffett",
+    )
+    if boundary == "chapter":
+        chapters = (
+            TranscriptChapterDTO(number=1, title="First", paragraphs=(first,)),
+            TranscriptChapterDTO(number=2, title="Second", paragraphs=(second,)),
+        )
+    else:
+        chapters = (TranscriptChapterDTO(number=1, title="One", paragraphs=(first, second)),)
+    official = _official_input(
+        store, tmp_path, StructuredTranscriptDTO(language="en", chapters=chapters)
+    )
+    service, log, _ = _service(store, tmp_path)
+
+    result = service.execute(aligned, official=official)
+
+    assert tuple(word.text for word in result.words) == (
+        "They", "were", "long", "ago.", "But", "not", "today.",
+    )
+    assert result.words[1].match_type is MatchType.NORMALIZED_EXACT
+    assert result.words[1].official_token_ids == ("ot2",)
+    assert result.artifact.official_tokens[1].text == "were."
+    assert [word.match_type for word in result.words[2:4]] == [MatchType.ASR_ONLY] * 2
+    for word, original in zip(result.words, aligned.artifact.words, strict=True):
+        assert word.asr_word_ids == (original.id,)
+        assert (word.start_ms, word.end_ms) == (original.start_ms, original.end_ms)
+    event, = [
+        event for event in log.events if event.code is EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION
+    ]
+    assert (event.source_text, event.result_text) == ("were.", "were")
+    assert event.related_ids == {
+        "timed_word_id": "w2",
+        "asr_word_ids": "aw2",
+        "official_word_ids": "ot2",
+        "tail_word_ids": "w3,w4",
+        "right_timed_word_id": "w5",
+        "right_asr_word_id": "aw5",
+        "right_official_word_id": "ot3",
+    }
+
+    policy = SentenceBoundaryPolicy()
+    detector_boundaries = RuleBasedSentenceBoundaryDetector().detect(
+        tuple(word.text for word in result.words), policy
+    )
+    chapter_plan = derive_effective_chapters(result.words, result.artifact.official_tokens)
+    recovered = recover_sentences(
+        result.words,
+        aligned.artifact.words,
+        result.artifact.official_tokens,
+        detector_boundaries,
+        policy,
+        chapter_plan,
+    )
+    assert [sentence.text for sentence in recovered.sentences] == [
+        "They were long ago.", "But not today.",
+    ]
+    if boundary == "chapter":
+        assert [change.preceding_word_id for change in document_section_boundaries(chapter_plan)] == ["w4"]
+    if boundary == "speaker":
+        assert recovered.sentences[0].boundary_source is BoundarySource.SPEAKER_CHANGE
+        assert recovered.sentences[1].speaker_label == "Charlie Munger"
+
+    cached = service.execute(aligned, official=official)
+    assert cached.cache_hit
+    assert cached.words == result.words
+
+
+def test_asr_sentence_tail_keeps_decimal_and_terminal_period(tmp_path: Path) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(
+        store, tmp_path, ("Round", "it", "to", "2.5.", "Then", "continue.")
+    )
+    official = _official_input(store, tmp_path, _transcript("Round it to. Then continue."))
+    service, _, _ = _service(store, tmp_path)
+
+    result = service.execute(aligned, official=official)
+
+    assert tuple(word.text for word in result.words) == (
+        "Round", "it", "to", "2.5.", "Then", "continue.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("official_text", "asr_text", "published"),
+    (
+        ("We agreed. Next steps.", "We agreed. Okay. Next steps.", "We agreed. Okay. Next steps."),
+        ("We agreed. Next steps.", "We agreed, again. Next steps.", "We agreed. again. Next steps."),
+        ("We agreed.", "We agreed again.", "We agreed. again."),
+        ("We agreed. Absolutely. Next steps.", "We agreed again. Next steps.", "We agreed. again. Next steps."),
+        ("We agreed. Next steps.", "We agreed early. Then we waited. Next steps.",
+         "We agreed. early. Then we waited. Next steps."),
+        ("We met Mr. Smith today.", "We met Mr John. Smith today.", "We met Mr. John. Smith today."),
+        ("Which group Well, taxes matter.", "Which group class? Well, taxes matter.",
+         "Which group class? Well, taxes matter."),
+    ),
+    ids=("asr-period", "asr-comma", "no-right-anchor", "nonadjacent-official",
+         "multiple-sentence-ends", "abbreviation", "asr-question"),
+)
+def test_asr_sentence_tail_preserves_punctuation_without_matching_evidence(
+    tmp_path: Path, official_text: str, asr_text: str, published: str,
+) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(store, tmp_path, tuple(asr_text.split()))
+    official = _official_input(store, tmp_path, _transcript(official_text))
+    service, log, _ = _service(store, tmp_path)
+
+    result = service.execute(aligned, official=official)
+
+    assert " ".join(word.text for word in result.words) == published
+    assert all(event.code is not EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION for event in log.events)
 
 
 def test_versioned_normalization_covers_required_equivalences() -> None:
@@ -1158,7 +1289,7 @@ def test_cross_sentence_substitution_publishes_real_token_times_and_unique_sourc
     assert " ".join(w.text for w in result.words) == "Easter is a big sales period for See's. And I don't know"
     result.artifact.validate_asr_coverage(aligned.artifact.words)
     assert TranscriptFusionArtifact.from_dict(result.artifact.to_dict()) == result.artifact
-    assert result.artifact.matching.version == "monotonic-local-dp.v8"
+    assert result.artifact.matching.version == "monotonic-local-dp.v9"
     assert service.execute(aligned, **options).cache_hit
 
 

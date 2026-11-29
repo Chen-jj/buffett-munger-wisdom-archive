@@ -1,6 +1,8 @@
 # 当前实施任务
 
-暂无活跃实施任务。[NB-17 融合标点权威性与句界恢复](../archive/tasks/NB-17-fused-punctuation-sentence-boundaries.md) 已由子 agent 实现并经负责人独立验收后归档。
+暂无活跃实施任务。[NB-18 融合句尾补词标点与两场句界回归](../archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) 已验收归档。
+
+[NB-17 融合标点权威性与句界恢复](../archive/tasks/NB-17-fused-punctuation-sentence-boundaries.md) 已由子 agent 实现并经负责人独立验收后归档。
 
 逐字稿融合的 [NB-15](../archive/tasks/NB-15-cnbc-timed-transcript-fusion.md) 和 [NB-16](../archive/tasks/NB-16-cnbc-fusion-official-priority.md) 已归档。后续复审入口在 [PROGRESS.md](../../PROGRESS.md)。
 

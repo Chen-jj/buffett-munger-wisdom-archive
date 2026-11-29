@@ -1,6 +1,8 @@
 # 当前 ADR
 
-暂无活跃 ADR。已实施的 [ADR-0017 修正句界恢复的标点与换人判定](../archive/decisions/0017-sentence-boundary-evidence.md) 已归档，保留固定输入、逐例验收及未核听限制。
+暂无活跃 ADR。[ADR-0019 融合时协调 ASR 句尾补词的标点](../archive/decisions/0019-fusion-asr-sentence-tail-punctuation.md) 已完成两场句界回归并归档。
+
+已实施的 [ADR-0017 修正句界恢复的标点与换人判定](../archive/decisions/0017-sentence-boundary-evidence.md) 已归档，保留固定输入、逐例验收及未核听限制。
 
 现行行为从已实施归档的 [ADR-0008](../archive/decisions/0008-local-orchestration-and-integration-tests.md) 开始。其余见 [归档索引](../archive/README.md)，未被替代的契约继续生效。
 

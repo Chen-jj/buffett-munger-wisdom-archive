@@ -26,12 +26,14 @@ from .alignment import (
     tokenize_surface_text,
 )
 from .audio_asr import ProviderIdentity, SourceTimeSpan
+from .sentences import SentenceBoundaryPolicy, is_sentence_terminal
 
 
 TRANSCRIPT_FUSION_SCHEMA_VERSION = "transcription.transcript-fusion.v3"
 
 _OFFICIAL_TOKEN_ID_RE = re.compile(r"^ot[1-9][0-9]*$")
 _ASR_WORD_ID_RE = re.compile(r"^aw[1-9][0-9]*$")
+_PLAIN_WORD_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
 _INLINE_STAGE_DIRECTION = re.compile(
     r"\((?:laughs|laughter|applause|cheers|inaudible|Buffett laughs)\)"
     r"|\[(?:laughs|laughter|applause|cheers|inaudible|Buffett laughs)\]", re.IGNORECASE
@@ -171,7 +173,7 @@ class NormalizationPolicy:
 
 @dataclass(frozen=True)
 class MatchingPolicy:
-    version: str = "monotonic-local-dp.v8"
+    version: str = "monotonic-local-dp.v9"
     anchor_ngram_size: int = 2
     max_local_window_words: int = 24
     max_unanchored_conflict_words: int = 4
@@ -897,6 +899,73 @@ def official_surface_text(tokens: Sequence[OfficialTranscriptToken]) -> str:
     if percent is not None:
         surface = surface.replace(body, percent[1], 1)
     return _CLOCK_GROUP.sub(r"\1:\2", surface)
+
+
+def asr_sentence_tail_anchors(
+    words: Sequence[TimedWordDTO],
+    aligned: Sequence[AlignedAsrWord],
+    official: Sequence[OfficialTranscriptToken],
+) -> tuple[tuple[int, int], ...]:
+    """Find shared anchors where retained ASR words extend an official sentence."""
+    asr_positions = {word.id: index for index, word in enumerate(aligned)}
+    official_positions = {token.id: index for index, token in enumerate(official)}
+    surfaces = tuple(word.text for word in words)
+    asr_surfaces = tuple(word.text for word in aligned)
+    official_surfaces = tuple(token.text for token in official)
+    policy = SentenceBoundaryPolicy()
+    anchors: list[tuple[int, int]] = []
+
+    for right_index, right in enumerate(words):
+        if (
+            right_index < 2
+            or right.match_type not in {MatchType.EXACT, MatchType.NORMALIZED_EXACT}
+            or words[right_index - 1].match_type is not MatchType.ASR_ONLY
+        ):
+            continue
+        first_extra = right_index - 1
+        while first_extra > 0 and words[first_extra - 1].match_type is MatchType.ASR_ONLY:
+            first_extra -= 1
+        if first_extra == 0:
+            continue
+        left_index = first_extra - 1
+        left = words[left_index]
+        if left.match_type is not MatchType.NORMALIZED_EXACT or not left.text.endswith("."):
+            continue
+
+        asr_left = asr_positions[left.asr_word_ids[0]]
+        asr_right = asr_positions[right.asr_word_ids[0]]
+        official_left = official_positions[left.official_token_ids[0]]
+        if (
+            official_positions[right.official_token_ids[0]] != official_left + 1
+            or tuple(word.asr_word_ids[0] for word in words[first_extra:right_index])
+            != tuple(word.id for word in aligned[asr_left + 1:asr_right])
+        ):
+            continue
+
+        left_asr_text = asr_surfaces[asr_left]
+        if (
+            not _PLAIN_WORD_RE.fullmatch(left_asr_text)
+            or left.text[:-1].casefold() != left_asr_text.casefold()
+            or not official_surfaces[official_left].endswith(".")
+            or not is_sentence_terminal(official_surfaces, official_left, policy)
+            or not is_sentence_terminal(surfaces, left_index, policy)
+        ):
+            continue
+
+        tail = surfaces[right_index - 1]
+        if (
+            not tail.endswith(".")
+            or tail != asr_surfaces[asr_right - 1]
+            or not is_sentence_terminal(surfaces, right_index - 1, policy)
+            or not is_sentence_terminal(asr_surfaces, asr_right - 1, policy)
+            or any(
+                is_sentence_terminal(asr_surfaces, index, policy)
+                for index in range(asr_left + 1, asr_right - 1)
+            )
+        ):
+            continue
+        anchors.append((left_index, right_index))
+    return tuple(anchors)
 
 
 def numeric_clock_equivalent(
