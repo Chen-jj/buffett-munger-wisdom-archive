@@ -28,7 +28,7 @@
 
 ADR-0017 已完成并归档。当前回归基线位于 `output/cnbc-2020-adr0017-20261128/run-accepted-2`，融合身份 `monotonic-local-dp.v8`，词数 15,504 / 20,400；句界身份 `sentence-boundary.v3`，句数 743 / 1,151。v8 保留用户确认的 v7 选稿裁决，仅将 E11 的跨句组合拆成有真实逐词时间的两个词条。原 v7 基线及全部旧产物保留。[实际输入与输出](output/cnbc-2020-adr0017-20261128/run-accepted-2/replay_receipt.json)
 
-ADR-0019 和 NB-18 已验收归档，目前没有活跃实施任务。最新融合和句界工件位于 `output/cnbc-2020-adr0019-20261129/run-accepted-2`。四处修复已核听，`Now,` 保留在下一句。Part 2 `required capital` 的文本回归通过，音频仍待核听。 [实际回放](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json)
+ADR-0019 至 ADR-0021 已验收归档，目前没有活跃实施任务。最新融合和句界工件位于 `output/cnbc-2020-adr0021-20261129/run-accepted-2`，Part 1 为 740 句，Part 2 为 1,147 句。`around?` 和 `yet?` 均并回各自问句，`No,` 的排除记录完整。Part 2 `required capital`、`yet?` 和 `around?` 的文本回归通过，未新增核听。 [ADR-0021](docs/archive/decisions/0021-fusion-question-tail-excluded-prefix.md) · [实际回放](output/cnbc-2020-adr0021-20261129/run-accepted-2/replay_receipt.json)
 
 负责人已逐项审查新增30个、取消7个断点：28个为ADR反例，另2个为可靠换人；7个取消点均为融合正文无句末时由官网补出的断点，按用户确认契约取消。所有既有有效融合句末断点保留，域名、姓名、章节、20ms句号、but Our连续、Greg接话及4个ASR-only回答前缀保住。典型例子已进入自包含离线测试。未核听全片，技术通过不扩展为整条管线出版质量通过。
 
@@ -48,6 +48,8 @@ NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开�
 
 - 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)
 - 2026-11-29：复用 `run-accepted-2` 两场逐字节一致的 `source_alignment.json`，以 `english-typed-cue-dp.v8` 在新目录离线生成 1,654 / 2,191 个英文块，752 / 1,402 条告警。正式清单及告警报告复验通过，原始工件哈希、mtime 和 inode 核对一致。转录完成回执由六份已验证缓存补齐，复用清单记录的 64 词融合窗口，零音频提取、ASR、词对齐、融合评分、句界检测或联网调用。完整离线 **3010 passed / 1 skipped / 6 deselected**。本轮语义审阅仅覆盖代表例的文字、词时间和帧间隔。5 个超时长块中，3 个含单个超过 7 秒的词，另 2 个被超过 7 秒的句法保护跨度锁住。 [运行回执](output/cnbc-2020-chunking-20261129-n5eizpb7/run_receipt.json) · [Part 1 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunking_report.json) · [Part 2 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part2/source_chunking_report.json)
+- 2026-11-29：NB-20 完整离线 **3040 passed / 1 skipped / 6 deselected**。使用已保存声学证据完整回放两场，较 v10 只移除 `subsidiaries` 后的断点，保留 `I think…` 的回答分界。缓存复用零新查询和阶段改写。 [验收记录](docs/archive/tasks/NB-20-question-tail-excluded-prefix.md)
+- 2026-11-29：NB-19 负责人完整离线 **3030 passed / 1 skipped / 6 deselected**。两场按保存声学返回重新发布融合并完整恢复句界。对比 v9 只消除 `support` 后的断点，保留问答分界。同进程、新进程复用零新查询和零阶段改写。 [验收](docs/archive/tasks/NB-19-fusion-question-tail-punctuation.md)
 - 2026-11-28：NB-17 负责人完整离线 **3010 passed / 1 skipped / 6 deselected**；第二轮两场实际回放32/32逐例通过。独立复核所有有效融合句末、来源身份、完整覆盖及原输入指纹；同进程/新进程复用零新评分与改写，回放零模型调用。首轮未知回答前缀误切已退回子agent修正并新增回归。[最终验收](output/cnbc-2020-adr0017-20261128/run-accepted-2/负责人验收.md)
 - 2026-11-28：仅修订 ADR-0017 的融合标点权威性、例子及验收条件，撤销按官网补切逗号和按官网续说合并融合句号的要求；文档一致性与链接核验通过。未改生产或测试代码，未重跑模型、句界或完整离线套件。
 - 2026-11-27：实际发布 v7 融合及当前句界，两场公共 DTO、词时间和来源保持、原工件指纹、融合与句界缓存零改写复用通过。复用记录评分并补算一个本地 CTC 窗口，无新 ASR、全片对齐或联网下载；未核听全片，本轮未修改生产或测试代码。[回执](output/cnbc-2020-adr0017-20261127/run-boundaries-v7-3/replay_receipt.json)

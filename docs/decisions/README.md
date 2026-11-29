@@ -1,6 +1,10 @@
 # 当前 ADR
 
-暂无活跃 ADR。[ADR-0019 融合时协调 ASR 句尾补词的标点](../archive/decisions/0019-fusion-asr-sentence-tail-punctuation.md) 已完成两场句界回归并归档。
+暂无活跃 ADR。[ADR-0021 用已排除的官网回答前缀确认问句右锚](../archive/decisions/0021-fusion-question-tail-excluded-prefix.md) 已验收归档。
+
+[ADR-0020 融合时协调 ASR 问句句尾补词](../archive/decisions/0020-fusion-question-tail-punctuation.md) 已验收归档。
+
+[ADR-0019 融合时协调 ASR 句尾补词的标点](../archive/decisions/0019-fusion-asr-sentence-tail-punctuation.md) 已完成两场句界回归并归档。
 
 已实施的 [ADR-0017 修正句界恢复的标点与换人判定](../archive/decisions/0017-sentence-boundary-evidence.md) 已归档，保留固定输入、逐例验收及未核听限制。
 

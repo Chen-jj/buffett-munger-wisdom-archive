@@ -42,6 +42,7 @@ from transcription.domain import (
     AlignedAsrArtifact,
     AlignedAsrWord,
     AlignmentTimingSource,
+    ExcludedOfficialTokens,
     ForcedAlignmentConfig,
     InterpolationPolicy,
     LocalValidationStatus,
@@ -58,6 +59,7 @@ from transcription.domain import (
     normalize_token,
     tokenize_surface_text,
 )
+from transcription.domain.fusion import asr_sentence_tail_edits
 from transcription.infrastructure import (
     RuleBasedSentenceBoundaryDetector,
     WhisperXOfficialTranscriptAligner,
@@ -439,6 +441,148 @@ def test_asr_sentence_tail_keeps_decimal_and_terminal_period(tmp_path: Path) -> 
 
 
 @pytest.mark.parametrize(
+    ("opening_quote", "official_close", "asr_close"),
+    (
+        ("", "", ""),
+        ('"', '"', ""),
+        ("“", "”", ""),
+        ('"', '"', '"'),
+        ("", "", '"'),
+    ),
+    ids=("plain", "straight-quote", "curly-quote", "deduplicate", "retained-asr-quote"),
+)
+def test_asr_question_tail_keeps_the_question_and_answer_separate(
+    tmp_path: Path, opening_quote: str, official_close: str, asr_close: str,
+) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(
+        store, tmp_path, (
+            "Why", "didn't", "we", "lend", f"yet?{asr_close}", "Well,", "nothing", "appeared.",
+        )
+    )
+    question = TranscriptParagraphDTO(
+        f"{opening_quote}Why didn't we lend?{official_close}", speaker_label="Questioner",
+    )
+    answer = TranscriptParagraphDTO("Well, nothing appeared.", speaker_label="Warren Buffett")
+    transcript = StructuredTranscriptDTO(language="en", chapters=(
+        TranscriptChapterDTO(number=1, title="Questions", paragraphs=(question, answer)),
+    ))
+    official = _official_input(store, tmp_path, transcript)
+    service, log, _ = _service(store, tmp_path)
+
+    result = service.execute(aligned, official=official)
+
+    final_tail = f"yet?{asr_close or official_close}"
+    assert [word.text for word in result.words[3:6]] == ["lend", final_tail, "Well,"]
+    for word, source in zip(result.words, aligned.artifact.words, strict=True):
+        assert word.asr_word_ids == (source.id,)
+        assert (word.start_ms, word.end_ms) == (source.start_ms, source.end_ms)
+    assert result.words[3].official_token_ids == ("ot4",)
+    assert result.words[4].official_token_ids == ()
+    assert result.artifact.official_tokens[3].text == f"lend?{official_close}"
+    event, = [
+        event for event in log.events if event.code is EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION
+    ]
+    assert (event.source_text, event.result_text) == (f"lend?{official_close}", "lend")
+    assert event.related_ids["tail_word_ids"] == "w5"
+    assert event.related_ids["right_timed_word_id"] == "w6"
+    if official_close and not asr_close:
+        assert event.details["tail_source_text"] == "yet?"
+        assert event.details["tail_result_text"] == final_tail
+
+    policy = SentenceBoundaryPolicy()
+    boundaries = RuleBasedSentenceBoundaryDetector().detect(
+        tuple(word.text for word in result.words), policy
+    )
+    recovered = recover_sentences(
+        result.words, aligned.artifact.words, result.artifact.official_tokens, boundaries, policy
+    )
+    assert [(sentence.text, sentence.speaker_label) for sentence in recovered.sentences] == [
+        (f"{opening_quote}Why didn't we lend {final_tail}", "Questioner"),
+        ("Well, nothing appeared.", "Warren Buffett"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("marker", "quote", "reply_prefix", "keep_question_tail"),
+    (("?", '"', "No,", True), ("?", '"', "No.", False), (".", "", "No,", False)),
+    ids=("excluded-answer-prefix", "excluded-sentence-end", "period-still-requires-adjacency"),
+)
+def test_question_tail_can_skip_a_confirmed_excluded_official_prefix(
+    tmp_path: Path, marker: str, quote: str, reply_prefix: str, keep_question_tail: bool,
+) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(
+        store, tmp_path, ("Do", "we", "keep", "subsidiaries", f"around{marker}", "I", "think", "so.")
+    )
+    question = TranscriptParagraphDTO(
+        f"{quote}Do we keep subsidiaries{marker}{quote}", speaker_label="Questioner",
+    )
+    answer = TranscriptParagraphDTO(f"{reply_prefix} I think so.", speaker_label="Warren Buffett")
+    official = _official_input(store, tmp_path, StructuredTranscriptDTO(language="en", chapters=(
+        TranscriptChapterDTO(number=1, title="Questions", paragraphs=(question, answer)),
+    )))
+    service, log, _ = _service(store, tmp_path, FakeOfficialAligner())
+
+    result = service.execute(aligned, official=official, official_alignment_config=_alignment_config())
+
+    exclusion, = result.artifact.excluded_official
+    assert exclusion.official_token_ids == ("ot5",)
+    assert (exclusion.left_anchor_id, exclusion.right_anchor_id) == ("aw4", "aw6")
+    assert "ot5" not in {token_id for word in result.words for token_id in word.official_token_ids}
+    events = [event for event in log.events if event.code is EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION]
+    local_text = tuple(word.text for word in result.words[3:6])
+    if keep_question_tail:
+        assert local_text == ("subsidiaries", 'around?"', "I")
+        event, = events
+        assert event.related_ids["excluded_official_word_ids"] == "ot5"
+        assert event.reason == "recorded exclusion links the question tail to the next shared answer word"
+        for word, source in zip(result.words, aligned.artifact.words, strict=True):
+            assert word.asr_word_ids == (source.id,)
+            assert (word.start_ms, word.end_ms) == (source.start_ms, source.end_ms)
+        policy = SentenceBoundaryPolicy()
+        boundaries = RuleBasedSentenceBoundaryDetector().detect(tuple(word.text for word in result.words), policy)
+        recovered = recover_sentences(
+            result.words, aligned.artifact.words, result.artifact.official_tokens, boundaries, policy
+        )
+        assert [(sentence.text, sentence.speaker_label) for sentence in recovered.sentences] == [
+            ('"Do we keep subsidiaries around?"', "Questioner"),
+            ("I think so.", "Warren Buffett"),
+        ]
+    else:
+        assert local_text == (f"subsidiaries{marker}{quote}", f"around{marker}", "I")
+        assert not events
+
+
+@pytest.mark.parametrize(
+    "records",
+    (
+        (),
+        ((("ot5", "ot6"), "aw3", "aw6"),),
+        ((("ot5", "ot6"), "aw4", "aw7"),),
+        ((("ot5", "ot6"), None, None),),
+        ((("ot5",), "aw4", "aw6"),),
+        ((("ot6", "ot5"), "aw4", "aw6"),),
+        ((("ot5",), "aw4", "aw6"), (("ot6",), "aw4", "aw6")),
+    ),
+    ids=("missing", "wrong-left", "wrong-right", "missing-anchors", "partial", "unordered", "split"),
+)
+def test_question_tail_requires_one_ordered_exclusion_with_exact_anchors(
+    tmp_path: Path, records: tuple[tuple[tuple[str, ...], str | None, str | None], ...],
+) -> None:
+    store = MemoryArtifactStore()
+    aligned = _aligned_input(
+        store, tmp_path, ("Do", "we", "keep", "subsidiaries", "around?", "I", "think", "so.")
+    )
+    official = _official_input(store, tmp_path, _transcript("Do we keep subsidiaries? No, actually, I think so."))
+    service, _, _ = _service(store, tmp_path)
+    result = service.execute(aligned, official=official)
+    assert tuple(word.text for word in result.words[3:6]) == ("subsidiaries?", "around?", "I")
+    exclusions = tuple(ExcludedOfficialTokens(ids, "not published", left, right) for ids, left, right in records)
+    assert not asr_sentence_tail_edits(result.words, aligned.artifact.words, result.artifact.official_tokens, exclusions)
+
+
+@pytest.mark.parametrize(
     ("official_text", "asr_text", "published"),
     (
         ("We agreed. Next steps.", "We agreed. Okay. Next steps.", "We agreed. Okay. Next steps."),
@@ -450,9 +594,15 @@ def test_asr_sentence_tail_keeps_decimal_and_terminal_period(tmp_path: Path) -> 
         ("We met Mr. Smith today.", "We met Mr John. Smith today.", "We met Mr. John. Smith today."),
         ("Which group Well, taxes matter.", "Which group class? Well, taxes matter.",
          "Which group class? Well, taxes matter."),
+        ("Did we lend? Well, no.", "Did we lend yet. Well, no.", "Did we lend? yet. Well, no."),
+        ("Did we lend. Well, no.", "Did we lend yet? Well, no.", "Did we lend. yet? Well, no."),
+        ('“Did we lend?” Well, no.', 'Did we lend yet?" Well, no.',
+         '“Did we lend?” yet?" Well, no.'),
+        ("Did we lend! Well, no.", "Did we lend yet! Well, no.", "Did we lend! yet! Well, no."),
     ),
     ids=("asr-period", "asr-comma", "no-right-anchor", "nonadjacent-official",
-         "multiple-sentence-ends", "abbreviation", "asr-question"),
+         "multiple-sentence-ends", "abbreviation", "asr-question", "mismatched-period",
+         "mismatched-question", "conflicting-quotes", "exclamation"),
 )
 def test_asr_sentence_tail_preserves_punctuation_without_matching_evidence(
     tmp_path: Path, official_text: str, asr_text: str, published: str,
@@ -1289,7 +1439,7 @@ def test_cross_sentence_substitution_publishes_real_token_times_and_unique_sourc
     assert " ".join(w.text for w in result.words) == "Easter is a big sales period for See's. And I don't know"
     result.artifact.validate_asr_coverage(aligned.artifact.words)
     assert TranscriptFusionArtifact.from_dict(result.artifact.to_dict()) == result.artifact
-    assert result.artifact.matching.version == "monotonic-local-dp.v9"
+    assert result.artifact.matching.version == "monotonic-local-dp.v11"
     assert service.execute(aligned, **options).cache_hit
 
 

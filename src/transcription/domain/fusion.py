@@ -34,6 +34,7 @@ TRANSCRIPT_FUSION_SCHEMA_VERSION = "transcription.transcript-fusion.v3"
 _OFFICIAL_TOKEN_ID_RE = re.compile(r"^ot[1-9][0-9]*$")
 _ASR_WORD_ID_RE = re.compile(r"^aw[1-9][0-9]*$")
 _PLAIN_WORD_RE = re.compile(r"[^\W_]+(?:['’-][^\W_]+)*")
+_CLOSING_QUOTES = "\"'”’"
 _INLINE_STAGE_DIRECTION = re.compile(
     r"\((?:laughs|laughter|applause|cheers|inaudible|Buffett laughs)\)"
     r"|\[(?:laughs|laughter|applause|cheers|inaudible|Buffett laughs)\]", re.IGNORECASE
@@ -173,7 +174,7 @@ class NormalizationPolicy:
 
 @dataclass(frozen=True)
 class MatchingPolicy:
-    version: str = "monotonic-local-dp.v9"
+    version: str = "monotonic-local-dp.v11"
     anchor_ngram_size: int = 2
     max_local_window_words: int = 24
     max_unanchored_conflict_words: int = 4
@@ -901,19 +902,33 @@ def official_surface_text(tokens: Sequence[OfficialTranscriptToken]) -> str:
     return _CLOCK_GROUP.sub(r"\1:\2", surface)
 
 
-def asr_sentence_tail_anchors(
+@dataclass(frozen=True)
+class AsrSentenceTailEdit:
+    left_index: int
+    right_index: int
+    left_text: str
+    tail_text: str
+    excluded_official_word_ids: tuple[str, ...]
+
+
+def asr_sentence_tail_edits(
     words: Sequence[TimedWordDTO],
     aligned: Sequence[AlignedAsrWord],
     official: Sequence[OfficialTranscriptToken],
-) -> tuple[tuple[int, int], ...]:
-    """Find shared anchors where retained ASR words extend an official sentence."""
+    excluded_official: Sequence[ExcludedOfficialTokens],
+) -> tuple[AsrSentenceTailEdit, ...]:
+    """Plan punctuation edits where retained ASR words extend an official sentence."""
     asr_positions = {word.id: index for index, word in enumerate(aligned)}
     official_positions = {token.id: index for index, token in enumerate(official)}
     surfaces = tuple(word.text for word in words)
     asr_surfaces = tuple(word.text for word in aligned)
     official_surfaces = tuple(token.text for token in official)
     policy = SentenceBoundaryPolicy()
-    anchors: list[tuple[int, int]] = []
+    exclusions_by_anchors = {
+        (row.left_anchor_id, row.right_anchor_id, row.official_token_ids)
+        for row in excluded_official
+    }
+    edits: list[AsrSentenceTailEdit] = []
 
     for right_index, right in enumerate(words):
         if (
@@ -929,32 +944,50 @@ def asr_sentence_tail_anchors(
             continue
         left_index = first_extra - 1
         left = words[left_index]
-        if left.match_type is not MatchType.NORMALIZED_EXACT or not left.text.endswith("."):
+        if left.match_type is not MatchType.NORMALIZED_EXACT:
+            continue
+        left_body = left.text.rstrip(_CLOSING_QUOTES)
+        marker = left_body[-1:]
+        if marker not in {".", "?"}:
             continue
 
         asr_left = asr_positions[left.asr_word_ids[0]]
         asr_right = asr_positions[right.asr_word_ids[0]]
         official_left = official_positions[left.official_token_ids[0]]
+        official_right = official_positions[right.official_token_ids[0]]
         if (
-            official_positions[right.official_token_ids[0]] != official_left + 1
+            official_right <= official_left
             or tuple(word.asr_word_ids[0] for word in words[first_extra:right_index])
             != tuple(word.id for word in aligned[asr_left + 1:asr_right])
         ):
             continue
+        excluded_ids = tuple(token.id for token in official[official_left + 1:official_right])
+        if excluded_ids and (
+            marker != "?"
+            or (left.asr_word_ids[0], right.asr_word_ids[0], excluded_ids) not in exclusions_by_anchors
+            or any(
+                is_sentence_terminal(official_surfaces, index, policy)
+                for index in range(official_left + 1, official_right)
+            )
+        ):
+            continue
 
         left_asr_text = asr_surfaces[asr_left]
+        official_text = official_surfaces[official_left]
+        official_body = official_text.rstrip(_CLOSING_QUOTES)
         if (
             not _PLAIN_WORD_RE.fullmatch(left_asr_text)
-            or left.text[:-1].casefold() != left_asr_text.casefold()
-            or not official_surfaces[official_left].endswith(".")
+            or left_body[:-1].casefold() != left_asr_text.casefold()
+            or not official_body.endswith(marker)
             or not is_sentence_terminal(official_surfaces, official_left, policy)
             or not is_sentence_terminal(surfaces, left_index, policy)
         ):
             continue
 
         tail = surfaces[right_index - 1]
+        tail_body = tail.rstrip(_CLOSING_QUOTES)
         if (
-            not tail.endswith(".")
+            not tail_body.endswith(marker)
             or tail != asr_surfaces[asr_right - 1]
             or not is_sentence_terminal(surfaces, right_index - 1, policy)
             or not is_sentence_terminal(asr_surfaces, asr_right - 1, policy)
@@ -964,8 +997,21 @@ def asr_sentence_tail_anchors(
             )
         ):
             continue
-        anchors.append((left_index, right_index))
-    return tuple(anchors)
+        left_quotes = left.text[len(left_body):]
+        tail_quotes = tail[len(tail_body):]
+        if marker == ".":
+            if left_quotes or tail_quotes or official_body != official_text:
+                continue
+        elif (
+            tail_body[:-1].endswith((".", "?", "!"))
+            or (left_quotes and tail_quotes and left_quotes != tail_quotes)
+        ):
+            continue
+        edits.append(AsrSentenceTailEdit(
+            left_index, right_index, left_body[:-1], tail_body + (tail_quotes or left_quotes),
+            excluded_ids,
+        ))
+    return tuple(edits)
 
 
 def numeric_clock_equivalent(

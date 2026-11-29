@@ -19,6 +19,8 @@
 - [NB-16 CNBC 官网优先融合裁决与回放](NB-16-cnbc-fusion-official-priority.md) 记录 v7 验收、完整金额修正和提交前回归。
 - [NB-17 融合标点权威性与句界恢复](NB-17-fused-punctuation-sentence-boundaries.md) 记录典型反例测试、首次退回修复、完整离线及两场句界/粒度回放验收。
 - [NB-18 融合句尾补词标点与两场句界回归](NB-18-fusion-sentence-tail-punctuation.md) 记录五处目标断点、完整离线结果和工件复用证据。
+- [NB-19 融合问句句尾标点与回归](NB-19-fusion-question-tail-punctuation.md) 记录问号、闭引号、两场完整重跑及复用证据。
+- [NB-20 问句右锚与已排除官网前缀](NB-20-question-tail-excluded-prefix.md) 记录 `around?` 修复和两场回放、缓存与离线验收。
 
 ## 渲染任务入口
 

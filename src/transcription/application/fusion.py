@@ -43,7 +43,7 @@ from transcription.domain.fusion import (
     ExcludedAsrWord,
     MoneyAmount,
     OfficialSentenceSpan,
-    asr_sentence_tail_anchors,
+    asr_sentence_tail_edits,
     equivalent_fusion_text,
     fusion_candidate_readings,
     fusion_candidate_text,
@@ -879,7 +879,7 @@ class TranscriptFusionService:
                 "chapters_sha256": chapters_sha256,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
-                "sentence_tail_punctuation": "asr-sentence-tail.v1",
+                "sentence_tail_punctuation": "asr-sentence-tail.v3",
                 "official_aligner": (
                     self.official_aligner.identity.to_dict()
                     if self.official_aligner is not None
@@ -961,11 +961,25 @@ class TranscriptFusionService:
             raise
 
         words = list(build.words)
-        for left_index, right_index in asr_sentence_tail_anchors(
-            build.words, aligned.artifact.words, official_tokens
+        for edit in asr_sentence_tail_edits(
+            build.words, aligned.artifact.words, official_tokens, build.exclusions
         ):
+            left_index, right_index = edit.left_index, edit.right_index
             left, right = words[left_index], words[right_index]
-            words[left_index] = replace(left, text=left.text[:-1])
+            tail = words[right_index - 1]
+            words[left_index] = replace(left, text=edit.left_text)
+            details = None
+            if tail.text != edit.tail_text:
+                words[right_index - 1] = replace(tail, text=edit.tail_text)
+                details = {"tail_source_text": tail.text, "tail_result_text": edit.tail_text}
+            related_ids = {
+                "tail_word_ids": ",".join(word.id for word in words[left_index + 1:right_index]),
+                "right_timed_word_id": right.id,
+                "right_asr_word_id": right.asr_word_ids[0],
+                "right_official_word_id": right.official_token_ids[0],
+            }
+            if edit.excluded_official_word_ids:
+                related_ids["excluded_official_word_ids"] = ",".join(edit.excluded_official_word_ids)
             self._emit_mapping(
                 asset_id,
                 EventCode.FUSION_SENTENCE_TAIL_PUNCTUATION,
@@ -973,14 +987,17 @@ class TranscriptFusionService:
                 words[left_index],
                 source_text=left.text,
                 result_text=words[left_index].text,
-                action="remove_early_official_period",
-                reason="retained ASR sentence tail and both sources share the next sentence start",
-                additional_related_ids={
-                    "tail_word_ids": ",".join(word.id for word in words[left_index + 1:right_index]),
-                    "right_timed_word_id": right.id,
-                    "right_asr_word_id": right.asr_word_ids[0],
-                    "right_official_word_id": right.official_token_ids[0],
-                },
+                action=(
+                    "remove_early_official_period" if left.text.endswith(".")
+                    else "remove_early_official_question_mark"
+                ),
+                reason=(
+                    "recorded exclusion links the question tail to the next shared answer word"
+                    if edit.excluded_official_word_ids
+                    else "retained ASR sentence tail and both sources share the next sentence start"
+                ),
+                additional_related_ids=related_ids,
+                details=details,
             )
 
         artifact = TranscriptFusionArtifact(
@@ -2037,6 +2054,7 @@ class TranscriptFusionService:
         action: str,
         reason: str,
         additional_related_ids: Mapping[str, str] | None = None,
+        details: Mapping[str, str] | None = None,
     ) -> None:
         related = {"timed_word_id": word.id}
         if word.asr_word_ids:
@@ -2055,6 +2073,7 @@ class TranscriptFusionService:
             result_text=result_text,
             start_ms=word.start_ms,
             end_ms=word.end_ms,
+            details=details,
         )
 
     def _validate_alignment(

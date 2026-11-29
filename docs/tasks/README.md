@@ -1,6 +1,10 @@
 # 当前实施任务
 
-暂无活跃实施任务。[NB-18 融合句尾补词标点与两场句界回归](../archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) 已验收归档。
+暂无活跃实施任务。[NB-20 问句右锚与已排除官网前缀](../archive/tasks/NB-20-question-tail-excluded-prefix.md) 已验收归档。
+
+[NB-19 融合问句句尾标点与回归](../archive/tasks/NB-19-fusion-question-tail-punctuation.md) 已验收归档。
+
+[NB-18 融合句尾补词标点与两场句界回归](../archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) 已验收归档。
 
 [NB-17 融合标点权威性与句界恢复](../archive/tasks/NB-17-fused-punctuation-sentence-boundaries.md) 已由子 agent 实现并经负责人独立验收后归档。
 
