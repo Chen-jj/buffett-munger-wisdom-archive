@@ -36,6 +36,14 @@ ADR-0019 和 NB-18 已验收归档，目前没有活跃实施任务。最新融�
 
 NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开发。用户复审 NB-12 诊断片时优先确认 c69 的跨屏错位和实际听看结果；要继续修正时，先确认范围与验收标准，再建新 ADR / 任务。当前不重跑昂贵阶段、不改权威稿或重置额度。
 
+### TODO
+
+- [ ] **翻译后处理支持省略犹豫起头的双语 cue。** 回归样例取自 CNBC 2020 Part 1 的 2026-11-29 英文分块回放。用户核听确认，两词都用于引出后一句，长停顿来自犹豫和组织语言。 [分块基线](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunks.json)
+  - `s173 / k373` 的 `So` 为 240 ms，停顿 2,361 ms 后进入下一章节的 `Let's move on …`。中文由「接下来谈谈……」表达转场。
+  - `s217 / k481` 的 `And` 为 260 ms，停顿 3,302 ms 后进入下一章节的 `One of the things, as I look back on that period …`。中文直接表达后一句的意思。
+  - 英文 chunking 和初译各自保留 `So` 和 `And` 的独立块，初译逐块出稿。双语后处理提示词允许模型结合上下文，显式标记只起犹豫填充作用的语气词或连词。两例在成品中均省略整条 cue，英文行和中文行都不上屏。下一句只表达其本身的意思，并在实际开口时上屏。有实质意义的因果、转折等关系应保留。 [Prime Video 字幕指南 §3.1](https://videocentral.amazon.com/support/delivery-specifications/prime-video-subtitling-guidelines?language=en_US)
+  - 实施时为双语后处理增加可追溯的省略记录及校验，区分显式省略和意外漏词。验收时用冻结样例核对两条 cue 均未进入成品、下一句译义和起始词锚完整、被省略的源词、词 ID 和词时间仍可追溯，并用有实际因果含义的 `so` 作对照。 [初译契约](docs/archive/decisions/0011-contextual-chunk-translation.md) · [双语后处理契约](docs/archive/decisions/0012-bilingual-translation-postprocessing.md)
+
 ## 最近验证
 
 - 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)
