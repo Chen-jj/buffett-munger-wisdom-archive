@@ -26,4 +26,11 @@
 - 两场组合回放使用经过校验的冻结输入和 ADR-0022 的已验收说话人标签。逐词检查 35,784 个 ASR 词和全部 24 个调整及邻词。两场只变更时间，融合正文、来源、句界和说话人信息一致。Part 1 为 740 句、1656 块，Part 2 为 1147 句、2190 块。`s439` 对应新块 `k782` 为 3.976 秒。 [逐词核对](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/word-review.json)
 - 经同进程和新进程复验，对齐、融合、句界及分块均零调用、零阶段写入。新进程复验显式禁止调用强制对齐和词边界修正。两场组合回放仅补算 5 个本地官网融合声学查询，联网次数为 0。 [组合回执](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/combined-replay-receipt.json) · [复用回执](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/new-process-reuse-receipt.json)
 - 原窗口全量重跑也通过管线和复用检查。该对照先于最终短窗门槛校准和说话人标签组合回放，发现重算模型时少量分数波动及 Part 2 一处原对齐起点相差 20 ms。用于下游的组合发布版取经校验的冻结原始对齐返回，再运行最终词边界修正。最终代码另用两场代表片段跑真实 WhisperX 对齐确认目标结果。 [Part 1 原窗口回执](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/native-part1-replay-receipt.json) · [Part 2 原窗口回执](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/native-part2-replay-receipt.json)
-- 核听覆盖上述五个定位片段。其余词使用工件和声学诊断核对。该轮验收限于声学词时间和下游工件，未进行全片核听、翻译或成片检查。 [Part 1 切句工件](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/part1-source-alignment.json) · [Part 2 切句工件](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/part2-source-alignment.json)
+- 首轮合入前的核听覆盖上述五个定位片段。其余词使用工件和声学诊断核对。该轮验收限于声学词时间和下游工件，未进行全片核听、翻译或成片检查。 [Part 1 切句工件](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/part1-source-alignment.json) · [Part 2 切句工件](../../../output/adr0024-acceptance-20261201-6ZN4Yz/combined-evidence/part2-source-alignment.json)
+
+## 独立核听后的词尾复核
+
+- 用户通过独立的 2 秒窗和精确切片确认全部 24 个首轮变动词，另确认 `slide,` 的 389 ms 和 `number` 的 271 ms 探针候选。实现以固定的锚词相对窗口重算，实测 `slide,` 为 390 ms（00:28:02.352–00:28:02.742），`number` 为 262 ms（01:24:29.735–01:24:29.997），词头相同，尾端相差 1 ms 及 9 ms。规则版本为 `word-boundary.tail-and-relocation.v2`。
+- 回归用例分别检查边界一致时收短、候选分歧时保留、左侧漏词时保留、右侧重复词时保留、右侧无独立证据时保留。完整离线套件 3061 通过、1 跳过、6 排除。
+- 两场使用同一冻结 WhisperX 首轮返回复跑词边界、融合、句界和英文分块。35,784 个 ASR 词中仅改变上述两个词尾，首轮 24 个已核听词逐毫秒一致。两场 canonical 正文、来源、说话人、句界及章节均一致。 [逐词复核](../../../output/adr0024-tail-follow-up-20261201/word-regression.json) · [回放回执](../../../output/adr0024-tail-follow-up-20261201/replay-receipt.json)
+- 修正后的源切句工件供下游继续使用。 [Part 1](../../../output/adr0024-tail-follow-up-20261201/part1-source-alignment.json) · [Part 2](../../../output/adr0024-tail-follow-up-20261201/part2-source-alignment.json)

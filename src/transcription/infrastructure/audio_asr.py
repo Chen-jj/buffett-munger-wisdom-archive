@@ -24,6 +24,7 @@ from transcription.application import AudioExtractionConfig
 from transcription.domain import (
     AlignedAsrWord,
     AlignmentCandidate,
+    AlignmentTimingSource,
     AsrConfig,
     ForcedAlignmentConfig,
     OfficialAlignmentCandidate,
@@ -528,6 +529,18 @@ class WhisperXForcedAligner:
                     reason=reason,
                     candidate_start_ms=word.start_ms, candidate_end_ms=word.end_ms,
                 ))
+        for (index, _), decision in zip(targets, decisions, strict=True):
+            if decision.accepted or adjusted[index] != words[index]:
+                continue
+            word = words[index]
+            tail = self._recover_word_end_before_pause(audio_path, segments[word.segment_id], words, index, decision, config)
+            if tail is not None:
+                adjusted[index] = tail
+                relocated_ids.add(word.id)
+                relocated.append(replace(
+                    decision, accepted=True, reason="local_ctc_and_asr_confirm_word_end_before_pause",
+                    candidate_start_ms=tail.start_ms, candidate_end_ms=tail.end_ms,
+                ))
         decisions = [decision for decision in decisions if decision.word_id not in relocated_ids]
         decisions.extend(relocated)
         return tuple(adjusted), tuple(decisions)
@@ -572,6 +585,64 @@ class WhisperXForcedAligner:
             ):
                 return None
         return replace(word, end_ms=end)
+
+    def _recover_word_end_before_pause(
+        self, audio_path: str, segment: RawAsrSegment, words: tuple[AlignedAsrWord, ...], index: int,
+        decision: WordBoundaryDecision, config: ForcedAlignmentConfig,
+    ) -> AlignedAsrWord | None:
+        word = words[index]
+        pause = decision.pause
+        left_end, right_start = pause.left.end_ms, pause.right.start_ms
+        if (
+            decision.reason != "word_boundary_is_outside_pause" or not decision.frame_count
+            or decision.blank_frame_count / decision.frame_count < self.boundary_policy.min_blank_fraction
+            or not word.start_ms < left_end < right_start + 200 < word.end_ms
+            or word.end_ms - word.start_ms < 4000
+            or not 0 < index < len(words) - 1
+        ):
+            return None
+        previous, following = words[index - 1], words[index + 1]
+        right_end = min(segment.end_ms, pause.right.end_ms, right_start + 3000)
+        if (
+            previous.segment_id != segment.id or following.segment_id != segment.id
+            or previous.timing_source is not AlignmentTimingSource.ACOUSTIC_ALIGNMENT
+            or following.timing_source is not AlignmentTimingSource.ACOUSTIC_ALIGNMENT
+            or not segment.start_ms <= previous.start_ms < previous.end_ms <= word.start_ms
+            or not right_start <= following.start_ms < right_end
+            or word.start_ms - previous.start_ms > 1000 or left_end - word.start_ms > 3000
+        ):
+            return None
+        reading = _words_for_local_confirmation(f"{previous.text} {word.text}")
+        right_anchor = re.findall(r"\w+", following.text.casefold())
+        if len(reading) != 2 or len(right_anchor) != 1:
+            return None
+
+        floor = segment.start_ms
+        early, late = max(floor, previous.start_ms - 240), max(floor, previous.start_ms - 120)
+        padded_end = min(segment.end_ms, right_start, left_end + 200)
+        windows = sorted({(early, left_end), (late, left_end), (early, padded_end)})
+        ends = []
+        for start, end in windows:
+            scored = self._score_boundary_window(audio_path, start, end, reading, config)
+            if len(scored.word_evidence) != 2:
+                continue
+            anchor, target = scored.word_evidence
+            if (
+                anchor.score >= 0.50 and target.score >= 0.30
+                and abs(anchor.end_ms - previous.end_ms) <= 60
+                and abs(target.start_ms - word.start_ms) <= 60
+                and word.start_ms < target.end_ms <= left_end
+            ):
+                ends.append(target.end_ms)
+        if len(ends) < 2 or max(ends) - min(ends) > 60:
+            return None
+        left_words = _words_for_local_confirmation(self._read_local_transcript(audio_path, early, left_end))
+        if left_words.count(reading[-1]) != 1 or not _has_unique_local_reading(left_words, reading):
+            return None
+        right_words = re.findall(r"\w+", self._read_local_transcript(audio_path, right_start, right_end).casefold())
+        if reading[-1] in right_words or right_anchor[0] not in right_words:
+            return None
+        return replace(word, end_ms=max(ends))
 
     def _relocate_after_pause(
         self, audio_path: str, segment: RawAsrSegment, words: tuple[AlignedAsrWord, ...],
@@ -659,6 +730,11 @@ class WhisperXForcedAligner:
     def _confirm_local_order(
         self, audio_path: str, start_ms: int, end_ms: int, reading: tuple[str, ...],
     ) -> bool:
+        return _has_unique_local_reading(
+            _words_for_local_confirmation(self._read_local_transcript(audio_path, start_ms, end_ms)), reading,
+        )
+
+    def _read_local_transcript(self, audio_path: str, start_ms: int, end_ms: int) -> str:
         from faster_whisper import WhisperModel
         from huggingface_hub import snapshot_download
         from huggingface_hub.errors import LocalEntryNotFoundError
@@ -670,7 +746,7 @@ class WhisperXForcedAligner:
                     revision=self.boundary_policy.confirmation_revision, local_files_only=True,
                 )
             except LocalEntryNotFoundError:
-                return False
+                return ""
             self._confirmation_model = WhisperModel(
                 path, device="cpu", compute_type="int8", local_files_only=True, cpu_threads=4,
             )
@@ -679,9 +755,7 @@ class WhisperXForcedAligner:
             pcm, language="en", beam_size=5, temperature=0,
             condition_on_previous_text=False, vad_filter=False,
         )
-        return _has_unique_local_reading(
-            _words_for_local_confirmation(" ".join(segment.text for segment in segments)), reading,
-        )
+        return " ".join(segment.text for segment in segments)
 
     def _boundary_evidence(
         self,

@@ -137,3 +137,41 @@ def test_tail_that_crosses_vad_edge_requires_local_agreement(monkeypatch):
     monkeypatch.setattr(adapter, "_score_boundary_window", score)
     assert adapter._confirm_tail_before_pause("audio.wav", segment, (target, anchor), 0, decision, evidence, config) == replace(target, end_ms=800)
     assert attempts == [(500, 800), (460, 1000)]
+
+
+@pytest.mark.parametrize(
+    ("window_ends", "left_text", "right_text", "expected_end"),
+    [
+        ((680, 690, 700), "the next slide uh", "1861", 700),
+        ((680, 760, 800), "the next slide uh", "1861", None),
+        ((680, 690, 700), "the next, uh", "1861", None),
+        ((680, 690, 700), "the next slide uh", "slide 1861", None),
+        ((680, 690, 700), "the next slide uh", "", None),
+    ],
+)
+def test_word_end_before_a_fully_spanned_pause_needs_evidence_on_both_sides(
+    monkeypatch, window_ends, left_text, right_text, expected_end,
+):
+    words = tuple(
+        AlignedAsrWord(f"aw{i}", f"rw{i}", "seg1", text, start, end, 0.9,
+                       AlignmentTimingSource.ACOUSTIC_ALIGNMENT)
+        for i, (text, start, end) in enumerate([("next", 300, 480), ("slide,", 500, 5000), ("1861,", 5070, 5280)], 1)
+    )
+    pause = VadPause(VadRegion("vr1", 0, 1000), VadRegion("vr2", 4000, 6000))
+    decision = WordBoundaryDecision("aw2", pause, "word_boundary_is_outside_pause", frame_count=150, blank_frame_count=150)
+    adapter = WhisperXForcedAligner(whisperx_version="3.8.5")
+    segment = RawAsrSegment("seg1", "next slide, 1861,", 0, 6000)
+    config = ForcedAlignmentConfig("model", "revision", "cpu", InterpolationPolicy(version="v1"))
+    ends = iter(window_ends)
+
+    def score(_, start, end, reading, config):
+        assert reading == ("next", "slide")
+        return AcousticCandidateEvidence(-10, word_evidence=(
+            AcousticWordEvidence("next", 300, 480, 0.9),
+            AcousticWordEvidence("slide", 500, next(ends), 0.4),
+        ))
+
+    monkeypatch.setattr(adapter, "_score_boundary_window", score)
+    monkeypatch.setattr(adapter, "_read_local_transcript", lambda _, start, end: left_text if start < 1000 else right_text)
+    result = adapter._recover_word_end_before_pause("audio.wav", segment, words, 1, decision, config)
+    assert result == (replace(words[1], end_ms=expected_end) if expected_end is not None else None)

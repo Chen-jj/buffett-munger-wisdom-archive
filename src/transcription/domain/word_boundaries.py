@@ -10,7 +10,7 @@ from .audio_asr import VadRegion
 
 @dataclass(frozen=True)
 class WordBoundaryPolicy:
-    version: str = "word-boundary.tail-and-relocation.v1"
+    version: str = "word-boundary.tail-and-relocation.v2"
     min_pause_ms: int = 400
     min_blank_probability: float = 0.90
     min_blank_fraction: float = 0.95
