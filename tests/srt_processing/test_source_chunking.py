@@ -11,7 +11,7 @@ from archive_core.interfaces.transcription import (
 from archive_core.interfaces.bilingual import MediaBoundaryDTO, ProtectedSpanDTO
 from srt_processing.domain.chunking import (
     build_source_chunks, SyntaxAnalysis, SyntaxBoundary, SyntaxSpan,
-    evaluate_partition, _split_sentence, _PartitionScorer, _ordinary_grade,
+    evaluate_partition, _split_sentence, _PartitionScorer, _ordinary_grade, _resplit_short_chunks,
 )
 from srt_processing.infrastructure.stanza_chunking import analyze_stanza_sentence
 
@@ -250,15 +250,16 @@ def test_short_rescue_does_not_merge_only_part_of_a_different_sentence(specs):
     assert sum("timing.minimum_duration" in chunk.issues for chunk in plan.chunks) == 1
 
 
-@pytest.mark.parametrize("end,merged", [(833, False), (834, True)])
-def test_merge_minimum_duration_requires_full_intermediate_result(end, merged):
+@pytest.mark.parametrize("end", [833, 834])
+def test_two_complete_short_blocks_merge_and_report_actual_minimum_duration(end):
     plan = build(alignment([(["a"], [(0, 300)]), (["b"], [(300, end)])]))
-    assert len(plan.chunks) == (1 if merged else 2)
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
+    assert ("timing.minimum_duration" in plan.chunks[0].issues) == (end < 834)
 
 
 def test_three_short_blocks_not_searched_as_single_rescue():
     plan = build(alignment([(["a"], [(0, 300)]), (["b"], [(300, 600)]), (["c"], [(600, 900)])]))
-    assert len(plan.chunks) == 3
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3",)]
 
 
 def test_merge_rejects_cps_and_tries_other_neighbor():
@@ -279,10 +280,138 @@ def test_known_speakers_cannot_be_bridged_by_unknown():
     assert not any(len(chunk.word_ids) == 3 for chunk in plan.chunks)
 
 
+@pytest.mark.parametrize("speakers", [("Greg", None), (None, "Greg"), (None, None), ("Greg", "Greg")])
+def test_explicit_speaker_change_blocks_merge_even_without_a_different_known_name(speakers):
+    source = alignment([(["Yes."], [(0, 450)]), (["Fine."], [(470, 1600)])], speakers=speakers)
+    first, last = source.sentences
+    assert len(build(replace(source, sentences=(first, replace(last, boundary_source=BoundarySource.SPEAKER_CHANGE)))).chunks) == 1
+    marked = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), last))
+    assert [chunk.sentence_ids for chunk in build(marked).chunks] == [("s1",), ("s2",)]
+
+
 def test_sections_never_merge():
     sections = (SourceSectionDTO("sec1", "one", "s1", "s1"), SourceSectionDTO("sec2", "two", "s2", "s2"))
     plan = build(alignment([(["Yes."], [(0, 400)]), (["Fine."], [(500, 1200)])], sections=sections))
     assert len(plan.chunks) == 2
+
+
+@pytest.mark.parametrize(("lead", "speaker", "marked", "merged"), [
+    ("YeAh.", "Greg", False, True),
+    ("Well", "Greg", False, True),
+    ("And", "Greg", False, True),
+    ("So", "Greg", False, True),
+    ("Well then", "Greg", False, False),
+    ("Yeah.", None, False, False),
+    ("Yeah.", "Other", False, False),
+    ("Yeah.", "Greg", True, False),
+])
+def test_only_a_complete_same_speaker_lead_can_attach_to_the_next_first_fragment(lead, speaker, marked, merged):
+    source = alignment(
+        [(lead.split(), [(0, 380)] if " " not in lead else [(0, 180), (200, 380)]),
+         (["We", "agreed,", "x" * 81], [(400, 750), (770, 1500), (1520, 6000)])],
+        sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),), speakers=["Greg", speaker],
+    )
+    first, last = source.sentences
+    if marked:
+        source = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), last))
+
+    class Clauses(Analyzer):
+        def analyze(self, words):
+            return SyntaxAnalysis(
+                (SyntaxBoundary(2, ("clause.coordinate",)),), (),
+                (SyntaxSpan(0, 2, "statement"), SyntaxSpan(2, 3, "statement")),
+            )
+
+    plan = build(source, Clauses())
+    assert len(plan.chunks) == (2 if merged else 3)
+    if merged:
+        assert plan.chunks[0].sentence_ids == ("s1", "s2")
+        assert plan.chunks[0].english_text == f"{lead} We agreed,"
+        assert plan.chunks[1].english_text == "x" * 81
+
+
+@pytest.mark.parametrize(("timestamps", "merged"), [
+    (None, False),
+    ((0, 1020000), True),
+    ((0, 1000000), True),
+    ((0, 1000000, 1019999), False),
+])
+def test_complete_sentence_merges_count_real_empty_pts_without_including_next_start(timestamps, merged):
+    source = alignment([(["Yes."], [(0, 1000)]), (["Agreed."], [(1020, 2020)])],
+                       sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),), speakers=["A", "A"])
+    plan = build(source, frames=timestamps)
+    assert len(plan.chunks) == (1 if merged else 2)
+    if merged:
+        assert plan.chunks[0].english_text == "Yes. Agreed."
+        assert plan.chunks[0].issues == ()
+
+
+@pytest.mark.parametrize(("speakers", "sections", "merged"), [
+    (("A", "A"), (("s1", "s2"),), True),
+    (("Speaker 1", "Speaker 1"), (("s1", "s2"),), True),
+    (("A", "B"), (("s1", "s2"),), False),
+    ((None, None), (("s1", "s2"),), False),
+    (("UNIDENTIFIED SPEAKER", "UNIDENTIFIED SPEAKER"), (("s1", "s2"),), False),
+    (("UNKNOWN SPEAKER", "UNKNOWN SPEAKER"), (("s1", "s2"),), False),
+    (("A", "A"), (), False),
+    (("A", "A"), (("s1", "s1"), ("s2", "s2")), False),
+])
+def test_complete_sentence_merge_requires_known_shared_section_and_speaker(speakers, sections, merged):
+    specs = [(["Yes."], [(0, 1000)]), (["Good."], [(1000, 2000)])]
+    chapter_ranges = tuple(SourceSectionDTO(f"sec{i}", "chapter", first, last)
+                           for i, (first, last) in enumerate(sections, 1))
+    plan = build(alignment(specs, sections=chapter_ranges, speakers=speakers))
+    assert len(plan.chunks) == (1 if merged else 2)
+
+
+@pytest.mark.parametrize(("gap", "length", "duration", "merged"), [
+    (499, 40, 2500, True),
+    (500, 40, 2500, False),
+    (0, 40, 2000, True),
+    (0, 41, 2000, False),
+    (0, 84, 7000, True),
+    (0, 85, 7000, False),
+    (0, 84, 7001, False),
+])
+def test_complete_sentence_merge_respects_gap_cps_capacity_and_duration(gap, length, duration, merged):
+    specs = [(["a" * 19], [(0, 1000)]), (["b" * (length - 20)], [(1000 + gap, duration)])]
+    source = alignment(specs, sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),), speakers=["A", "A"])
+    assert len(build(source, frames=(0, 1000000)).chunks) == (1 if merged else 2)
+
+
+def test_complete_sentence_pairs_are_consumed_left_to_right():
+    specs = [(["Yes."], [(0, 1000)]), (["Good."], [(1000, 2000)]), (["Fine."], [(2000, 3000)])]
+    source = alignment(specs, sections=(SourceSectionDTO("sec1", "one", "s1", "s3"),), speakers=["A"] * 3)
+    plan = build(source)
+    assert [c.sentence_ids for c in plan.chunks] == [("s1", "s2"), ("s3",)]
+
+
+@pytest.mark.parametrize("alternative_gap", [300, 301])
+def test_local_recut_respects_pause_threshold_and_complete_elliptic_predicate(alternative_gap):
+    words = ["We", "can", "but", "let", "Alan", "finish."]
+    times = [(0, 450), (550, 1050), (1050 + alternative_gap, 1800), (2600, 3000), (3100, 3400), (3500, 4000)]
+    source = alignment([(words, times)])
+    evidence = typed(source.words, {2: ("clause.coordinate",), 3: ("connector.after",)})
+    scorer = _PartitionScorer(source.words, evidence, MediaBoundaryDTO("b" * 64, 5000, None))
+    groups = [source.words[:1], source.words[1:]]
+    _resplit_short_chunks(groups, scorer, lambda _: ("s1",), {"s1": source.sentences[0]})
+    assert len(groups[0]) == (2 if alternative_gap > 300 else 1)
+
+
+@pytest.mark.parametrize(("first_end", "final_end", "expected"), [
+    (900, 10350, (1, 6, 7)),
+    (900, 9950, (1, 7)),
+    (400, 9950, (6, 7)),
+])
+def test_overlong_rescue_keeps_one_connected_core_and_prefers_a_nonshort_solution(first_end, final_end, expected):
+    words = "We crossed the old stone bridge together.".split()
+    times = [(0, first_end), (1000, 1300), (2200, 2500), (4000, 4500), (6500, 6800), (8900, 9100), (9250, final_end)]
+    source = alignment([(words, times)])
+    analyzer = Analyzer((ProtectedSpanDTO("w2", "w4", "phrase"), ProtectedSpanDTO("w4", "w6", "phrase")))
+    plan = build(source, analyzer)
+    assert tuple(int(chunk.word_ids[-1][1:]) for chunk in plan.chunks) == expected
+    assert sum("timing.maximum_duration" in chunk.issues for chunk in plan.chunks) == 1
+    assert any("timing.minimum_duration" in chunk.issues for chunk in plan.chunks) == (first_end < 834)
 
 
 def test_budget_is_readonly_caps_extension_and_uses_actual_frames():

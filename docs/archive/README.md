@@ -28,6 +28,7 @@
 | [ADR-0020](decisions/0020-fusion-question-tail-punctuation.md) | 将标点协调扩展到问号，`yet?` 问答分界及两场完整句界回归通过 |
 | [ADR-0021](decisions/0021-fusion-question-tail-excluded-prefix.md) | 允许同一对锚明确排除的官网回答前缀，`around?` 和两场完整句界回归通过 |
 | [ADR-0022](decisions/0022-cnbc-transcript-speaker-labels.md) | CNBC 章内说话人继承及来源传播，保留两场隔离回放与抽听记录 |
+| [ADR-0023](decisions/0023-chunking-speaker-change-guard.md) | 英文分块换人守卫、短块处理、超时救援及相邻句合块，两场固定回放与工件复验 |
 | [ADR-0024](decisions/0024-acoustic-word-boundaries-across-pauses.md) | 原 ASR 片段内的词尾修正与局部重对齐，完成两场组合回归和重点词界核听 |
 
 归档不自动撤销仍生效的契约。2026-11-23 归档 ADR-0006、ADR-0013 与 NB-12 的已结束实施记录，不关闭整体语义/出版质量问题，不将未核听改为已核听。

@@ -1,6 +1,10 @@
 # 当前 ADR
 
-暂无活跃 ADR。[ADR-0021 用已排除的官网回答前缀确认问句右锚](../archive/decisions/0021-fusion-question-tail-excluded-prefix.md) 已验收归档。
+暂无活跃 ADR。[ADR-0023 英文分块的换人边界、短块、超时救援与相邻句合块](../archive/decisions/0023-chunking-speaker-change-guard.md) 已实施归档。
+
+[ADR-0024 长停顿两侧的声学词边界](../archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 已验收归档。
+
+[ADR-0021 用已排除的官网回答前缀确认问句右锚](../archive/decisions/0021-fusion-question-tail-excluded-prefix.md) 已验收归档。
 
 [ADR-0020 融合时协调 ASR 问句句尾补词](../archive/decisions/0020-fusion-question-tail-punctuation.md) 已验收归档。
 

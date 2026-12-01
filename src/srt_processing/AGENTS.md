@@ -18,7 +18,7 @@
 ## 英文源语 chunking
 
 - NB-12 / ADR-0013 已实现并技术交付（质量未过）：英文 Unicode code points 含空格/标点，项目逻辑容量84字符/cue、20 CPS、834–7000ms；显示换行/字号/像素仍归 rendering，不新增单行门禁。当前代码及定向测试不代表全97句/未见集/新样片质量已通过。
-- 只容量或最长时长违规触发完整句 Stanza 与统一DP；逗号不独立先试，数字逗号及已知最小保护不切。CPS/超短本身不触发新裁切；不可解保留整句及真实warning，不删词或借时间。
+- 只容量或最长时长违规触发完整句 Stanza 与统一 DP；数字逗号及已知最小保护不切。严格切分失败且恰有一个受硬保护的多词单元超时时，尝试将超时限制在包含它的一块。仍无完整分组时保留整句和实际告警。
 - 适配器保存有类型边界与半开结构跨度，domain局部计费：强依附/混接与<250ms工程闪现为高影响、一般结构单列，再比较超短数量/缺口、普通边界等级（未知默认2）、CPS负担、cue数、有条件帧停顿、相邻字符节奏与贴顶风险，最后稳定offset。诊断多标签按每个实际cut及其左右cue表现最高级收费一次，不按单cue全max合并不同cut，也不全局set重复/漏计。
 - objective-v1四组固定源实验后，负责人已授权将US作为唯一生产目标：未知ordinary回普通2、普通语法等级先于CPS，policy为`english-typed-cue-dp.v4`；ordered `SCORE_FIELDS`及其policy身份是报告字段顺序的唯一来源。不提供运行时B/U/S/US分支；旧实验仅由测试侧冻结源码重放。此选择不代表问句核心、名词附着等残余或整体源语质量通过，尚未放行真实provider/新样片。
 - US实现已在独立`production-us-proof-v1`精确等于冻结objective US的全部非policy字段、实际指标及有序评分，证明不等于源语质量通过。随后独立CF/question阶段已落地：`clause.interrogative`为低档、`noun.clause`为一般结构，policy/ranking为typed v5，US字段顺序/阈值不变；adapter四guards及类型契约已定向/完整离线验证，实际97句文本质量仍待独立审读，不新增全部名词of硬保护。
@@ -28,8 +28,9 @@
 - adapter-only两predicate core已完整离线2848 / 7并完成comparison-v8，源语仍因related|to等未过；随后仅授权ADJP直接JJ/JJR/JJS head后的直接PP beforePP标attachment.adjectival一般soft，policy/ranking为typed v8。不跨comma/CC/clause/PRN、不借深ADJP/其它祖先head，不影响VP/NP-owned PP或无adj头，不新增hard；长PP容量需要时可切。US有序字段/阈值与源词/时间不变，稳定全套及独立comparison-v9/全97复审前不放provider；say|five及尾PP780ms是真实披露取舍，不扩本片。
 - DP状态(first_offset, previous_first_offset)保留上一cue范围，正确计算左右cue根因与相邻字符差；它只是节奏代理，实际时长/CPS落差另报。旧窄三块候选已含统一DP，撤下其独立gap择优分支；短cue救援须严格改善同一完整分组目标（含左右外邻居），不为帧间隔拆坏结构。
 - 实际PTS停顿工程档0–3帧绝对中性、4–8收益1、9+收益2，结构适合且罚分同档才参与，单切点总收益封顶2。相对log1p帧median/MAD仅原句内>=8个有效gap且MAD>0、z初档2/3；跨句gap只有固定档，救援沿原句统计，不改成全片MAD。未核听不推断呼吸/强调，2秒不是修辞识别器。
-- 合并四项指标全达标，不能跨 section、不同已知 speaker 或经 null 桥接；跨原句只合完整原句且 gap <500ms。
-  合格候选与原分组按同目标完整比较，严格改善才采纳，稳定offset决胜；未解警告不掩盖。保留每个源词与声学锚点。
+- ADR-0023：跨原句合并保护章节、已知说话人和 `speaker_change` 断点，使用 0–499 ms 原句间隔。短块合并保留 20 CPS 门槛；两个独立完整超短句合块后可保留不足 834 ms 的告警。同章、同一已知说话人的词表起头可接后句首块。
+- 句内超短残块只与同句邻块局部重切，使用第一轮句法、超过 300 ms 的更长气口及实际帧可借时间比较。超时救援后，对同章同人、各自完整且不短于 834 ms 的相邻原句，按 0–1 个实际空帧及现行评分考虑合块。每块最多参与一次该项合并。
+- 合并按同一目标比较含邻块的分组，严格改善才采纳。最终按源词锚确定基础窗，再统一计算实际告警和只读预算。
 - Stanza 以精确 token 字符跨度映射到 canonical word，不在词内切，不用辅助编辑标记评分。
   已分析句 ID 和可保护范围进入公开结果；缺模型、映射不确定、实际时间轴错误均失败，不 fallback。
 - 模型固定 Stanza 1.11.0 与 ELECTRA-large constituency；显式准备：

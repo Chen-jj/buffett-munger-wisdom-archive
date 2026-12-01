@@ -23,6 +23,7 @@
 - [NB-20 问句右锚与已排除官网前缀](NB-20-question-tail-excluded-prefix.md) 记录 `around?` 修复和两场回放、缓存与离线验收。
 - [NB-21 CNBC 逐字稿说话人标签](NB-21-cnbc-speaker-labels.md) 记录来源、逐词对照、缓存复用及核听范围。
 - [NB-22 声学词边界修正与局部重对齐](NB-22-acoustic-word-boundaries.md) 记录两场组合工件、逐词证据、核听范围和缓存复用。
+- [NB-23 英文分块的换人、短块、超时及相邻完整句](NB-23-source-chunking-speaker-and-timing.md) 记录冻结消融、组合发布与复用，以及实际显示和核听待复核项。
 
 ## 渲染任务入口
 

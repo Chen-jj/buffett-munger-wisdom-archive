@@ -1,6 +1,8 @@
 # 当前实施任务
 
-暂无活跃实施任务。[NB-20 问句右锚与已排除官网前缀](../archive/tasks/NB-20-question-tail-excluded-prefix.md) 已验收归档。
+暂无活跃实施任务。[NB-23 英文分块的换人、短块、超时及相邻完整句](../archive/tasks/NB-23-source-chunking-speaker-and-timing.md) 已归档。
+
+[NB-20 问句右锚与已排除官网前缀](../archive/tasks/NB-20-question-tail-excluded-prefix.md) 已验收归档。
 
 [NB-21 CNBC 逐字稿说话人标签](../archive/tasks/NB-21-cnbc-speaker-labels.md) 随 ADR-0022 归档。
 
