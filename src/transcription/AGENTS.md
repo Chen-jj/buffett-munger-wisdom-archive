@@ -114,8 +114,8 @@
 
 ## Forced alignment 契约
 
-- `ForcedAlignmentService` 只消费已经通过 manifest path、size 和 SHA-256 验证的规范
-  `audio.wav` 与 `raw_asr.json`；每个 raw ASR lexical word 必须严格保序映射到一个 aligned
+- `ForcedAlignmentService` 消费已经通过 manifest path、size 和 SHA-256 验证的规范
+  `audio.wav`、`raw_asr.json` 和生产词边界修正使用的 `vad.json`。每个 raw ASR lexical word 必须严格保序映射到一个 aligned
   word，稳定 ID 分别为 `rw1..rwN` 与 `aw1..awN`，不得静默丢词或跨 segment 改写文字。
 - 标点附着到相邻 lexical word 的表面文本，不作为独立时间单元；`aligned_asr.json` 只保存原
   视频时间轴上的整数毫秒 word timing，不保存 character timing。声学时间必须位于对应 raw
@@ -124,8 +124,9 @@
   锚点、窗口不超过上限且为每个 word 提供最小时长时插值。插值结果必须记录双侧 `aw*` 锚点、
   `alignment_score=null` 和 `timing_source=interpolated`；缺单侧锚点、大段缺失、幻觉、时间不足、
   跨 segment、越界或重叠均硬失败，v1 不自动修复。
-- alignment cache hit 同时要求 raw ASR SHA-256、alignment provider/model identity、完整配置与
-  interpolation policy 匹配，并验证 aligned artifact 的 path、size、SHA-256 与可解析性；命中时
+- alignment cache hit 同时要求 raw ASR SHA-256、alignment provider/model identity、完整配置、
+  interpolation policy 及生产词边界策略和 VAD SHA-256 匹配，并验证 aligned artifact 的
+  path、size、SHA-256 与可解析性。命中时
   从缓存 word timing 恢复 aligned/interpolated 汇总，不重放逐词 warning。已有但不可复用的
   `aligned_asr.json` 只有在 `ForcedAlignmentPolicy(overwrite=True)` 时才可替换。
 - `WhisperXForcedAligner` 是唯一 provider-specific adapter；首次调用才导入 WhisperX、加载音频与
@@ -133,6 +134,10 @@
   Hugging Face repo/revision；adapter 先把 revision 解析为本地 snapshot，再交给不支持 revision
   参数的 WhisperX 3.8.5 loader，禁止只记录版本而仍加载未固定模型。默认测试注入 fake
   backend/resolver，不联网、不加载模型。official-only aligner 使用相同模型解析语义。
+- 保留原始 ASR 片段的常规对齐窗口。对与 VAD 长空档相交的词，重放原窗口获取临时字符和 blank 证据。
+  词尾和证据一致时收回到语音区间末端。位置失配的弱词组仅在同一原始片段内按可靠邻词复核。
+  局部候选使用缓存的固定版本 Faster-Whisper 核对词序，证据不足时保留原时间并记录诊断。
+  修正保持文字、原词 ID、词序和插值契约。阶段诊断记录原时间及候选时间。
 
 ## Official transcript fusion 契约
 
