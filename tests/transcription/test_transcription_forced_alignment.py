@@ -46,6 +46,7 @@ from transcription.domain import (
     tokenize_surface_text,
 )
 from transcription.infrastructure import WhisperXForcedAligner
+from transcription.domain.word_boundaries import VadPause, WordBoundaryDecision, WordBoundaryPolicy
 
 
 ASSET_ID = AssetId("cnbc", "1994", "morning")
@@ -258,6 +259,45 @@ def _exact_candidates(raw: RawAsrArtifact) -> tuple[AlignmentCandidate, ...]:
         )
         for index, token in enumerate(tokens)
     )
+
+
+def test_alignment_refinement_validates_vad_and_binds_policy_to_cache(tmp_path):
+    store = MemoryArtifactStore()
+    upstream = _upstream(store, tmp_path)
+    service, aligner, log, _ = _service(store, tmp_path, _exact_candidates(upstream.raw_asr))
+
+    class Refiner:
+        boundary_policy = WordBoundaryPolicy()
+
+        def refine_boundaries(self, audio_path, raw, words, vad, config):
+            assert (audio_path, raw, vad) == (upstream.audio_path, upstream.raw_asr, upstream.vad)
+            decision = WordBoundaryDecision(
+                word_id="aw1",
+                pause=VadPause(VadRegion("vr1", 100, 240), VadRegion("vr2", 300, 1000)),
+                reason="ctc_and_vad_support_trailing_pause",
+                accepted=True,
+            )
+            return (replace(words[0], end_ms=240), *words[1:]), (decision,)
+
+    refiner = Refiner()
+    service.boundary_refiner = refiner
+    result = service.execute(upstream, config=_config())
+    assert result.artifact.words[0].end_ms == 240
+    record = store.read_json(upstream.manifest_path)["records"]["aligned_asr"]
+    assert record["provenance"]["vad_sha256"] == MemoryChecksum(store).sha256(upstream.vad_path)
+    assert record["provenance"]["boundary_policy"] == refiner.boundary_policy.to_dict()
+    event = next(event for event in log.events if event.code is EventCode.ALIGNMENT_WORD_BOUNDARY_REFINED)
+    assert event.end_ms == 250 and event.details["result_end_ms"] == 240
+    assert service.execute(upstream, config=_config()).cache_hit
+    assert len(aligner.calls) == 1
+
+    refiner.boundary_policy = replace(refiner.boundary_policy, min_pause_ms=401)
+    with pytest.raises(ExistingTranscriptionArtifactConflict):
+        service.execute(upstream, config=_config())
+    store.files[upstream.vad_path] += b" "
+    with pytest.raises(AlignmentInputValidationError, match="VAD checksum"):
+        service.execute(upstream, config=_config())
+    assert len(aligner.calls) == 1
 
 
 def test_raw_tokenizer_attaches_punctuation_without_standalone_timing_units() -> None:

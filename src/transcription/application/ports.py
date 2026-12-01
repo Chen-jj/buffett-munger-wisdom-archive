@@ -22,6 +22,7 @@ from transcription.domain import (
     VadRegion,
 )
 from transcription.domain.fusion_acoustics import AcousticCandidateEvidence
+from transcription.domain.word_boundaries import WordBoundaryDecision, WordBoundaryPolicy
 
 
 class AudioExtractionConfigLike(Protocol):
@@ -84,6 +85,22 @@ class ForcedAligner(Protocol):
         config: ForcedAlignmentConfig,
     ) -> tuple[AlignmentCandidate, ...]:
         """Return exactly one timed or explicitly unaligned candidate per token."""
+
+
+class ForcedAlignmentRefiner(Protocol):
+    @property
+    def boundary_policy(self) -> WordBoundaryPolicy:
+        """Return the exact policy used for cache identity."""
+
+    def refine_boundaries(
+        self,
+        audio_path: str,
+        raw_asr: RawAsrArtifact,
+        words: tuple[AlignedAsrWord, ...],
+        vad: VadArtifact,
+        config: ForcedAlignmentConfig,
+    ) -> tuple[tuple[AlignedAsrWord, ...], tuple[WordBoundaryDecision, ...]]:
+        """Return words with checked acoustic timing and decisions for review."""
 
 
 class OfficialTranscriptAligner(Protocol):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -16,6 +16,7 @@ from transcription.domain import (
     ForcedAlignmentConfig,
     RawAsrArtifact,
     RawAsrToken,
+    VadArtifact,
     build_raw_asr_tokens,
 )
 
@@ -33,7 +34,7 @@ from .observability import (
     TranscriptionEvent,
     TranscriptionEventSink,
 )
-from .ports import ChecksumService, ForcedAligner, TranscriptionArtifactStore
+from .ports import ChecksumService, ForcedAligner, ForcedAlignmentRefiner, TranscriptionArtifactStore
 
 
 ALIGNMENT_STAGE_NAME = "forced_alignment"
@@ -305,12 +306,14 @@ class ForcedAlignmentService:
         artifacts: TranscriptionArtifactStore,
         events: TranscriptionEventSink,
         output_root: str = "output",
+        boundary_refiner: ForcedAlignmentRefiner | None = None,
     ) -> None:
         self.aligner = aligner
         self.checksum = checksum
         self.artifacts = artifacts
         self.events = events
         self.output_root = output_root
+        self.boundary_refiner = boundary_refiner
 
     def execute(
         self,
@@ -326,13 +329,18 @@ class ForcedAlignmentService:
             build_asset_workspace(asset_id, self.output_root)
             / canonical_filename(ArtifactType.ALIGNED_ASR)
         )
+        provenance = {
+            "provider": self.aligner.identity.to_dict(),
+            "config": config.to_dict(),
+        }
+        if self.boundary_refiner is not None:
+            vad_record = self._validate_vad(asset_id, manifest, upstream)
+            provenance.update(
+                vad_sha256=vad_record.sha256,
+                boundary_policy=self.boundary_refiner.boundary_policy.to_dict(),
+            )
         cache_key = _cache_key(
-            "aligned_asr.v1",
-            {
-                "raw_asr_sha256": raw_record.sha256,
-                "provider": self.aligner.identity.to_dict(),
-                "config": config.to_dict(),
-            },
+            "aligned_asr.v1", {"raw_asr_sha256": raw_record.sha256, **provenance}
         )
         cached = self._validated_cache_record(
             manifest, aligned_path, cache_key, raw_record.sha256
@@ -387,6 +395,8 @@ class ForcedAlignmentService:
             words = resolve_alignment_candidates(
                 upstream.raw_asr, tokens, candidates, config
             )
+            if self.boundary_refiner is not None:
+                words = self._refine_word_boundaries(asset_id, upstream, words, config)
         except AlignmentFailure as error:
             self._emit_failure(asset_id, error)
             raise
@@ -444,10 +454,7 @@ class ForcedAlignmentService:
             size_bytes=self.artifacts.size(aligned_path),
             sha256=self.checksum.sha256(aligned_path),
             cache_key=cache_key,
-            provenance={
-                "provider": self.aligner.identity.to_dict(),
-                "config": config.to_dict(),
-            },
+            provenance=provenance,
         )
         manifest.records["aligned_asr"] = aligned_record
         self.artifacts.write_json(
@@ -543,6 +550,102 @@ class ForcedAlignmentService:
         ):
             raise AlignmentInputValidationError("audio checksum chain is invalid")
         return asset_id, manifest
+
+    def _validate_vad(
+        self,
+        asset_id: AssetId,
+        manifest: AudioVadAsrCacheManifest,
+        upstream: AudioVadAsrResult,
+    ) -> CacheRecord:
+        expected_path = build_asset_workspace(asset_id, self.output_root) / canonical_filename(ArtifactType.VAD)
+        record = manifest.records.get("vad")
+        if (
+            Path(upstream.vad_path) != expected_path
+            or record is None
+            or record.status != SUCCESSFUL_CACHE_STATUS
+            or Path(record.path) != expected_path
+            or not self.artifacts.exists(upstream.vad_path)
+            or self.artifacts.size(upstream.vad_path) != record.size_bytes
+            or self.checksum.sha256(upstream.vad_path) != record.sha256
+        ):
+            raise AlignmentInputValidationError("upstream VAD checksum or metadata is invalid")
+        try:
+            persisted = VadArtifact.from_dict(self.artifacts.read_json(upstream.vad_path))
+        except Exception as error:
+            raise AlignmentInputValidationError("VAD artifact is invalid") from error
+        if (
+            persisted != upstream.vad
+            or persisted.cache_key != record.cache_key
+            or persisted.cache_key != upstream.raw_asr.vad_cache_key
+            or persisted.audio_sha256 != upstream.audio_sha256
+            or persisted.audio_duration_ms != upstream.raw_asr.audio_duration_ms
+        ):
+            raise AlignmentInputValidationError("VAD input does not match the verified audio and raw ASR")
+        return record
+
+    def _refine_word_boundaries(
+        self,
+        asset_id: AssetId,
+        upstream: AudioVadAsrResult,
+        words: tuple[AlignedAsrWord, ...],
+        config: ForcedAlignmentConfig,
+    ) -> tuple[AlignedAsrWord, ...]:
+        assert self.boundary_refiner is not None
+        refined, decisions = self.boundary_refiner.refine_boundaries(
+            upstream.audio_path, upstream.raw_asr, words, upstream.vad, config
+        )
+        if len(refined) != len(words):
+            raise AlignmentFailure("coverage", "boundary refinement changed word coverage")
+        segments = {segment.id: segment for segment in upstream.raw_asr.segments}
+        previous_end = 0
+        for original, updated in zip(words, refined):
+            segment = segments[original.segment_id]
+            if updated != replace(original, start_ms=updated.start_ms, end_ms=updated.end_ms):
+                raise AlignmentFailure("coverage", "boundary refinement changed word identity or metadata")
+            if updated != original and original.timing_source is not AlignmentTimingSource.ACOUSTIC_ALIGNMENT:
+                raise AlignmentFailure("coverage", "boundary refinement changed an interpolated word")
+            if not segment.start_ms <= updated.start_ms < updated.end_ms <= segment.end_ms:
+                raise AlignmentFailure("out_of_bounds", "refined word lies outside its raw ASR segment",
+                                       raw_word_id=original.raw_word_id, segment_id=original.segment_id)
+            if updated.start_ms < previous_end:
+                raise AlignmentFailure("overlap", "refined word timing overlaps a neighboring word",
+                                       raw_word_id=original.raw_word_id, segment_id=original.segment_id)
+            previous_end = updated.end_ms
+        original_by_id = {word.id: word for word in words}
+        refined_by_id = {word.id: word for word in refined}
+        for decision in decisions:
+            original = original_by_id[decision.word_id]
+            updated = refined_by_id[decision.word_id]
+            self._emit(
+                asset_id,
+                EventCode.ALIGNMENT_WORD_BOUNDARY_REFINED if decision.accepted else EventCode.ALIGNMENT_WORD_BOUNDARY_UNRESOLVED,
+                EventSeverity.INFO if decision.accepted else EventSeverity.WARNING,
+                action="refine_word_boundary" if decision.accepted else "preserve_word_boundary",
+                reason=decision.reason,
+                related_ids={
+                    "aligned_word_id": original.id,
+                    "raw_word_id": original.raw_word_id,
+                    "segment_id": original.segment_id,
+                    "left_vad_id": decision.pause.left.id,
+                    "right_vad_id": decision.pause.right.id,
+                },
+                source_text=original.text,
+                start_ms=original.start_ms,
+                end_ms=original.end_ms,
+                details={
+                    "candidate_start_ms": decision.candidate_start_ms,
+                    "candidate_end_ms": (
+                        decision.candidate_end_ms if decision.candidate_end_ms is not None else decision.pause.left.end_ms
+                    ),
+                    "result_start_ms": updated.start_ms,
+                    "result_end_ms": updated.end_ms,
+                    "pause_start_ms": decision.pause.left.end_ms,
+                    "pause_end_ms": decision.pause.right.start_ms,
+                    "blank_frame_count": decision.blank_frame_count,
+                    "frame_count": decision.frame_count,
+                },
+            )
+        return refined
 
     def _validated_cache_record(
         self,

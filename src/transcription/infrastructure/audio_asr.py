@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import json
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 from typing import Any, Mapping
 import unicodedata
@@ -29,6 +30,7 @@ from transcription.domain import (
     OfficialAlignmentConfig,
     OfficialTranscriptToken,
     ProviderIdentity,
+    RawAsrArtifact,
     RawAsrSegment,
     RawAsrToken,
     VadArtifact,
@@ -41,6 +43,16 @@ from transcription.domain.fusion_acoustics import (
     AcousticCandidateEvidence,
     AcousticWordEvidence,
 )
+from transcription.domain.word_boundaries import (
+    SegmentFrameEvidence,
+    VadPause,
+    WordBoundaryDecision,
+    WordBoundaryPolicy,
+    evaluate_trailing_pause,
+    overlapping_word_pauses,
+)
+
+from .word_boundary_evidence import replay_word_boundary_evidence
 
 
 ProcessRunner = Callable[..., ProcessResult]
@@ -351,11 +363,14 @@ class WhisperXForcedAligner:
         whisperx_version: str,
         backend: Any | None = None,
         model_resolver: AlignmentModelResolver | None = None,
+        boundary_policy: WordBoundaryPolicy | None = None,
     ) -> None:
         self._identity = ProviderIdentity("whisperx", whisperx_version)
         self._backend_instance = backend
         self._model_resolver = model_resolver
         self._models: dict[tuple[str, str, str], tuple[Any, Any]] = {}
+        self.boundary_policy = boundary_policy or WordBoundaryPolicy()
+        self._confirmation_model: Any | None = None
 
     @property
     def identity(self) -> ProviderIdentity:
@@ -455,6 +470,234 @@ class WhisperXForcedAligner:
                 )
             )
         return tuple(candidates)
+
+    def refine_boundaries(
+        self,
+        audio_path: str,
+        raw_asr: RawAsrArtifact,
+        words: tuple[AlignedAsrWord, ...],
+        vad: VadArtifact,
+        config: ForcedAlignmentConfig,
+    ) -> tuple[tuple[AlignedAsrWord, ...], tuple[WordBoundaryDecision, ...]]:
+        policy = self.boundary_policy
+        targets = overlapping_word_pauses(words, vad.regions, policy)
+        if not targets:
+            return words, ()
+
+        segments = {segment.id: segment for segment in raw_asr.segments}
+        segment_words: dict[str, list[AlignedAsrWord]] = {}
+        for word in words:
+            segment_words.setdefault(word.segment_id, []).append(word)
+        segment_evidence: dict[str, SegmentFrameEvidence] = {}
+        decisions = []
+        adjusted = list(words)
+        for index, pause in targets:
+            word = words[index]
+            if word.segment_id not in segment_evidence:
+                segment_evidence[word.segment_id] = self._boundary_evidence(
+                    audio_path, segments[word.segment_id], tuple(segment_words[word.segment_id]), config
+                )
+            following = words[index + 1] if index + 1 < len(words) else None
+            decision = evaluate_trailing_pause(
+                word, following, pause, segment_evidence[word.segment_id], policy
+            )
+            decisions.append(decision)
+            if decision.accepted:
+                adjusted[index] = replace(word, end_ms=pause.left.end_ms)
+        relocated = []
+        relocated_ids = set()
+        for (index, pause), decision in zip(targets, decisions, strict=True):
+            if decision.accepted or words[index].id in relocated_ids:
+                continue
+            segment = segments[words[index].segment_id]
+            evidence = segment_evidence[segment.id]
+            tail = self._confirm_tail_before_pause(audio_path, segment, words, index, decision, evidence, config)
+            if tail is not None:
+                changes = ((index, tail),)
+                reason = "local_ctc_confirms_trailing_pause"
+            else:
+                changes = self._relocate_after_pause(audio_path, segment, words, index, pause, evidence, config)
+                reason = "local_ctc_and_asr_support_word_relocation"
+            if not changes or any(adjusted[i] != words[i] for i, _ in changes):
+                continue
+            for i, word in changes:
+                adjusted[i] = word
+                relocated_ids.add(word.id)
+                relocated.append(replace(
+                    decision, word_id=word.id, accepted=True,
+                    reason=reason,
+                    candidate_start_ms=word.start_ms, candidate_end_ms=word.end_ms,
+                ))
+        decisions = [decision for decision in decisions if decision.word_id not in relocated_ids]
+        decisions.extend(relocated)
+        return tuple(adjusted), tuple(decisions)
+
+    def _confirm_tail_before_pause(
+        self, audio_path: str, segment: RawAsrSegment, words: tuple[AlignedAsrWord, ...], index: int,
+        decision: WordBoundaryDecision, evidence: SegmentFrameEvidence, config: ForcedAlignmentConfig,
+    ) -> AlignedAsrWord | None:
+        word = words[index]
+        following = words[index + 1] if index + 1 < len(words) else None
+        pause = decision.pause
+        if (
+            following is None or following.segment_id != word.segment_id
+            or not 0 < word.end_ms - pause.right.start_ms <= 200
+            or not 0 < following.start_ms - pause.right.start_ms <= 250
+        ):
+            return None
+        # First check the left-side lexical match and the full original blank window.
+        clipped = replace(word, end_ms=pause.right.start_ms)
+        trial_policy = replace(self.boundary_policy, max_anchor_distance_ms=250)
+        if not evaluate_trailing_pause(clipped, following, pause, evidence, trial_policy).accepted:
+            return None
+        reading = _words_for_local_confirmation(word.text)
+        if len(reading) != 1:
+            return None
+        end = pause.left.end_ms
+        padded_start = max(
+            segment.start_ms, pause.left.start_ms, word.start_ms - 100,
+            words[index - 1].end_ms if index else 0,
+        )
+        lexical = evidence.words[word.id]
+        for start, finish in ((word.start_ms, end), (padded_start, end + 200)):
+            scored = self._score_boundary_window(audio_path, start, finish, reading, config)
+            if len(scored.word_evidence) != 1:
+                return None
+            local = scored.word_evidence[0]
+            if (
+                local.score < 0.20
+                or abs(local.start_ms - lexical.start_ms) > 60
+                or abs(local.end_ms - lexical.end_ms) > 60
+                or local.end_ms > end
+            ):
+                return None
+        return replace(word, end_ms=end)
+
+    def _relocate_after_pause(
+        self, audio_path: str, segment: RawAsrSegment, words: tuple[AlignedAsrWord, ...],
+        index: int, pause: VadPause, evidence: SegmentFrameEvidence, config: ForcedAlignmentConfig,
+    ) -> tuple[tuple[int, AlignedAsrWord], ...]:
+        policy = self.boundary_policy
+        target = evidence.words.get(words[index].id)
+        if target is None or sum(target.probabilities) / len(target.probabilities) >= policy.min_character_probability:
+            return ()
+
+        def weak(word):
+            lexical = evidence.words.get(word.id)
+            return lexical is not None and (
+                sum(lexical.probabilities) / len(lexical.probabilities) < policy.min_character_probability
+            )
+
+        first, last = index, index + 1
+        while first > 0 and words[first - 1].segment_id == segment.id and weak(words[first - 1]):
+            first -= 1
+        while last < len(words) and words[last].segment_id == segment.id and weak(words[last]):
+            last += 1
+        if last == len(words) or last - first > 4 or words[last].segment_id != segment.id:
+            return ()
+        target_words = words[first:last]
+        anchor = words[last]
+        onset = pause.right.start_ms
+        if not 0 <= anchor.start_ms - onset <= 1000 or target_words[0].start_ms >= pause.left.end_ms:
+            return ()
+        right_context = tuple(word for word in words[last:last + 3] if word.segment_id == segment.id)
+        for word in right_context:
+            lexical = evidence.words.get(word.id)
+            if lexical is None or min(lexical.probabilities) < policy.min_character_probability:
+                return ()
+        text = " ".join(word.text for word in (*target_words, *right_context))
+        reading = _words_for_local_confirmation(text)
+        if len(reading) != len(target_words) + len(right_context):
+            return ()
+        floor = max(segment.start_ms, words[first - 1].end_ms if first else segment.start_ms)
+        context_end = right_context[-1].end_ms + 160
+        end = min(segment.end_ms, ((context_end + 49) // 50) * 50)
+        window_origin = onset // 50 * 50
+        windows = sorted({max(floor, window_origin - pad) for pad in (750, 650, 550, 450, 200)})
+        trials = []
+        for start in windows:
+            scored = self._score_boundary_window(audio_path, start, end, reading, config)
+            candidate = scored.word_evidence[:len(target_words)]
+            anchors = scored.word_evidence[len(target_words):]
+            if (
+                len(anchors) == len(right_context)
+                and all(abs(new.start_ms - old.start_ms) <= policy.max_anchor_distance_ms
+                        for new, old in zip(anchors, right_context, strict=True))
+                and all(item.score >= 0.12 and onset <= item.start_ms < item.end_ms <= anchor.start_ms
+                        for item in candidate)
+            ):
+                trials.append(candidate)
+        if len(trials) < 2:
+            return ()
+        for word_trials in zip(*trials, strict=True):
+            for edge in ("start_ms", "end_ms"):
+                values = [getattr(word, edge) for word in word_trials]
+                if max(values) - min(values) > 60:
+                    return ()
+        if not self._confirm_local_order(audio_path, windows[0], end, reading):
+            return ()
+        best = max(trials, key=lambda trial: min(word.score for word in trial))
+        return tuple(
+            (i, replace(words[i], start_ms=new.start_ms, end_ms=new.end_ms))
+            for i, new in zip(range(first, last), best, strict=True)
+        )
+
+    def _score_boundary_window(
+        self, audio_path: str, start_ms: int, end_ms: int, reading: tuple[str, ...],
+        config: ForcedAlignmentConfig,
+    ) -> AcousticCandidateEvidence:
+        pcm = _read_pcm_window(audio_path, start_ms, end_ms)
+        model, metadata = self._alignment_model(self._backend(), config)
+        dictionary = metadata["dictionary"]
+        blank = dictionary.get("<pad>", dictionary.get("[pad]", 0))
+        probabilities = _ctc_log_probabilities(pcm, model, metadata["type"], config.device)
+        return _score_ctc_reading(
+            " ".join(reading), dictionary, blank, probabilities, pcm,
+            start_ms, start_ms + pcm.shape[-1] // 16,
+        )
+
+    def _confirm_local_order(
+        self, audio_path: str, start_ms: int, end_ms: int, reading: tuple[str, ...],
+    ) -> bool:
+        from faster_whisper import WhisperModel
+        from huggingface_hub import snapshot_download
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        if self._confirmation_model is None:
+            try:
+                path = snapshot_download(
+                    repo_id=self.boundary_policy.confirmation_model,
+                    revision=self.boundary_policy.confirmation_revision, local_files_only=True,
+                )
+            except LocalEntryNotFoundError:
+                return False
+            self._confirmation_model = WhisperModel(
+                path, device="cpu", compute_type="int8", local_files_only=True, cpu_threads=4,
+            )
+        pcm = _read_pcm_window(audio_path, start_ms, end_ms).numpy()[0]
+        segments, _ = self._confirmation_model.transcribe(
+            pcm, language="en", beam_size=5, temperature=0,
+            condition_on_previous_text=False, vad_filter=False,
+        )
+        return _has_unique_local_reading(
+            _words_for_local_confirmation(" ".join(segment.text for segment in segments)), reading,
+        )
+
+    def _boundary_evidence(
+        self,
+        audio_path: str,
+        segment: RawAsrSegment,
+        words: tuple[AlignedAsrWord, ...],
+        config: ForcedAlignmentConfig,
+    ) -> SegmentFrameEvidence:
+        waveform = _read_pcm_samples(
+            audio_path,
+            int((segment.start_ms / 1000) * 16_000),
+            int((segment.end_ms / 1000) * 16_000),
+        )
+        model, metadata = self._alignment_model(self._backend(), config)
+        probabilities = _ctc_log_probabilities(waveform, model, metadata["type"], config.device)
+        return replay_word_boundary_evidence(segment, words, probabilities, metadata["dictionary"])
 
     def _alignment_model(
         self, backend: Any, config: ForcedAlignmentConfig
@@ -614,25 +857,10 @@ class WhisperXOfficialTranscriptAligner:
         readings: tuple[str, ...],
         config: OfficialAlignmentConfig,
     ) -> tuple[AcousticCandidateEvidence, ...]:
-        import torch
-
         waveform = _read_pcm_window(audio_path, start_ms, end_ms)
         pcm_end_ms = start_ms + waveform.shape[-1] // 16
         model, metadata = self._alignment_model(self._backend(), config)
-        waveform_for_model = waveform.to(config.device)
-        if waveform.shape[-1] < 400:
-            waveform_for_model = torch.nn.functional.pad(
-                waveform_for_model, (0, 400 - waveform.shape[-1])
-            )
-        with torch.inference_mode():
-            if metadata["type"] == "torchaudio":
-                logits, _ = model(waveform_for_model)
-            elif metadata["type"] == "huggingface":
-                logits = model(waveform_for_model).logits
-            else:
-                raise ValueError("alignment model does not provide CTC logits")
-            log_probabilities = logits[0].float().log_softmax(dim=-1).cpu()
-
+        log_probabilities = _ctc_log_probabilities(waveform, model, metadata["type"], config.device)
         dictionary = metadata["dictionary"]
         blank = dictionary.get("<pad>", dictionary.get("[pad]", 0))
         return tuple(
@@ -666,16 +894,44 @@ class WhisperXOfficialTranscriptAligner:
         return self._backend_instance
 
 
-def _read_pcm_window(audio_path: str, start_ms: int, end_ms: int) -> Any:
-    import torch
+def _words_for_local_confirmation(text: str) -> tuple[str, ...]:
+    return tuple(re.findall(r"[a-z]+(?:'[a-z]+)?", text.casefold().replace("’", "'")))
 
+
+def _has_unique_local_reading(recognized: tuple[str, ...], reading: tuple[str, ...]) -> bool:
+    # English transcription can join this weakly articulated phrase under
+    # the alternate spelling. The word IDs still come from the CTC path.
+    recognized = tuple("allright" if word == "alright" else word for word in recognized)
+    reading = tuple("allright" if word == "alright" else word for word in reading)
+    target = "".join(reading)
+    count = 0
+    for start in range(len(recognized)):
+        for end in range(start + 1, len(recognized) + 1):
+            candidate = "".join(recognized[start:end])
+            if len(candidate) >= len(target):
+                count += candidate == target
+                break
+    return count == 1
+
+
+def _read_pcm_window(audio_path: str, start_ms: int, end_ms: int) -> Any:
     if not 0 <= start_ms < end_ms:
         raise ValueError("local alignment requires a positive audio window")
-    frame_start, frame_end = start_ms * 16, end_ms * 16
+    return _read_pcm_samples(audio_path, start_ms * 16, end_ms * 16, millisecond_aligned=True)
+
+
+def _read_pcm_samples(
+    audio_path: str, frame_start: int, frame_end: int, *, millisecond_aligned: bool = False
+) -> Any:
+    import torch
+
     with wave.open(audio_path, "rb") as source:
         if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, 16000):
             raise ValueError("local alignment requires mono 16 kHz signed 16-bit PCM WAV audio")
-        frame_end = min(frame_end, source.getnframes() // 16 * 16)
+        available_frames = source.getnframes()
+        if millisecond_aligned:
+            available_frames = available_frames // 16 * 16
+        frame_end = min(frame_end, available_frames)
         if frame_start >= frame_end:
             raise ValueError("local alignment window contains no recorded PCM audio")
         source.setpos(frame_start)
@@ -683,6 +939,22 @@ def _read_pcm_window(audio_path: str, start_ms: int, end_ms: int) -> Any:
     if len(frames) != 2 * (frame_end - frame_start):
         raise ValueError("local alignment window contains truncated PCM audio")
     return torch.frombuffer(bytearray(frames), dtype=torch.int16).float().reshape(1, -1) / 32768.0
+
+
+def _ctc_log_probabilities(waveform: Any, model: Any, model_type: str, device: str) -> Any:
+    import torch
+
+    waveform = waveform.to(device)
+    if waveform.shape[-1] < 400:
+        waveform = torch.nn.functional.pad(waveform, (0, 400 - waveform.shape[-1]))
+    with torch.inference_mode():
+        if model_type == "torchaudio":
+            logits, _ = model(waveform)
+        elif model_type == "huggingface":
+            logits = model(waveform).logits
+        else:
+            raise ValueError("alignment model does not provide CTC logits")
+        return logits[0].float().log_softmax(dim=-1).cpu()
 
 
 def _score_ctc_reading(

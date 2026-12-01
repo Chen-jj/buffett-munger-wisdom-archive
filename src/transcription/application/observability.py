@@ -67,6 +67,8 @@ class EventCode(str, Enum):
     ALIGNMENT_WORD_INTERPOLATED = "alignment.word_interpolated"
     ALIGNMENT_WORD_UNRECOVERABLE = "alignment.word_unrecoverable"
     ALIGNMENT_WORD_OVERLAP = "alignment.word_overlap"
+    ALIGNMENT_WORD_BOUNDARY_REFINED = "alignment.word_boundary_refined"
+    ALIGNMENT_WORD_BOUNDARY_UNRESOLVED = "alignment.word_boundary_unresolved"
     FUSION_SURFACE_ADJUSTED = "fusion.surface_adjusted"
     FUSION_SENTENCE_TAIL_PUNCTUATION = "fusion.sentence_tail_punctuation"
     FUSION_EXACT_MATCHED = "fusion.exact_matched"

@@ -27,6 +27,7 @@ from transcription.domain import (
     TranscriptionQaPolicy,
     VadConfig,
 )
+from transcription.domain.word_boundaries import WordBoundaryPolicy
 from transcription.infrastructure import (
     FfmpegAudioExtractor,
     FfprobeMediaProbe,
@@ -62,6 +63,7 @@ DEFAULT_TRANSCRIPTION_RUNTIME = {
         "version": "interpolation.v1",
     },
     "matching_anchor_ngram_size": 3,
+    "word_boundary_policy": WordBoundaryPolicy().to_dict(),
     "official_min_alignment_score": 0.2,
     "official_min_anchor_alignment_score": 0.5,
     "vad_merge_gap_ms": 500,
@@ -152,6 +154,7 @@ class LocalTranscriptionHandler:
         self.output_root = output_root
         self.runtime = dict(runtime)
         self.process_runner = process_runner
+        self.boundary_policy = WordBoundaryPolicy(**self.runtime.get("word_boundary_policy", {}))
 
     def execute(self, command: TranscriptionCommand) -> TranscriptionResult:
         asset_id = command.asset_id
@@ -181,6 +184,9 @@ class LocalTranscriptionHandler:
             "events": events,
             "output_root": self.output_root,
         }
+        aligner = WhisperXForcedAligner(
+            whisperx_version=packages["whisperx"], boundary_policy=self.boundary_policy
+        )
         workflow = TranscriptionWorkflow(
             audio_vad_asr=AudioVadAsrService(
                 audio_extractor=_Observed(FfmpegAudioExtractor(
@@ -195,9 +201,8 @@ class LocalTranscriptionHandler:
                 **common,
             ),
             forced_alignment=ForcedAlignmentService(
-                aligner=_Observed(WhisperXForcedAligner(
-                    whisperx_version=packages["whisperx"]
-                ), counts, {"align": "alignment_calls"}),
+                aligner=_Observed(aligner, counts, {"align": "alignment_calls"}),
+                boundary_refiner=aligner,
                 **common,
             ),
             transcript_fusion=TranscriptFusionService(
