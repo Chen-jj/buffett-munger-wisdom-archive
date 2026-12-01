@@ -7,7 +7,7 @@ import json
 import re
 from typing import Any
 
-from archive_core.interfaces import StructuredTranscriptDTO
+from archive_core.interfaces import StructuredTranscriptDTO, chapter_speaker_labels
 
 from acquisition.domain import (
     Chapter,
@@ -76,9 +76,12 @@ class TranscriptNormalizer:
                 text = paragraph.get_text(" ", strip=True)
                 if text:
                     paragraphs.append(_parse_cnbc_paragraph(text))
-            chapters.append(
-                Chapter(number=number, title=title, paragraphs=tuple(paragraphs))
+            labels = chapter_speaker_labels((p.speaker_label, None) for p in paragraphs)
+            labeled_paragraphs = tuple(
+                replace(p, speaker_label=label, speaker_label_source=source.value if source else None)
+                for p, (label, source) in zip(paragraphs, labels, strict=True)
             )
+            chapters.append(Chapter(number=number, title=title, paragraphs=labeled_paragraphs))
         return Transcript(chapters=tuple(chapters))
 
 

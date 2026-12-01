@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 
 STRUCTURED_TRANSCRIPT_SCHEMA_VERSION = "acquisition.transcript.v2"
@@ -70,17 +70,44 @@ def normalize_spoken_text(text: str) -> str:
     return _SPACE_AFTER_OPENING_PUNCTUATION_RE.sub(r"\1", normalized)
 
 
+class SpeakerLabelSource(str, Enum):
+    EXPLICIT = "explicit"
+    INHERITED = "inherited"
+
+
+def chapter_speaker_labels(
+    paragraphs: Iterable[tuple[str | None, SpeakerLabelSource | None]],
+) -> Iterator[tuple[str | None, SpeakerLabelSource | None]]:
+    """Carry the last explicit speaker forward through one chapter."""
+    speaker = None
+    for label, source in paragraphs:
+        if label is not None and source is not SpeakerLabelSource.INHERITED:
+            speaker = label
+            yield speaker, SpeakerLabelSource.EXPLICIT
+        else:
+            yield speaker, SpeakerLabelSource.INHERITED if speaker is not None else None
+
+
+def _validate_speaker_label_source(
+    label: str | None, source: SpeakerLabelSource | None
+) -> None:
+    if source is not None and (label is None or not isinstance(source, SpeakerLabelSource)):
+        raise ValueError("speaker_label_source must be a SpeakerLabelSource for a known speaker")
+
+
 @dataclass(frozen=True)
 class TranscriptParagraphDTO:
     text: str
     speaker_label: str | None = None
     stage_directions: tuple[str, ...] = field(default_factory=tuple)
+    speaker_label_source: SpeakerLabelSource | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or (self.text and not self.text.strip()):
             raise ValueError("text must be a string containing spoken text or empty")
         if self.speaker_label is not None:
             _require_non_empty_string(self.speaker_label, "speaker_label")
+        _validate_speaker_label_source(self.speaker_label, self.speaker_label_source)
         object.__setattr__(self, "stage_directions", tuple(self.stage_directions))
         if not all(
             isinstance(direction, str) and bool(direction.strip())
@@ -91,15 +118,19 @@ class TranscriptParagraphDTO:
             raise ValueError("paragraph must contain text or stage_directions")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "speaker_label": self.speaker_label,
             "text": self.text,
             "stage_directions": list(self.stage_directions),
         }
+        if self.speaker_label_source is not None:
+            data["speaker_label_source"] = self.speaker_label_source.value
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TranscriptParagraphDTO":
         speaker_label = data.get("speaker_label")
+        speaker_label_source = data.get("speaker_label_source")
         if speaker_label is not None and not isinstance(speaker_label, str):
             raise ValueError("speaker_label must be a non-empty string or null")
         text = data.get("text")
@@ -112,6 +143,9 @@ class TranscriptParagraphDTO:
             text=text,
             speaker_label=speaker_label,
             stage_directions=tuple(stage_directions),
+            speaker_label_source=(
+                SpeakerLabelSource(speaker_label_source) if speaker_label_source is not None else None
+            ),
         )
 
 
@@ -173,6 +207,20 @@ class StructuredTranscriptDTO:
         object.__setattr__(self, "chapters", tuple(self.chapters))
         if not all(isinstance(chapter, TranscriptChapterDTO) for chapter in self.chapters):
             raise ValueError("chapters must contain TranscriptChapterDTO values")
+
+    def with_chapter_speaker_labels(self) -> "StructuredTranscriptDTO":
+        """Carry explicitly attributed paragraphs forward within each chapter."""
+        chapters = []
+        for chapter in self.chapters:
+            labels = chapter_speaker_labels(
+                (p.speaker_label, p.speaker_label_source) for p in chapter.paragraphs
+            )
+            paragraphs = tuple(
+                replace(paragraph, speaker_label=speaker, speaker_label_source=source)
+                for paragraph, (speaker, source) in zip(chapter.paragraphs, labels, strict=True)
+            )
+            chapters.append(replace(chapter, paragraphs=paragraphs))
+        return replace(self, chapters=tuple(chapters))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -317,6 +365,7 @@ class SourceSentenceDTO:
     text_source: TextSource
     boundary_source: BoundarySource
     boundary_status: BoundaryStatus
+    speaker_label_source: SpeakerLabelSource | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.id, "id")
@@ -335,6 +384,7 @@ class SourceSentenceDTO:
         _require_non_empty_string(self.text, "text")
         if self.speaker_label is not None:
             _require_non_empty_string(self.speaker_label, "speaker_label")
+        _validate_speaker_label_source(self.speaker_label, self.speaker_label_source)
         if not isinstance(self.text_source, TextSource):
             raise ValueError("text_source must be a TextSource")
         if not isinstance(self.boundary_source, BoundarySource):
@@ -343,7 +393,7 @@ class SourceSentenceDTO:
             raise ValueError("boundary_status must be a BoundaryStatus")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "id": self.id,
             "first_word_id": self.first_word_id,
             "last_word_id": self.last_word_id,
@@ -355,10 +405,14 @@ class SourceSentenceDTO:
             "boundary_source": self.boundary_source.value,
             "boundary_status": self.boundary_status.value,
         }
+        if self.speaker_label_source is not None:
+            data["speaker_label_source"] = self.speaker_label_source.value
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "SourceSentenceDTO":
         speaker_label = data.get("speaker_label")
+        speaker_label_source = data.get("speaker_label_source")
         if speaker_label is not None and not isinstance(speaker_label, str):
             raise ValueError("speaker_label must be a non-empty string or null")
         return cls(
@@ -372,6 +426,9 @@ class SourceSentenceDTO:
             text_source=TextSource(data.get("text_source")),
             boundary_source=BoundarySource(data.get("boundary_source")),
             boundary_status=BoundaryStatus(data.get("boundary_status")),
+            speaker_label_source=(
+                SpeakerLabelSource(speaker_label_source) if speaker_label_source is not None else None
+            ),
         )
 
 

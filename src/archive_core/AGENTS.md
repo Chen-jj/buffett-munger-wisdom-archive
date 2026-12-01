@@ -60,6 +60,8 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
   `speaker_label`，并以有序 `stage_directions` 保存不属于 spoken text 的舞台说明；纯舞台
   说明 paragraph 使用空 `text`，但 paragraph 的 `text` 和 `stage_directions` 不得同时为空。
   当前语言固定为 `en`。
+- 结构化 paragraph 和源句支持可选 `speaker_label_source`。已知姓名可记录
+  `explicit` 或 `inherited`，旧 v2 工件可省略字段。章内继承的纯 DTO 规则仅由有此来源契约的调用方启用。
 - 同一入口发布 `transcription.source-alignment.v2` 的 `SourceAlignmentDTO`、
   `TimedWordDTO`、`SourceSentenceDTO`、`SourceSectionDTO` 及其来源/边界枚举。句界来源为
   `fused_punctuation`、`speaker_change`、`document_section_change`、`document_end`；不再解析旧

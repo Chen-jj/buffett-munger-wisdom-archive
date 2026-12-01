@@ -1,6 +1,6 @@
 # 项目进度与交接
 
-最近核对 **2026-11-29（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
+最近核对 **2026-12-01（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
 
 ## 已实现、已验证
 
@@ -13,6 +13,7 @@
 | CNBC 2020 官网优先融合 | `run-fusion-3` 复用两场 `run-fusion-2` 冻结输入，仅运行融合。产出 15,512、20,414 个词及 189、168 处差异。时间、来源、输入保护和缓存复用通过。 | [NB-16](docs/archive/tasks/NB-16-cnbc-fusion-official-priority.md) · [前后审阅](output/cnbc-2020-adr0016-20261126/run-fusion-3/融合前后审阅.md) |
 | CNBC 2020 融合标点句界 v3 | 按最终融合标点切句、两类 asr_only 同等资格、先分离编辑符号，停顿留 chunking；融合 v8 为 See's./And 发布真实独立词时间。两场 743 / 1,151 句，28 个反例与 4 个连续样例通过，首轮前缀误切修复。 | [ADR-0017](docs/archive/decisions/0017-sentence-boundary-evidence.md) · [NB-17](docs/archive/tasks/NB-17-fused-punctuation-sentence-boundaries.md) · [负责人验收](output/cnbc-2020-adr0017-20261128/run-accepted-2/负责人验收.md) |
 | CNBC 2020 ASR 句尾补词标点 | 融合 v9 按双边词锚与有效句末去除五处提前句号。两场完整回放得到 740 / 1,149 句，其余断点、说话人、章节和逐词时序来源通过核对。 | [ADR-0019](docs/archive/decisions/0019-fusion-asr-sentence-tail-punctuation.md) · [NB-18](docs/archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) |
+| CNBC 章内说话人 | 采集、融合与源句保留显式和继承来源。两场分别补齐 321、449 个段落，全部句界位置和逐词时间锚经对照核验。用户确认长续段、短接话和插话三个片段。 | [ADR-0022](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) · [NB-21](docs/archive/tasks/NB-21-cnbc-speaker-labels.md) |
 | 最新固定样本迭代 | 生产切分是 `english-typed-cue-dp.v8`（84 字符逻辑 cue，上屏布局由 rendering 负责）；comparison-v9 是实验编号。英文 165 块，真实初译和编辑后发布 166 cue 的唯一权威稿及 623 秒诊断样片；五阶段复用为零昂贵调用、零阶段改写。未重跑 ASR/词对齐。 | [ADR-0013](docs/archive/decisions/0013-typed-chunking-quality-and-regression.md) · [NB-12 最终验收](docs/archive/tasks/NB-12-chunking-quality-iteration.md#2026-11-15负责人目视范围与验收后doc-only收尾) |
 | 面向用户的入口 | `src/cli/` 和 `src/webui/` 仍是脚手架，没有可用的 CLI 或评审 Web UI；不在当前实施队列。 | [CLI 指南](src/cli/AGENTS.md) · [Web UI 指南](src/webui/AGENTS.md) |
 

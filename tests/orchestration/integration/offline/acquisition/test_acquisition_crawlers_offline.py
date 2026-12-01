@@ -87,10 +87,12 @@ def test_cnbc_crawler_discovers_full_sessions_and_parses_transcript_metadata(
         TranscriptParagraph(
             text="Good morning. We welcome shareholders to the annual meeting.",
             speaker_label="WARREN BUFFETT",
+            speaker_label_source="explicit",
         ),
         TranscriptParagraph(
             text="We will answer questions as clearly as possible.",
             speaker_label="CHARLIE MUNGER",
+            speaker_label_source="explicit",
         ),
     )
     assert "capital allocation" in morning.transcript.full_text

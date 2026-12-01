@@ -214,25 +214,40 @@ def test_transcript_normalizer_separates_speakers_colons_and_stage_directions() 
     ].paragraphs
 
     assert paragraphs == (
-        TranscriptParagraph(text="Good morning.", speaker_label="WARREN BUFFETT"),
-        TranscriptParagraph(text="A paragraph without a speaker."),
         TranscriptParagraph(
-            text="Can you hear me?", speaker_label="UNKNOWN SPEAKER"
+            text="Good morning.", speaker_label="WARREN BUFFETT", speaker_label_source="explicit"
         ),
         TranscriptParagraph(
-            text="Berkshire: then and now.", speaker_label="WARREN BUFFETT"
+            text="A paragraph without a speaker.", speaker_label="WARREN BUFFETT",
+            speaker_label_source="inherited",
         ),
-        TranscriptParagraph(text="Thank you.", speaker_label="WALTER E. SCOTT, JR."),
+        TranscriptParagraph(
+            text="Can you hear me?", speaker_label="UNKNOWN SPEAKER", speaker_label_source="explicit"
+        ),
+        TranscriptParagraph(
+            text="Berkshire: then and now.", speaker_label="WARREN BUFFETT", speaker_label_source="explicit"
+        ),
+        TranscriptParagraph(
+            text="Thank you.", speaker_label="WALTER E. SCOTT, JR.", speaker_label_source="explicit"
+        ),
         TranscriptParagraph(
             text="We agree. Thank you again.",
             speaker_label="WARREN BUFFETT",
             stage_directions=("APPLAUSE", "LAUGHTER"),
+            speaker_label_source="explicit",
         ),
-        TranscriptParagraph(text="", stage_directions=("MUSIC",)),
-        TranscriptParagraph(text="Question: What makes a durable moat?"),
+        TranscriptParagraph(
+            text="", stage_directions=("MUSIC",), speaker_label="WARREN BUFFETT",
+            speaker_label_source="inherited",
+        ),
+        TranscriptParagraph(
+            text="Question: What makes a durable moat?", speaker_label="WARREN BUFFETT",
+            speaker_label_source="inherited",
+        ),
         TranscriptParagraph(
             text="We own (through subsidiaries) several businesses.",
             speaker_label="WARREN BUFFETT",
+            speaker_label_source="explicit",
         ),
     )
 

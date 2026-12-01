@@ -12,6 +12,7 @@ from typing import AbstractSet, Any, Mapping, Sequence
 
 from archive_core.interfaces import (
     MatchType,
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TextSource,
     TimedWordDTO,
@@ -687,6 +688,7 @@ class OfficialTranscriptToken:
     chapter_number: int
     paragraph_index: int
     speaker_label: str | None
+    speaker_label_source: SpeakerLabelSource | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.id, "id")
@@ -703,9 +705,13 @@ class OfficialTranscriptToken:
         _require_int(self.paragraph_index, "paragraph_index", minimum=1)
         if self.speaker_label is not None:
             _require_text(self.speaker_label, "speaker_label")
+        if self.speaker_label_source is not None and (
+            self.speaker_label is None or not isinstance(self.speaker_label_source, SpeakerLabelSource)
+        ):
+            raise ValueError("speaker_label_source must be a SpeakerLabelSource for a known speaker")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "id": self.id,
             "text": self.text,
             "normalized": list(self.normalized),
@@ -714,10 +720,14 @@ class OfficialTranscriptToken:
             "paragraph_index": self.paragraph_index,
             "speaker_label": self.speaker_label,
         }
+        if self.speaker_label_source is not None:
+            data["speaker_label_source"] = self.speaker_label_source.value
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "OfficialTranscriptToken":
         normalized = _require_sequence(data.get("normalized", []), "normalized")
+        speaker_label_source = data.get("speaker_label_source")
         return cls(
             id=data.get("id"),
             text=data.get("text"),
@@ -726,6 +736,9 @@ class OfficialTranscriptToken:
             chapter_number=data.get("chapter_number"),
             paragraph_index=data.get("paragraph_index"),
             speaker_label=data.get("speaker_label"),
+            speaker_label_source=(
+                SpeakerLabelSource(speaker_label_source) if speaker_label_source is not None else None
+            ),
         )
 
 
@@ -866,6 +879,7 @@ def build_official_tokens(
                             chapter_number=chapter.number,
                             paragraph_index=paragraph_index,
                             speaker_label=paragraph.speaker_label,
+                            speaker_label_source=paragraph.speaker_label_source,
                         )
                     )
             ignored.extend(

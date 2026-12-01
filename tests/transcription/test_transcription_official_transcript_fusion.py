@@ -13,6 +13,8 @@ from archive_core.domain import AssetId
 from archive_core.interfaces import (
     BoundarySource,
     MatchType,
+    SourceSentenceDTO,
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TextSource,
     TimingSource,
@@ -345,6 +347,109 @@ def _service(
         output_root=str(output_root),
     )
     return service, log, report
+
+
+@pytest.mark.parametrize("source", ("cnbc", "generic"))
+def test_official_fusion_preserves_chapter_speaker_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str,
+) -> None:
+    monkeypatch.setitem(globals(), "ASSET_ID", AssetId(source, "1994", "morning"))
+    store = MemoryArtifactStore()
+    texts = tuple("Let me finish. Greg, you've been watching Yeah. Yeah. Before introductions. Thanks.".split())
+    aligned = _aligned_input(store, tmp_path, texts)
+    transcript = StructuredTranscriptDTO(
+        "en",
+        (
+            TranscriptChapterDTO(1, "Opening", (
+                TranscriptParagraphDTO("Let me", "WARREN BUFFETT"),
+                TranscriptParagraphDTO("finish."),
+                TranscriptParagraphDTO("Greg, you've been watching"),
+                TranscriptParagraphDTO("Yeah.", "GREG ABEL"),
+                TranscriptParagraphDTO("Yeah."),
+            )),
+            TranscriptChapterDTO(2, "Questions", (
+                TranscriptParagraphDTO("Before introductions."),
+                TranscriptParagraphDTO("Thanks.", "BECKY QUICK"),
+            )),
+        ),
+    )
+    official = _official_input(store, tmp_path, transcript)
+    chapters_bytes = store.files[official.path]
+    service, _, _ = _service(store, tmp_path)
+
+    result = service.execute(aligned, official=official)
+
+    assert [w.text for w in result.words] == list(texts)
+    assert [(w.start_ms, w.end_ms) for w in result.words] == [
+        (w.start_ms, w.end_ms) for w in aligned.artifact.words
+    ]
+    assert store.files[official.path] == chapters_bytes
+    assert result.artifact.chapters_sha256 == official.sha256
+    saved = TranscriptFusionArtifact.from_dict(store.read_json(result.path))
+    assert saved.official_tokens == result.artifact.official_tokens
+    assert service.execute(aligned, official=official).cache_hit
+
+    policy = SentenceBoundaryPolicy()
+    sentences = recover_sentences(
+        result.words, aligned.artifact.words, saved.official_tokens,
+        RuleBasedSentenceBoundaryDetector().detect(texts, policy), policy,
+    ).sentences
+    assert [sentence.text for sentence in sentences] == [
+        "Let me finish.", "Greg, you've been watching", "Yeah.", "Yeah.",
+        "Before introductions.", "Thanks.",
+    ]
+    assert sentences[1].boundary_source is BoundarySource.SPEAKER_CHANGE
+    assert sentences[2].boundary_source is BoundarySource.FUSED_PUNCTUATION
+    assert [SourceSentenceDTO.from_dict(s.to_dict()) for s in sentences] == list(sentences)
+    if source == "cnbc":
+        assert saved.official_tokens[0].speaker_label_source is SpeakerLabelSource.EXPLICIT
+        assert saved.official_tokens[2].speaker_label_source is SpeakerLabelSource.INHERITED
+        assert [s.speaker_label for s in sentences] == [
+            "WARREN BUFFETT", "WARREN BUFFETT", "GREG ABEL", "GREG ABEL", None, "BECKY QUICK",
+        ]
+        assert [s.speaker_label_source for s in sentences] == [
+            SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED,
+            SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED,
+            None, SpeakerLabelSource.EXPLICIT,
+        ]
+    else:
+        assert all(token.speaker_label_source is None for token in saved.official_tokens)
+        assert [s.speaker_label for s in sentences] == [
+            "WARREN BUFFETT", None, "GREG ABEL", None, None, "BECKY QUICK",
+        ]
+        assert all(s.speaker_label_source is None for s in sentences)
+
+
+@pytest.mark.parametrize("stage_only_label", (False, True))
+def test_inherited_speaker_does_not_add_surname_correction_evidence(
+    tmp_path: Path, stage_only_label: bool,
+) -> None:
+    store = MemoryArtifactStore()
+    texts = tuple("I recognize Ms. Debbie Bosonic, and yield the floor. I make a motion.".split())
+    aligned = _aligned_input(store, tmp_path, texts)
+    introduction = TranscriptParagraphDTO("I recognize Ms. Debbie Bosanek, and yield the floor.", "CHAIR")
+    response = (
+        (
+            TranscriptParagraphDTO("", "DEBBIE BOSANEK", ("Applause",)),
+            TranscriptParagraphDTO("I make a motion."),
+        )
+        if stage_only_label else
+        (TranscriptParagraphDTO("I make a motion.", "DEBBIE BOSANEK"),)
+    )
+    transcript = StructuredTranscriptDTO(
+        "en", (TranscriptChapterDTO(1, "", (introduction, *response)),)
+    )
+    official = _official_input(store, tmp_path, transcript)
+    service, _, _ = _service(store, tmp_path, FakeOfficialAligner())
+
+    result = service.execute(
+        aligned, official=official, official_alignment_config=_alignment_config()
+    )
+
+    assert result.artifact.official_tokens[-1].speaker_label_source is (
+        SpeakerLabelSource.INHERITED if stage_only_label else SpeakerLabelSource.EXPLICIT
+    )
+    assert result.words[4].text == ("Bosonic," if stage_only_label else "Bosanek,")
 
 
 @pytest.mark.parametrize("boundary", ("paragraph", "chapter", "speaker"))

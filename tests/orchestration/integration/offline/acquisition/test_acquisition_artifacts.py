@@ -40,10 +40,13 @@ def _sample_result(
                             text="Welcome to the meeting.",
                             speaker_label="WARREN BUFFETT",
                             stage_directions=("APPLAUSE",),
+                            speaker_label_source="explicit",
                         ),
                         TranscriptParagraph(
                             text="",
+                            speaker_label="WARREN BUFFETT",
                             stage_directions=("BREAK",),
+                            speaker_label_source="inherited",
                         ),
                     ),
                 ),
@@ -99,11 +102,13 @@ def test_writer_uses_archive_core_flat_workspace_and_writes_contract_files(
                 "paragraphs": [
                     {
                         "speaker_label": "WARREN BUFFETT",
+                        "speaker_label_source": "explicit",
                         "text": "Welcome to the meeting.",
                         "stage_directions": ["APPLAUSE"],
                     },
                     {
-                        "speaker_label": None,
+                        "speaker_label": "WARREN BUFFETT",
+                        "speaker_label_source": "inherited",
                         "text": "",
                         "stage_directions": ["BREAK"],
                     },
@@ -114,7 +119,7 @@ def test_writer_uses_archive_core_flat_workspace_and_writes_contract_files(
     assert StructuredTranscriptDTO.from_dict(chapters_data).to_dict() == chapters_data
     transcript_text = (output_dir / "transcript.txt").read_text(encoding="utf-8")
     assert "WARREN BUFFETT: [APPLAUSE] Welcome to the meeting." in transcript_text
-    assert "[BREAK]" in transcript_text
+    assert "\n[BREAK]" in transcript_text
 
     meta = json.loads((output_dir / "meta.json").read_text(encoding="utf-8"))
     assert meta["schema_version"] == "acquisition.source-metadata.v1"

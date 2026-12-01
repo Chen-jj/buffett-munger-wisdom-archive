@@ -14,6 +14,7 @@ from archive_core.interfaces import (
     SourceAlignmentDTO,
     SourceSectionDTO,
     SourceSentenceDTO,
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TextSource,
     TimedWordDTO,
@@ -97,6 +98,7 @@ class SentenceBoundaryFailure(RuntimeError):
 @dataclass(frozen=True)
 class _WordContext:
     speaker_label: str | None
+    speaker_label_source: SpeakerLabelSource | None
     has_official_context: bool
 
 
@@ -184,7 +186,7 @@ def recover_sentences(
             continue
 
         sentence_words = timed_words[start : index + 1]
-        sentence_speaker = _sentence_speaker(contexts[start : index + 1])
+        sentence_speaker, speaker_source = _sentence_speaker(contexts[start : index + 1])
         sentence = SourceSentenceDTO(
             id=f"s{len(sentences) + 1}",
             first_word_id=sentence_words[0].id,
@@ -193,6 +195,7 @@ def recover_sentences(
             end_ms=sentence_words[-1].end_ms,
             text=reconstruct_sentence_text(sentence_words),
             speaker_label=sentence_speaker,
+            speaker_label_source=speaker_source,
             text_source=_sentence_text_source(sentence_words),
             boundary_source=decision.source,
             boundary_status=decision.status,
@@ -239,19 +242,24 @@ def _build_contexts(
                 "fusion word references an unknown aligned or official word"
             ) from error
         official_contexts = {
-            (token.chapter_index, token.paragraph_index, token.speaker_label)
+            (
+                token.chapter_index, token.paragraph_index,
+                token.speaker_label, token.speaker_label_source,
+            )
             for token in mapped_official
         }
         if len(official_contexts) > 1:
             raise SentenceBoundaryFailure(
                 "one fused word must not cross official paragraph or speaker context"
             )
-        speaker = official_contexts.pop()[2] if official_contexts else None
-        contexts.append(_WordContext(speaker, bool(mapped_official)))
+        _, _, speaker, source = next(iter(official_contexts), (None, None, None, None))
+        contexts.append(_WordContext(speaker, source, bool(mapped_official)))
     return tuple(contexts)
 
 
-def _sentence_speaker(contexts: Sequence[_WordContext]) -> str | None:
+def _sentence_speaker(
+    contexts: Sequence[_WordContext],
+) -> tuple[str | None, SpeakerLabelSource | None]:
     labels = {
         context.speaker_label
         for context in contexts
@@ -259,7 +267,11 @@ def _sentence_speaker(contexts: Sequence[_WordContext]) -> str | None:
     }
     if len(labels) > 1:
         raise SentenceBoundaryFailure("a sentence must not cross reliable speakers")
-    return next(iter(labels), None)
+    sources = {context.speaker_label_source for context in contexts}
+    for source in (SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED):
+        if source in sources:
+            return next(iter(labels)), source
+    return next(iter(labels), None), None
 
 
 def _sentence_text_source(words: Sequence[TimedWordDTO]) -> TextSource:

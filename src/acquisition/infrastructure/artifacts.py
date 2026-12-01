@@ -10,6 +10,7 @@ from typing import Any
 
 from archive_core.application import build_asset_workspace
 from archive_core.interfaces import (
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TranscriptChapterDTO,
     TranscriptParagraphDTO,
@@ -93,6 +94,10 @@ def _structured_transcript(transcript: Transcript) -> StructuredTranscriptDTO:
                         text=paragraph.text,
                         speaker_label=paragraph.speaker_label,
                         stage_directions=paragraph.stage_directions,
+                        speaker_label_source=(
+                            SpeakerLabelSource(paragraph.speaker_label_source)
+                            if paragraph.speaker_label_source is not None else None
+                        ),
                     )
                     for paragraph in chapter.paragraphs
                 ),

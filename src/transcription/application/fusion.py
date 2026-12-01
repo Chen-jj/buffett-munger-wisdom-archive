@@ -15,6 +15,7 @@ from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId, ArtifactType, canonical_filename
 from archive_core.interfaces import (
     MatchType,
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TextSource,
     TimedWordDTO,
@@ -869,6 +870,11 @@ class TranscriptFusionService:
         chapters_sha256 = self._validate_official(
             official, chapters_path
         )
+        transcript = official.transcript
+        speaker_policy = {}
+        if asset_id.source == "cnbc":
+            transcript = transcript.with_chapter_speaker_labels()
+            speaker_policy = {"speaker_label_policy": "cnbc-chapter-speaker-labels.v1"}
         fusion_path = str(
             workspace / canonical_filename(ArtifactType.TRANSCRIPT_FUSION)
         )
@@ -879,6 +885,7 @@ class TranscriptFusionService:
                 "chapters_sha256": chapters_sha256,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
+                **speaker_policy,
                 "sentence_tail_punctuation": "asr-sentence-tail.v3",
                 "official_aligner": (
                     self.official_aligner.identity.to_dict()
@@ -924,7 +931,7 @@ class TranscriptFusionService:
             )
 
         official_tokens, ignored_content = build_official_tokens(
-            official.transcript, selected_normalization
+            transcript, selected_normalization
         )
         try:
             plans = plan_transcript_fusion(
@@ -1038,6 +1045,7 @@ class TranscriptFusionService:
             provenance={
                 "aligned_asr_sha256": aligned_record.sha256,
                 "chapters_sha256": chapters_sha256,
+                **speaker_policy,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
                 "official_aligner": (
@@ -1100,7 +1108,10 @@ class TranscriptFusionService:
         validations: list[LocalAlignmentValidation] = []
         excluded_asr: list[ExcludedAsrWord] = []
         adjusted: dict[str, AlignedAsrWord] = {}
-        speaker_labels = frozenset(token.speaker_label for token in official if token.speaker_label)
+        speaker_labels = frozenset(
+            token.speaker_label for token in official
+            if token.speaker_label and token.speaker_label_source is not SpeakerLabelSource.INHERITED
+        )
         gap_types = {MatchType.ASR_ONLY, MatchType.OFFICIAL_ONLY}
         plan_index = 0
         while plan_index < len(plans):

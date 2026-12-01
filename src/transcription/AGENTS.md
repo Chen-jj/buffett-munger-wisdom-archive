@@ -196,12 +196,15 @@
 - reliable speaker 变化强制切句。同章前向可靠 speaker 仅用于换人检测，章变化清空；当前
   源句尚无官网来源上下文时，不能把纯 ASR-only `Okay,`、`Well,` 等回答前缀归给前位而误切。
   不向未知问题反向填入回答者标签，可靠身份不足时保持未知。
+- CNBC 融合从同章显式段落继承说话人，库存旧版段落在验证原文件散列后适用同一规则。
+  融合 cache key 额外绑定 `speaker_label_policy`，上游声学缓存继续可复用。
 - 不依据停顿、ASR segment、段落或词数强切，不保留 pause/fallback 政策或发布数量门槛。
   无标点文末使用 `document_end` 收尾；完成事件记录 `document_end_count`。字幕行宽、阅读速度
   和 cue 时长不属于句界输入。旧 sentence policy 及旧边界来源枚举直接拒绝，不作兼容解析。
 - canonical 发布前必须构造并 round-trip `archive_core.interfaces.SourceAlignmentDTO`，让公共 DTO
   校验稳定 ID、整数毫秒、时间单调、连续且恰好一次的 sentence 覆盖、冗余首尾时间和可重建文字。
-  `speaker_label` 只来自映射后的结构化官网 token；identity/YouTube 路径保持 `null`。
+  `speaker_label` 只来自映射后的结构化官网 token，identity/YouTube 路径保持 `null`。
+  源句有显式段落证据时记录 `speaker_label_source: explicit`，只有继承证据时记录 `inherited`。
 - sentence cache key 包含 fused/aligned 输入 SHA-256、official/identity mode、detector identity 和
   完整 boundary/section policy 及 chapter 输入 checksum。cache hit 仍须验证 canonical
   path/size/SHA-256 与公共 DTO；stale canonical 只有

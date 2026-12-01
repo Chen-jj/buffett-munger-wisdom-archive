@@ -71,11 +71,12 @@ class MediaReference:
 
 @dataclass(frozen=True)
 class TranscriptParagraph:
-    """One source-neutral transcript paragraph and its explicit metadata."""
+    """One source-neutral transcript paragraph and its metadata."""
 
     text: str
     speaker_label: str | None = None
     stage_directions: tuple[str, ...] = field(default_factory=tuple)
+    speaker_label_source: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or (self.text and not self.text.strip()):
@@ -86,6 +87,10 @@ class TranscriptParagraph:
                 or not self.speaker_label.strip()
             ):
                 raise ValueError("speaker_label must be a non-empty string or None")
+        if self.speaker_label_source is not None and (
+            self.speaker_label is None or self.speaker_label_source not in ("explicit", "inherited")
+        ):
+            raise ValueError("speaker_label_source requires a known speaker and recognized source")
         object.__setattr__(self, "stage_directions", tuple(self.stage_directions))
         if not all(
             isinstance(direction, str) and direction.strip()
@@ -101,14 +106,19 @@ class TranscriptParagraph:
         if self.text:
             parts.append(self.text)
         body = " ".join(parts)
-        return f"{self.speaker_label}: {body}" if self.speaker_label else body
+        if self.speaker_label and self.speaker_label_source != "inherited":
+            return f"{self.speaker_label}: {body}"
+        return body
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "speaker_label": self.speaker_label,
             "text": self.text,
             "stage_directions": list(self.stage_directions),
         }
+        if self.speaker_label_source is not None:
+            data["speaker_label_source"] = self.speaker_label_source
+        return data
 
 
 @dataclass(frozen=True)

@@ -95,6 +95,7 @@ def test_cnbc_transcript_repairs_misdecoded_punctuation_in_page() -> None:
         text="I didn’t — well…",
         speaker_label="WARREN BUFFETT",
         stage_directions=("Laughter",),
+        speaker_label_source="explicit",
     )
 
 

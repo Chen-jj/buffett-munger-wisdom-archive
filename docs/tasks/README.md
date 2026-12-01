@@ -2,6 +2,8 @@
 
 暂无活跃实施任务。[NB-20 问句右锚与已排除官网前缀](../archive/tasks/NB-20-question-tail-excluded-prefix.md) 已验收归档。
 
+[NB-21 CNBC 逐字稿说话人标签](../archive/tasks/NB-21-cnbc-speaker-labels.md) 随 ADR-0022 归档。
+
 [NB-19 融合问句句尾标点与回归](../archive/tasks/NB-19-fusion-question-tail-punctuation.md) 已验收归档。
 
 [NB-18 融合句尾补词标点与两场句界回归](../archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) 已验收归档。

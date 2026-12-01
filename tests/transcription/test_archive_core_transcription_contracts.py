@@ -11,6 +11,7 @@ from archive_core.interfaces import (
     SourceAlignmentDTO,
     SourceSectionDTO,
     SourceSentenceDTO,
+    SpeakerLabelSource,
     StructuredTranscriptDTO,
     TextSource,
     TimedWordDTO,
@@ -206,6 +207,66 @@ def test_structured_transcript_round_trips_explicit_versioned_shape() -> None:
         ],
     }
     assert StructuredTranscriptDTO.from_dict(data).to_dict() == data
+
+
+def test_chapter_speaker_labels_keep_provenance_and_reset_at_new_chapters() -> None:
+    explicit = SpeakerLabelSource.EXPLICIT
+    inherited = SpeakerLabelSource.INHERITED
+    transcript = StructuredTranscriptDTO(
+        "en",
+        (
+            TranscriptChapterDTO(
+                1, "Opening",
+                (
+                    TranscriptParagraphDTO("Opening words."),
+                    TranscriptParagraphDTO("Good morning.", "WARREN BUFFETT"),
+                    TranscriptParagraphDTO("Let's start."),
+                    TranscriptParagraphDTO("", stage_directions=("Applause",)),
+                    TranscriptParagraphDTO("Thank you.", "GREG ABEL"),
+                    TranscriptParagraphDTO("Yes."),
+                ),
+            ),
+            TranscriptChapterDTO(
+                2, "Questions",
+                (
+                    TranscriptParagraphDTO("First question."),
+                    TranscriptParagraphDTO("I agree.", "GREG ABEL", speaker_label_source=inherited),
+                    TranscriptParagraphDTO("And why?"),
+                    TranscriptParagraphDTO("Another question.", "BECKY QUICK"),
+                ),
+            ),
+        ),
+    )
+
+    labeled = transcript.with_chapter_speaker_labels()
+
+    assert [
+        [(p.speaker_label, p.speaker_label_source) for p in chapter.paragraphs]
+        for chapter in labeled.chapters
+    ] == [
+        [(None, None), ("WARREN BUFFETT", explicit), ("WARREN BUFFETT", inherited),
+         ("WARREN BUFFETT", inherited), ("GREG ABEL", explicit), ("GREG ABEL", inherited)],
+        [(None, None), (None, None), (None, None), ("BECKY QUICK", explicit)],
+    ]
+    assert [
+        [(p.text, p.stage_directions) for p in chapter.paragraphs]
+        for chapter in labeled.chapters
+    ] == [
+        [(p.text, p.stage_directions) for p in chapter.paragraphs]
+        for chapter in transcript.chapters
+    ]
+    assert labeled.with_chapter_speaker_labels() == labeled
+    assert StructuredTranscriptDTO.from_dict(labeled.to_dict()) == labeled
+
+
+@pytest.mark.parametrize(
+    ("speaker", "source"), ((None, "explicit"), ("WARREN BUFFETT", "guessed"))
+)
+def test_speaker_label_source_requires_a_valid_source_and_known_speaker(speaker, source) -> None:
+    with pytest.raises(ValueError):
+        TranscriptParagraphDTO.from_dict(
+            {"text": "Good morning.", "speaker_label": speaker, "speaker_label_source": source}
+        )
 
 
 @pytest.mark.parametrize("speaker_label", [0, False, [], {}])
