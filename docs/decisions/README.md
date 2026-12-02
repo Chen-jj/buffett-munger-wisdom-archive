@@ -1,6 +1,10 @@
 # 当前 ADR
 
-暂无活跃 ADR。[ADR-0026 音频说话人分段与超短块停顿优先](../archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) 已实施归档。
+[ADR-0029 跨词域名的最小硬保护](../archive/decisions/0029-split-domain-protection.md) 已实施归档。
+
+[ADR-0028 英文分块末轮按标点长停顿切分](../archive/decisions/0028-final-punctuation-pause-split.md) 已实施归档。
+
+[ADR-0026 音频说话人分段与超短块停顿优先](../archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) 已实施归档。
 
 [ADR-0023 英文分块的换人边界、短块、超时救援与相邻句合块](../archive/decisions/0023-chunking-speaker-change-guard.md) 已实施归档。
 

@@ -3,41 +3,26 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import re
 from typing import Any, Mapping, Sequence
+
+from archive_core.domain import (
+    DEFAULT_ENGLISH_ABBREVIATIONS,
+    is_english_initial,
+    is_split_domain,
+    word_lexical_surface,
+)
 
 
 SENTENCE_BOUNDARY_POLICY_VERSION = "sentence-boundary.v3"
 
-_OPENING_PUNCTUATION = "\"'\u201c\u2018([{"
-_CLOSING_PUNCTUATION = "\"'\u201d\u2019)]}"
-_INITIAL_RE = re.compile(r"^[A-Za-z]\.$")
-_DOMAIN_SUFFIXES = frozenset({"com", "edu", "gov", "int", "mil", "net", "org"})
 _CONTEXTUAL_ABBREVIATIONS = frozenset({"etc."})
-_DEFAULT_ABBREVIATIONS = (
-    "co.",
-    "corp.",
-    "dr.",
-    "e.g.",
-    "etc.",
-    "i.e.",
-    "inc.",
-    "jr.",
-    "mr.",
-    "mrs.",
-    "ms.",
-    "prof.",
-    "sr.",
-    "st.",
-    "vs.",
-)
 
 
 @dataclass(frozen=True)
 class SentenceBoundaryPolicy:
     """Versioned evidence rules for sentence recovery."""
 
-    abbreviations: tuple[str, ...] = field(default_factory=lambda: _DEFAULT_ABBREVIATIONS)
+    abbreviations: tuple[str, ...] = field(default_factory=lambda: DEFAULT_ENGLISH_ABBREVIATIONS)
     version: str = SENTENCE_BOUNDARY_POLICY_VERSION
 
     def __post_init__(self) -> None:
@@ -60,7 +45,7 @@ class SentenceBoundaryPolicy:
     def from_dict(cls, data: Mapping[str, Any]) -> "SentenceBoundaryPolicy":
         if set(data) - {"version", "abbreviations"}:
             raise ValueError("sentence boundary policy contains unsupported fields")
-        abbreviations = data.get("abbreviations", _DEFAULT_ABBREVIATIONS)
+        abbreviations = data.get("abbreviations", DEFAULT_ENGLISH_ABBREVIATIONS)
         if not isinstance(abbreviations, Sequence) or isinstance(
             abbreviations, (str, bytes, bytearray)
         ):
@@ -76,7 +61,7 @@ def has_terminal_punctuation(text: str) -> bool:
 
     if not isinstance(text, str) or not text.strip():
         raise ValueError("text must be a non-empty string")
-    lexical = text.strip().rstrip(_CLOSING_PUNCTUATION)
+    lexical = word_lexical_surface(text)
     return lexical.endswith((".", "?", "!")) and not lexical.endswith("...")
 
 
@@ -91,7 +76,7 @@ def is_sentence_terminal(
         raise ValueError("words must not be empty")
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(words):
         raise ValueError("index must identify a word")
-    text = _lexical_surface(words[index])
+    text = word_lexical_surface(words[index])
     if text.endswith(("?", "!")):
         return True
     if not text.endswith(".") or text.endswith("..."):
@@ -102,18 +87,13 @@ def is_sentence_terminal(
             return index + 1 == len(words) or _starts_with_uppercase(words[index + 1])
         return False
     if index + 1 < len(words):
-        if _INITIAL_RE.fullmatch(text) is not None:
+        if is_english_initial(text):
             return False
-        next_surface = _lexical_surface(words[index + 1]).rstrip(".,;:?!")
-        if next_surface in _DOMAIN_SUFFIXES and text[:-1].replace("-", "").isalnum():
+        if is_split_domain(words[index], words[index + 1], abbreviations=policy.abbreviations):
             return False
     return True
 
 
-def _lexical_surface(text: str) -> str:
-    return text.strip().lstrip(_OPENING_PUNCTUATION).rstrip(_CLOSING_PUNCTUATION)
-
-
 def _starts_with_uppercase(text: str) -> bool:
-    lexical = _lexical_surface(text)
+    lexical = word_lexical_surface(text)
     return bool(lexical) and lexical[0].isupper()

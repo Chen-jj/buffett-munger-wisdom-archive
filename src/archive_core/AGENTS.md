@@ -28,6 +28,7 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
 - `application/`：仅当用例真正跨模块时才放这里，如解析资产工作区、校验工件 manifest。
 - `infrastructure/`：读写核心 manifest 的最小共享适配器（仅当不属于某个具体功能模块时）。
 - `interfaces/`：供 CLI、Web UI、review、orchestration 使用的 DTO 与序列化器。
+- ADR-0029 的跨词域名识别为共享纯文本规则，沿用英文词面的包裹标点、默认缩写和首字母判断。
 
 ## 技术方向
 

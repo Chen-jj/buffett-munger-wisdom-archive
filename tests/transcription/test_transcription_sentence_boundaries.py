@@ -442,14 +442,30 @@ def test_ellipsis_does_not_mark_a_terminal_boundary(official: bool, ellipsis: st
 
 
 @pytest.mark.parametrize("official", (False, True))
-def test_domain_period_is_internal_but_following_period_can_end_sentence(official: bool) -> None:
+@pytest.mark.parametrize(("domain_words", "ending_ids"), [
+    (("berkshirehathaway.", "com."), ["w3", "w4"]),
+    (("(research-lab.", "edu.)"), ["w3", "w4"]),
+    (("standby.", "Next."), ["w2", "w3", "w4"]),
+])
+def test_sentence_boundaries_respect_split_domains_and_keep_terminal_periods(
+    official: bool, domain_words: tuple[str, str], ending_ids: list[str]
+) -> None:
     plan = _plan(
-        ("Visit", "berkshirehathaway.", "com.", "Done."),
+        ("Visit", *domain_words, "Done."),
         official=official,
         starts=(100, 220, 320, 440),
     )
 
-    assert [sentence.last_word_id for sentence in plan.sentences] == ["w3", "w4"]
+    assert [sentence.last_word_id for sentence in plan.sentences] == ending_ids
+
+
+def test_custom_sentence_abbreviations_keep_precedence_and_can_exclude_defaults() -> None:
+    policy = _policy(abbreviations=("dept.",))
+    added = _plan(("The", "Dept.", "assigned", "it."), policy=policy)
+    removed = _plan(("Visit", "Inc.", "net.", "Done."), policy=policy)
+
+    assert [sentence.last_word_id for sentence in added.sentences] == ["w4"]
+    assert [sentence.last_word_id for sentence in removed.sentences] == ["w3", "w4"]
 
 
 def test_segment_change_is_weak_and_does_not_split_complete_sentence() -> None:

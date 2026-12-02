@@ -33,6 +33,10 @@
 
 [ADR-0024 声学词边界](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 与 [ADR-0022 说话人标签](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) 已验收归档。[ADR-0023 英文分块](docs/archive/decisions/0023-chunking-speaker-change-guard.md) 已完成单项和组合的技术验收。实际显示、双语同屏量和相关片段核听待对应阶段授权后复核。 [NB-23 验收](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
 
+2026-12-02，复现两场 v10 的 1,674／2,165 块并核对全部 49 个跨源句合块。用户确认跨句提前量作为观察数据。句内标点长停顿已按 [ADR-0028](docs/archive/decisions/0028-final-punctuation-pause-split.md) 实施，空档至少 1.5 秒，两边基础窗各至少 2 秒。v11 冻结回放为 1,675／2,165 块，仅新增 Part 1 `s516` 切点，原切点和告警保持。完整离线 **3154 通过、1 跳过、6 排除**。实际听看待复核。 [NB-25 验收](docs/archive/tasks/NB-25-final-punctuation-pause-split.md#负责人验收)
+
+2026-12-02，[ADR-0029 跨词域名的最小硬保护](docs/archive/decisions/0029-split-domain-protection.md) 已实施。v12 只移动 Part 1 `s675` 的一处切点，域名两词同块。两场仍为 1,675／2,165 块、739／1,343 条告警，保留 ADR-0028 的长停顿切点。完整离线 **3169 通过、1 跳过、6 排除**。实际听看待复核，金额与固定短语的保护范围待讨论。 [NB-26 验收](docs/archive/tasks/NB-26-split-domain-protection.md#负责人验收)
+
 ADR-0017 已完成并归档。当前回归基线位于 `output/cnbc-2020-adr0017-20261128/run-accepted-2`，融合身份 `monotonic-local-dp.v8`，词数 15,504 / 20,400；句界身份 `sentence-boundary.v3`，句数 743 / 1,151。v8 保留用户确认的 v7 选稿裁决，仅将 E11 的跨句组合拆成有真实逐词时间的两个词条。原 v7 基线及全部旧产物保留。[实际输入与输出](output/cnbc-2020-adr0017-20261128/run-accepted-2/replay_receipt.json)
 
 ADR-0019 至 ADR-0021 已验收归档，目前没有活跃实施任务。最新融合和句界工件位于 `output/cnbc-2020-adr0021-20261129/run-accepted-2`，Part 1 为 740 句，Part 2 为 1,147 句。`around?` 和 `yet?` 均并回各自问句，`No,` 的排除记录完整。Part 2 `required capital`、`yet?` 和 `around?` 的文本回归通过，未新增核听。 [ADR-0021](docs/archive/decisions/0021-fusion-question-tail-excluded-prefix.md) · [实际回放](output/cnbc-2020-adr0021-20261129/run-accepted-2/replay_receipt.json)

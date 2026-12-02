@@ -9,6 +9,7 @@ from archive_core.interfaces.transcription import (
     reconstruct_sentence_text,
 )
 from archive_core.interfaces.bilingual import MediaBoundaryDTO, ProtectedSpanDTO
+from srt_processing.domain import chunking
 from srt_processing.domain.chunking import (
     build_source_chunks, SyntaxAnalysis, SyntaxBoundary, SyntaxSpan,
     evaluate_partition, _split_sentence, _PartitionScorer, _ordinary_grade, _resplit_short_chunks,
@@ -182,6 +183,28 @@ def test_numeric_comma_is_not_a_cut_in_either_pass(numeric):
     assert plan.chunks[0].word_ids == tuple(w.id for w in source.words[:-1])
     if len(numeric) == 2:
         assert plan.protected_spans == (ProtectedSpanDTO("w2", "w3", "canonical.numeric-comma.v1"),)
+
+
+@pytest.mark.parametrize(("stem", "suffix"), [("river-map.", "org,"), ("northwind.", "net.")])
+def test_split_domain_blocks_syntax_cut_but_keeps_suffix_punctuation(stem, suffix):
+    tokens = ["a" * 42, stem, suffix, "z" * 40]
+    source = alignment([(tokens, [(n * 1100, n * 1100 + 1000) for n in range(len(tokens))])])
+    analyzer = Analyzer(scores=((2, 0),))
+    plan = build(source, analyzer)
+
+    assert analyzer.calls == [source.words]
+    assert plan.protected_spans == (ProtectedSpanDTO("w2", "w3", "canonical.split-domain.v1"),)
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2", "w3"), ("w4",)]
+    assert plan.chunks[0].english_text.endswith(f"{stem} {suffix}")
+
+
+def test_split_domain_protection_does_not_cross_source_sentences():
+    source = alignment([(["Visit", "Example."], [(0, 1000), (1000, 2200)]),
+                        (["net", "income."], [(2200, 3200), (3200, 4200)])])
+    plan = build(source)
+
+    assert not plan.protected_spans
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3", "w4")]
 
 
 def test_confirmed_span_blocks_a_comma_and_syntax_receives_complete_sentence():
@@ -453,6 +476,135 @@ def test_complete_sentence_pairs_are_consumed_left_to_right():
     source = alignment(specs, sections=(SourceSectionDTO("sec1", "one", "s1", "s3"),), speakers=["A"] * 3)
     plan = build(source)
     assert [c.sentence_ids for c in plan.chunks] == [("s1", "s2"), ("s3",)]
+
+
+@pytest.mark.parametrize(("gap", "left_ms", "right_ms", "splits"), [
+    (1500, 2000, 2000, True),
+    (1499, 2000, 2000, False),
+    (1500, 1999, 2000, False),
+    (1500, 2000, 1999, False),
+])
+def test_final_punctuation_pause_uses_inclusive_base_window_limits(gap, left_ms, right_ms, splits):
+    right_start = left_ms + gap
+    right_end = right_start + right_ms
+    source = alignment([(["Opening,", "details."], [(0, left_ms), (right_start, right_end)])])
+    analyzer = Analyzer()
+    plan = build(source, analyzer)
+    assert not analyzer.calls
+    expected = [("w1",), ("w2",)] if splits else [("w1", "w2")]
+    assert [chunk.word_ids for chunk in plan.chunks] == expected
+    if splits:
+        assert [(chunk.start_ms, chunk.base_end_ms) for chunk in plan.chunks] == [(0, left_ms), (right_start, right_end)]
+        assert plan.chunks[0].budget.extension_ms == 500
+        assert all(chunk.sentence_ids == ("s1",) and not chunk.issues for chunk in plan.chunks)
+
+
+@pytest.mark.parametrize(("frames", "splits"), [
+    (None, False),
+    ((0, 3500000), False),
+    ((0, 2000000, 3500000), False),
+    ((0, 2000000, 3499999, 3500000), True),
+])
+def test_final_punctuation_pause_requires_two_actual_half_open_empty_frames(frames, splits):
+    source = alignment([(["Opening,", "details."], [(0, 2000), (3500, 5500)])])
+    assert len(build(source, frames=frames).chunks) == (2 if splits else 1)
+
+
+@pytest.mark.parametrize(("opening", "relation", "splits"), [
+    ("Opening", "clause.independent", False),
+    ("Opening", "punctuation", False),
+    ("Opening,", "subject.predicate", False),
+    ("Opening,", "ordinary", True),
+])
+def test_final_punctuation_pause_reuses_syntax_only_to_remove_candidates(opening, relation, splits):
+    source = alignment([([opening, "details", "x" * 20], [(0, 2000), (3500, 5500), (6000, 9000)])])
+    analyzer = Analyzer(scores=((1, relation), (2, 0)))
+    plan = build(source, analyzer)
+    assert analyzer.calls == [source.words]
+    expected = [("w1",), ("w2",), ("w3",)] if splits else [("w1", "w2"), ("w3",)]
+    assert [chunk.word_ids for chunk in plan.chunks] == expected
+
+
+def test_final_punctuation_pause_cannot_split_a_statement_head_from_its_tail():
+    source = alignment([(["Opening", "continues,", "details", "x" * 20],
+                         [(0, 700), (700, 2000), (3500, 5500), (6000, 9000)])])
+
+    class Statements(Analyzer):
+        def analyze(self, words):
+            return SyntaxAnalysis((SyntaxBoundary(3, ("clause.independent",)),), (),
+                                  (SyntaxSpan(1, 3, "statement"),))
+
+    plan = build(source, Statements())
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2", "w3"), ("w4",)]
+
+
+def test_final_punctuation_pause_preserves_hard_protections_without_a_syntax_call():
+    source = alignment([(["Opening,", "details."], [(0, 2000), (3500, 5500)])])
+    protection = ProtectedSpanDTO("w1", "w2", "confirmed")
+    analyzer = Analyzer()
+    plan = build(source, analyzer, protections=(protection,))
+    assert not analyzer.calls
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
+    assert plan.protected_spans == (protection,)
+
+
+@pytest.mark.parametrize(("left", "right", "protected"), [
+    ("(records.", "gov.)", True),
+    ("Ready.", "Next.", False),
+    ("Example.", "Com.", False),
+    ("Terms:", "org.", False),
+    ("Mr.", "Green", False),
+    ("etc.", "net", False),
+    ("A.", "org.", False),
+])
+def test_final_punctuation_pause_uses_split_domain_evidence_without_a_syntax_call(left, right, protected):
+    source = alignment([([left, right], [(0, 2000), (3500, 5500)])])
+    analyzer = Analyzer()
+    plan = build(source, analyzer)
+
+    assert not analyzer.calls
+    if protected:
+        assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
+        assert plan.protected_spans == (ProtectedSpanDTO("w1", "w2", "canonical.split-domain.v1"),)
+    else:
+        assert [chunk.word_ids for chunk in plan.chunks] == [("w1",), ("w2",)]
+        assert not plan.protected_spans
+
+
+@pytest.mark.parametrize(("left_length", "right_length", "splits"), [(40, 40, True), (41, 40, False), (40, 41, False)])
+def test_final_punctuation_pause_respects_base_reading_speed_on_both_sides(left_length, right_length, splits):
+    source = alignment([(["a" * (left_length - 1) + ",", "b" * right_length], [(0, 2000), (3500, 5500)])])
+    assert len(build(source).chunks) == (2 if splits else 1)
+
+
+@pytest.mark.parametrize(("speaker", "explicit_change", "merges"), [
+    ("A", False, True),
+    ("B", False, False),
+    ("A", True, False),
+])
+def test_final_punctuation_pause_runs_after_complete_sentence_merging(speaker, explicit_change, merges):
+    source = alignment([(["Opening,", "details."], [(0, 2000), (3500, 5500)]),
+                        (["Reply."], [(5500, 6500)])],
+                       sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),), speakers=["A", speaker])
+    if explicit_change:
+        first, second = source.sentences
+        source = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), second))
+    plan = build(source)
+    assert [chunk.word_ids for chunk in plan.chunks] == (
+        [("w1", "w2", "w3")] if merges else [("w1",), ("w2",), ("w3",)]
+    )
+
+
+@pytest.mark.parametrize(("second_gap", "expected"), [
+    (1500, [("w1",), ("w2", "w3")]),
+    (1800, [("w1", "w2"), ("w3",)]),
+])
+def test_final_punctuation_pause_uses_the_longest_gap_and_splits_once(monkeypatch, second_gap, expected):
+    # Lower the side minimum to fit three eligible fragments in one original cue.
+    monkeypatch.setattr(chunking, "FINAL_PAUSE_MIN_SIDE_DURATION_MS", 1000)
+    start = 3500 + second_gap
+    source = alignment([(["One,", "two,", "three."], [(0, 1000), (2500, 3500), (start, start + 1000)])])
+    assert [chunk.word_ids for chunk in build(source).chunks] == expected
 
 
 @pytest.mark.parametrize("alternative_gap", [300, 301])

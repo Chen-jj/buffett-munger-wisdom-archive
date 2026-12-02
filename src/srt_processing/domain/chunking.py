@@ -1,4 +1,4 @@
-"""Deterministic two-pass source grouping, without translation or time changes."""
+"""Deterministic source grouping with a final punctuation pause check."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from math import log1p
 from statistics import median
 from typing import Mapping, Protocol
 
+from archive_core.domain import is_split_domain
 from archive_core.interfaces.transcription import (
     BoundarySource, SourceAlignmentDTO, SpeakerLabelSource, TimedWordDTO, reconstruct_sentence_text,
 )
@@ -22,7 +23,8 @@ from .chunking_policy import (
     CHINESE_CPS_LIMIT, CHINESE_LINE_TARGET_UNITS, CROSS_SENTENCE_MERGE_GAP_LIMIT_MS,
     COMPLETE_SENTENCE_MAX_EMPTY_FRAMES, SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES, SHORT_RESPLIT_GAP_LIMIT_MS,
     ENGLISH_CPS_LIMIT, ENGLISH_MAX_CHARACTERS, MAX_CHUNK_DURATION_MS,
-    MAX_EXTENSION_MS, MIN_CHUNK_DURATION_MS, FLASH_DURATION_MS,
+    MAX_EXTENSION_MS, MIN_CHUNK_DURATION_MS, MIN_CHUNK_GAP_FRAMES, FLASH_DURATION_MS,
+    FINAL_PAUSE_MIN_GAP_MS, FINAL_PAUSE_MIN_SIDE_DURATION_MS,
     GAP_NEUTRAL_MAX_FRAMES, GAP_WEAK_MAX_FRAMES, GAP_RELATIVE_MIN_SAMPLES,
     GAP_RELATIVE_WEAK_Z, GAP_RELATIVE_STRONG_Z, SCORE_FIELDS, chunking_policy,
 )
@@ -87,7 +89,7 @@ def reading_budget(media, start_ms, base_end_ms, next_start_ms):
         count = empty_frame_count(media, base_end_ms, next_start_ms)
         if count is None:
             issues = ("timing.frame_gap_unverified",)
-        elif count < 2:
+        elif count < MIN_CHUNK_GAP_FRAMES:
             issues = ("timing.short_frame_gap",)
     return budget, issues
 
@@ -129,6 +131,8 @@ def _canonical_punctuation(words):
     for offset, (left, right) in enumerate(zip(words, words[1:]), 1):
         if left.text.endswith(",") and left.text[-2:-1].isdecimal() and right.text[0].isdecimal():
             protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.numeric-comma.v1"))
+        elif is_split_domain(left.text, right.text):
+            protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.split-domain.v1"))
         elif left.text.endswith((",", ";", ":", ".", "?", "!")):
             boundaries.append(SyntaxBoundary(offset, ("punctuation",)))
     return SyntaxAnalysis(tuple(boundaries), tuple(protected))
@@ -578,12 +582,44 @@ def _merge_complete_sentences(groups, scorer, sentences, source_sentences, secti
         current += 1
 
 
+def _split_final_punctuation_pauses(groups, scorer, sentences, punctuation_offsets):
+    result = []
+    for part in groups:
+        if len(sentences(part)) != 1:
+            result.append(part)
+            continue
+        first = scorer.positions[part[0].id]
+        last = scorer.positions[part[-1].id] + 1
+        options = []
+        for cut in range(first + 1, last):
+            if cut not in punctuation_offsets:
+                continue
+            gap = scorer.words[cut].start_ms - scorer.words[cut - 1].end_ms
+            if gap < FINAL_PAUSE_MIN_GAP_MS or (scorer.frames.get(cut) or 0) < MIN_CHUNK_GAP_FRAMES:
+                continue
+            if not scorer.legal(first, cut) or not scorer.legal(cut, last):
+                continue
+            if scorer.cue_level(cut, last, first) == 2:
+                continue
+            sides = (scorer.metrics(first, cut), scorer.metrics(cut, last))
+            if any(duration < FINAL_PAUSE_MIN_SIDE_DURATION_MS or characters * 1000 > ENGLISH_CPS_LIMIT * duration
+                   for characters, duration in sides):
+                continue
+            options.append((-gap, cut))
+        if options:
+            _, cut = min(options)
+            result.extend((scorer.words[first:cut], scorer.words[cut:last]))
+        else:
+            result.append(part)
+    groups[:] = result
+
+
 def build_source_chunks(
     *, asset_id: str, alignment: SourceAlignmentDTO, source_alignment_sha256: str,
     media: MediaBoundaryDTO, analyzer: ConstituencyAnalyzer,
     confirmed_protections: tuple[ProtectedSpanDTO, ...] = (),
 ) -> SourceChunkPlanDTO:
-    """Cut only for capacity or duration, using one complete-sentence typed DP."""
+    """Group for capacity and duration, then check eligible punctuation pauses."""
     if not alignment.words:
         raise ValueError("source chunking needs at least one source word")
     if alignment.words[-1].end_ms > media.duration_ms:
@@ -604,6 +640,7 @@ def build_source_chunks(
             raise ValueError("confirmed protection must identify ordered source words")
     analyzed = []
     global_boundaries, global_spans = {}, []
+    punctuation_offsets = set()
     groups = []
     failed_sentences = {}
     for sentence in alignment.sentences:
@@ -613,6 +650,7 @@ def build_source_chunks(
         punctuation = _canonical_punctuation(part)
         spans.extend(punctuation.protected_spans)
         sentence_offset = index[part[0].id]
+        punctuation_offsets.update(sentence_offset + boundary.offset for boundary in punctuation.boundaries)
         if sentence_offset:
             global_boundaries.setdefault(sentence_offset, set()).add("clause.independent")
         if (len(reconstruct_sentence_text(part)) > ENGLISH_MAX_CHARACTERS
@@ -655,6 +693,7 @@ def build_source_chunks(
     _resplit_short_chunks(groups, rescue_scorer, sentences, source_sentences)
     _apply_overlong_rescue(groups, rescue_scorer, failed_sentences, confirmed_protections)
     _merge_complete_sentences(groups, rescue_scorer, sentences, source_sentences, section_for_sentence)
+    _split_final_punctuation_pauses(groups, rescue_scorer, sentences, punctuation_offsets)
 
     chunks = []
     for position, part in enumerate(groups):

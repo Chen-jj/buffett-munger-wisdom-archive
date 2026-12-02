@@ -3,7 +3,7 @@
 ## 当前职责（2026-11-15，Asia/Shanghai）
 
 本模块有两个独立、单套生产用例，来源与顺序见 ADR-0008：
-- ADR-0010 英文源语 chunking：验证 canonical alignment/视频/媒体帧证据，两轮分组、只读预算，
+- ADR-0010 英文源语 chunking：验证 canonical alignment/视频/媒体帧证据，两轮分组、末轮长停顿检查、只读预算，
   发布 source_chunks.json、source_chunking_report.json、source_chunking_manifest.json。
 - ADR-0012 权威最终稿导出：验证最终稿、连续源词覆盖、初译及上游 manifest/hash，精确投影
   English/Chinese/Bilingual 三份 SRT（双语中文上英文下），发布 export report 和成功 manifest。
@@ -31,6 +31,8 @@
 - ADR-0023：跨原句合并保护章节、已知说话人和 `speaker_change` 断点，使用 0–499 ms 原句间隔。两个独立完整超短句合块后可保留不足 834 ms 的告警。同章、同一已知说话人的词表起头可接后句首块。
 - ADR-0026：`english-typed-cue-dp.v10` 的超短合并超过 20 CPS 时，要求被移除切点有 0–3 个实测空帧。结构及超短指标同档时，先比较被去掉的停顿和原停顿评分，再比较超速负担。音频 `speaker_group` 提供本资产内的同人证据和换人保护。同一可靠官网姓名优先于异组，显式换人及不同姓名继续保护。
 - 句内超短残块只与同句邻块局部重切，使用第一轮句法、超过 300 ms 的更长气口及实际帧可借时间比较。超时救援后，对同章同人、各自完整且不短于 834 ms 的相邻原句，按 0–1 个实际空帧及现行评分考虑合块。每块最多参与一次该项合并。
+- ADR-0028：`english-typed-cue-dp.v11` 在前置分组完成后，才对单源句块考虑源标点长停顿。空档至少 1,500 ms 且有两个实测空帧，两侧基础窗各至少 2,000 ms，并通过硬保护、强依附和容量、时长、读速核对。固定外侧切点，每块最多在合格的最长空档处切一次。经验阈值集中在 `chunking_policy.py` 并进入策略身份。
+- ADR-0029：`english-typed-cue-dp.v12` 在同一源句为已识别的跨词域名发布 `canonical.split-domain.v1` 两词硬保护。域名内的点不作为源标点切点，域名末词的标点按既有规则处理。
 - 合并按同一目标比较含邻块的分组，严格改善才采纳。最终按源词锚确定基础窗，再统一计算实际告警和只读预算。
 - Stanza 以精确 token 字符跨度映射到 canonical word，不在词内切，不用辅助编辑标记评分。
   已分析句 ID 和可保护范围进入公开结果；缺模型、映射不确定、实际时间轴错误均失败，不 fallback。
