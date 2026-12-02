@@ -28,6 +28,8 @@ from transcription.domain import (
     VadConfig,
 )
 from transcription.domain.word_boundaries import WordBoundaryPolicy
+from transcription.application.speakers import SpeakerDiarizationService
+from transcription.infrastructure.speakers import SherpaSpeakerDiarizer
 from transcription.infrastructure import (
     FfmpegAudioExtractor,
     FfprobeMediaProbe,
@@ -63,6 +65,7 @@ DEFAULT_TRANSCRIPTION_RUNTIME = {
         "version": "interpolation.v1",
     },
     "matching_anchor_ngram_size": 3,
+    "matching_max_local_window_words": 64,
     "word_boundary_policy": WordBoundaryPolicy().to_dict(),
     "official_min_alignment_score": 0.2,
     "official_min_anchor_alignment_score": 0.5,
@@ -78,6 +81,16 @@ def _text(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
     return value
+
+
+def matching_policy_for_runtime(runtime: Mapping[str, Any]) -> MatchingPolicy:
+    return MatchingPolicy(
+        anchor_ngram_size=runtime.get("matching_anchor_ngram_size", 2),
+        max_local_window_words=runtime.get(
+            "matching_max_local_window_words",
+            DEFAULT_TRANSCRIPTION_RUNTIME["matching_max_local_window_words"],
+        ),
+    )
 
 
 def _workflow_config(runtime: Mapping[str, Any]) -> TranscriptionWorkflowConfig:
@@ -109,9 +122,7 @@ def _workflow_config(runtime: Mapping[str, Any]) -> TranscriptionWorkflowConfig:
         ),
         alignment=alignment,
         normalization=NormalizationPolicy(),
-        matching=MatchingPolicy(
-            anchor_ngram_size=runtime.get("matching_anchor_ngram_size", 2),
-        ),
+        matching=matching_policy_for_runtime(runtime),
         official_alignment=OfficialAlignmentConfig.from_dict(
             {
                 "model": runtime["alignment_model"],
@@ -160,6 +171,8 @@ class LocalTranscriptionHandler:
         asset_id = command.asset_id
         events = TranscriptionWorkflowEventRecorder(asset_id.value)
         counts = {key: 0 for key in ("audio_encoding_calls", "vad_calls", "asr_calls", "alignment_calls", "official_alignment_calls", "writes")}
+        if "speaker_diarization" in self.runtime:
+            counts["speaker_diarization_calls"] = 0
         self.last_counts = counts
         artifacts = _Observed(LocalTranscriptionArtifactStore(), counts, {
             "write_json": "writes", "write_text": "writes", "publish_json_pair": "writes"
@@ -187,6 +200,15 @@ class LocalTranscriptionHandler:
         aligner = WhisperXForcedAligner(
             whisperx_version=packages["whisperx"], boundary_policy=self.boundary_policy
         )
+        speaker_diarization = None
+        if "speaker_diarization" in self.runtime:
+            settings = self.runtime["speaker_diarization"]
+            if not isinstance(settings, Mapping):
+                raise ValueError("speaker_diarization runtime must be an object")
+            speaker_diarization = SpeakerDiarizationService(
+                _Observed(SherpaSpeakerDiarizer(settings), counts, {"detect": "speaker_diarization_calls"}),
+                artifacts, checksum,
+            )
         workflow = TranscriptionWorkflow(
             audio_vad_asr=AudioVadAsrService(
                 audio_extractor=_Observed(FfmpegAudioExtractor(
@@ -215,7 +237,7 @@ class LocalTranscriptionHandler:
                 **common,
             ),
             sentence_boundaries=SentenceBoundaryService(
-                detector=RuleBasedSentenceBoundaryDetector(), **common
+                detector=RuleBasedSentenceBoundaryDetector(), speaker_diarization=speaker_diarization, **common
             ),
             checksum=checksum,
             artifacts=artifacts,

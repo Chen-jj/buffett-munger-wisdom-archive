@@ -709,6 +709,8 @@ class OfficialTranscriptToken:
             self.speaker_label is None or not isinstance(self.speaker_label_source, SpeakerLabelSource)
         ):
             raise ValueError("speaker_label_source must be a SpeakerLabelSource for a known speaker")
+        if self.speaker_label_source is SpeakerLabelSource.ACOUSTIC:
+            raise ValueError("official tokens require official speaker evidence")
 
     def to_dict(self) -> dict[str, Any]:
         data = {

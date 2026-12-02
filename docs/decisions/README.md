@@ -1,6 +1,8 @@
 # 当前 ADR
 
-暂无活跃 ADR。[ADR-0023 英文分块的换人边界、短块、超时救援与相邻句合块](../archive/decisions/0023-chunking-speaker-change-guard.md) 已实施归档。
+暂无活跃 ADR。[ADR-0026 音频说话人分段与超短块停顿优先](../archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) 已实施归档。
+
+[ADR-0023 英文分块的换人边界、短块、超时救援与相邻句合块](../archive/decisions/0023-chunking-speaker-change-guard.md) 已实施归档。
 
 [ADR-0024 长停顿两侧的声学词边界](../archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 已验收归档。
 

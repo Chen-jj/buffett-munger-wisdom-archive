@@ -284,6 +284,8 @@ class TranscriptionWorkflow:
                 ),
             )
             completed.append(WORKFLOW_STAGE_ORDER[3])
+            if sentence.speaker_diarization_cache_hit:
+                cache_hits.append("speaker_diarization")
             if sentence.cache_hit:
                 cache_hits.append("source_alignment")
             self.events.record_qa(
@@ -308,9 +310,12 @@ class TranscriptionWorkflow:
                 )
             )
             report = self.events.finalize_success()
-            if sentence.cache_hit and set(cache_hits) == {
-                "audio", "vad", "raw_asr", "aligned_asr", "source_alignment"
-            } | ({"transcript_fusion"} if official is not None else set()):
+            expected_hits = {"audio", "vad", "raw_asr", "aligned_asr", "source_alignment"}
+            if official is not None:
+                expected_hits.add("transcript_fusion")
+            if sentence.speaker_diarization_cache_hit is not None:
+                expected_hits.add("speaker_diarization")
+            if sentence.cache_hit and set(cache_hits) == expected_hits:
                 existing = self._load_transcription_manifest(paths["manifest"], request.asset_id)
                 if existing.workflow is not None and existing.workflow.get("status") == WorkflowStatus.SUCCEEDED.value:
                     for key, path_key in (("transcription_log", "log"), ("transcription_report", "report")):

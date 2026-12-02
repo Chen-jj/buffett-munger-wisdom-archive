@@ -30,6 +30,7 @@
 | [ADR-0022](decisions/0022-cnbc-transcript-speaker-labels.md) | CNBC 章内说话人继承及来源传播，保留两场隔离回放与抽听记录 |
 | [ADR-0023](decisions/0023-chunking-speaker-change-guard.md) | 英文分块换人守卫、短块处理、超时救援及相邻句合块，两场固定回放与工件复验 |
 | [ADR-0024](decisions/0024-acoustic-word-boundaries-across-pauses.md) | 原 ASR 片段内的词尾修正与局部重对齐，完成两场组合回归和重点词界核听 |
+| [ADR-0026](decisions/0026-acoustic-speakers-and-short-cue-pauses.md) | 本地音频说话人、三帧超速合并上限与停顿优先，两场从真实 VAD 到分块验收 |
 
 归档不自动撤销仍生效的契约。2026-11-23 归档 ADR-0006、ADR-0013 与 NB-12 的已结束实施记录，不关闭整体语义/出版质量问题，不将未核听改为已核听。
 

@@ -1,5 +1,7 @@
 # transcription AGENTS.md
 
+2026-12-02：ADR-0026 增加显式配置的本地音频说话人证据。
+
 2026-11-29：ADR-0021 允许问句右锚跨过由同一对 ASR 锚明确排除的官网回答前缀。
 融合身份为 `monotonic-local-dp.v11`，句界仍使用 `sentence-boundary.v3`。
 
@@ -46,6 +48,7 @@
 - 有无官网覆盖均按最终融合正文的标点与本地 sentence detector 恢复句界，可靠换人、章节和文末收尾独立处理；停顿留给 chunking。
 - 从可靠 chapter 映射派生来源无关的 sections，并在 document section 变化处强制完整句界；无法
   可靠派生时发布 `sections=[]`，不阻断有效 words/sentences。
+- 可配置本地模型以音频分段补充换人边界和资产内匿名组。未知句有可靠官网显式姓名锚时可补名。
 - 校验时间轴、word/sentence 覆盖、溯源、缓存和发布门禁。
 
 ## 非职责
@@ -54,7 +57,6 @@
 - 不把 VAD region、ASR chunk 或 ASR segment 当作完整句子。
 - 不规划字幕 cue，不决定行宽、阅读速度或双语排版。
 - 不生成 English/Chinese/Bilingual SRT；SRT 归 `srt_processing`。
-- 不做 speaker diarization；只有可靠结构化来源才提供可选 speaker label。
 
 ## 分层规则
 
@@ -148,6 +150,8 @@
   币种与显式精度。官网 token 保留原表面文字，已验证的带时间词可使用 `1.25%`、`3rd` 等排版。
   匹配选择最大的不重叠单调 n-gram 锚点链，超限区间先去相同边缘再寻找局部唯一锚点，
   DP 只比较有界局部窗口。
+  生产 runtime 使用已验收的 trigram 与 64 词总窗口；可显式设置
+  `matching_max_local_window_words`。窗口值计入融合缓存身份，编排复用核对工件和清单的窗口证据。
 - 所有 exact、normalized exact、substitution、one-to-many、many-to-one、many-to-many、ASR-only 与
   official-only 词保留完整源 ID。归并依赖可验证的等价读法，多个官网 token 需来自同一章段和
   说话人，`many_to_one` 使用合并的声学区间。经声学验证的替换时间来自候选本身。
@@ -208,8 +212,9 @@
   和 cue 时长不属于句界输入。旧 sentence policy 及旧边界来源枚举直接拒绝，不作兼容解析。
 - canonical 发布前必须构造并 round-trip `archive_core.interfaces.SourceAlignmentDTO`，让公共 DTO
   校验稳定 ID、整数毫秒、时间单调、连续且恰好一次的 sentence 覆盖、冗余首尾时间和可重建文字。
-  `speaker_label` 只来自映射后的结构化官网 token，identity/YouTube 路径保持 `null`。
-  源句有显式段落证据时记录 `speaker_label_source: explicit`，只有继承证据时记录 `inherited`。
+  源句的官网显式和继承姓名分别用 `speaker_label_source: explicit` / `inherited`，已有姓名优先。启用
+  本地模型后，`speaker_group` 记录资产内匿名组。原未知句可用已验证的官网显式锚补名并标 `acoustic`；
+  无官网输入保持姓名为空。
 - sentence cache key 包含 fused/aligned 输入 SHA-256、official/identity mode、detector identity 和
   完整 boundary/section policy 及 chapter 输入 checksum。cache hit 仍须验证 canonical
   path/size/SHA-256 与公共 DTO；stale canonical 只有
@@ -261,3 +266,20 @@
   产物可解析、section 覆盖及 chapter 6→7 的 verified 句界。
 - 当前 CNBC-only 连通性验收已完成。transcription 的 reference-based Golden Live 入口已移除；
   integration 输出不是人工真值，未来全管线连通性由 orchestration 集成测试负责。
+
+
+## 本地说话人模型 ADR-0026
+
+用 `.venv/bin/python -m pip install -r requirements-speaker-diarization.txt` 准备 CPU 适配器。
+通过转录 runtime 的 `speaker_diarization` 对象同时传入 `segmentation_model` 和 `embedding_model`
+两个本地绝对路径。可使用 Sherpa-ONNX 的 [Pyannote 3.0 分段模型](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models)
+中 `sherpa-onnx-pyannote-segmentation-3-0/model.onnx`，配合
+[英文 NeMo TitaNet small](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx)。
+运行时不访问网络。模型 SHA-256、库及参数身份和 `audio.wav` 散列绑定
+`speaker_diarization.json`；`source_alignment.json` 清单绑定该工件散列和词级投影版本。
+
+未配置模型时按官网和融合标点恢复句界。新开配置需要新输出根或明确覆盖原阶段。投影只使用具真实
+声学时间、单组覆盖至少 80% 的词。原未知句至少有双方连续各两词、各累计 200 ms 的可靠覆盖才
+按句内异组切分。源句总覆盖至少 80% 且有 200 ms 单组声学证据才记组。赋名须有两个具显式姓名
+证据的句、各至少 500 ms、合计至少 3000 ms，且同组可靠官网姓名无冲突。模型组有官方姓名冲突
+时先退出切句和赋名；重叠或弱证据保留未知。已知官网句界优先，原词、时间、章节策略保持既有契约。

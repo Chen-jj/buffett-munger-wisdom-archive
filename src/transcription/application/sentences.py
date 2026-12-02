@@ -39,6 +39,9 @@ from transcription.domain import (
 )
 
 from transcription.domain.editorial import EDITORIAL_POLICY_VERSION, separate_editorial_breaks
+from transcription.domain.speakers import (
+    SPEAKER_PROJECTION_VERSION, SpeakerSegment, apply_speaker_evidence, sentence_text_source,
+)
 
 from .alignment import ForcedAlignmentResult
 from .audio_asr import (
@@ -55,6 +58,7 @@ from .fusion import (
 )
 from .observability import EventCode, EventSeverity, TranscriptionEvent, TranscriptionEventSink
 from .ports import ChecksumService, SentenceBoundaryDetector, TranscriptionArtifactStore
+from .speakers import SpeakerDiarizationService
 
 
 SENTENCE_BOUNDARY_STAGE_NAME = "sentence_boundaries"
@@ -80,11 +84,13 @@ class SentenceBoundaryResult:
     cache_hit: bool
     cache_key: str
     provenance: Mapping[str, object]
+    speaker_diarization_cache_hit: bool | None = None
 
 
 @dataclass(frozen=True)
 class SentenceBoundaryPlan:
     sentences: tuple[SourceSentenceDTO, ...]
+    acoustic_boundary_word_ids: frozenset[str] = frozenset()
 
 
 class SentenceBoundaryInputValidationError(RuntimeError):
@@ -115,6 +121,8 @@ def recover_sentences(
     detector_boundaries: Sequence[int],
     policy: SentenceBoundaryPolicy,
     effective_chapters: EffectiveChapterPlan | None = None,
+    *,
+    speaker_segments: tuple[SpeakerSegment, ...] = (),
 ) -> SentenceBoundaryPlan:
     """Recover complete sentences without applying subtitle display constraints."""
 
@@ -196,7 +204,7 @@ def recover_sentences(
             text=reconstruct_sentence_text(sentence_words),
             speaker_label=sentence_speaker,
             speaker_label_source=speaker_source,
-            text_source=_sentence_text_source(sentence_words),
+            text_source=sentence_text_source(sentence_words),
             boundary_source=decision.source,
             boundary_status=decision.status,
         )
@@ -204,7 +212,21 @@ def recover_sentences(
         start = index + 1
         sentence_has_official_context = False
 
-    return SentenceBoundaryPlan(tuple(sentences))
+    if not speaker_segments:
+        return SentenceBoundaryPlan(tuple(sentences))
+    previous_speaker_cuts = {sentence.last_word_id for sentence in sentences
+                             if sentence.boundary_source is BoundarySource.SPEAKER_CHANGE}
+    revised = apply_speaker_evidence(
+        timed_words, sentences, speaker_segments,
+        tuple(context.speaker_label if context.speaker_label_source is SpeakerLabelSource.EXPLICIT
+              else None for context in contexts),
+    )
+    return SentenceBoundaryPlan(
+        revised,
+        frozenset(sentence.last_word_id for sentence in revised
+                  if sentence.boundary_source is BoundarySource.SPEAKER_CHANGE
+                  and sentence.last_word_id not in previous_speaker_cuts),
+    )
 
 
 def _validate_detector_boundaries(values: Sequence[int], word_count: int) -> set[int]:
@@ -274,13 +296,6 @@ def _sentence_speaker(
     return next(iter(labels), None), None
 
 
-def _sentence_text_source(words: Sequence[TimedWordDTO]) -> TextSource:
-    sources = {word.text_source for word in words}
-    if len(sources) == 1:
-        return next(iter(sources))
-    return TextSource.MIXED
-
-
 class SentenceBoundaryService:
     def __init__(
         self,
@@ -289,12 +304,14 @@ class SentenceBoundaryService:
         checksum: ChecksumService,
         artifacts: TranscriptionArtifactStore,
         events: TranscriptionEventSink,
+        speaker_diarization: SpeakerDiarizationService | None = None,
         output_root: str = "output",
     ) -> None:
         self.detector = detector
         self.checksum = checksum
         self.artifacts = artifacts
         self.events = events
+        self.speaker_diarization = speaker_diarization
         self.output_root = output_root
 
     def execute(
@@ -322,18 +339,16 @@ class SentenceBoundaryService:
         output_path = str(
             workspace / canonical_filename(ArtifactType.SOURCE_ALIGNMENT)
         )
-        cache_key = _cache_key(
-            "source_alignment.v2",
-            {
-                "sentence_input_sha256": input_sha256,
-                "fusion_mode": "official" if fusion.used_official else "identity",
-                "detector": self.detector.identity.to_dict(),
-                "boundary_policy": selected_boundary.to_dict(),
-                "section_policy": selected_section.to_dict(),
-                "chapter_input_sha256": chapters_sha256,
-                "editorial_policy": EDITORIAL_POLICY_VERSION,
-            },
-        )
+        speaker_evidence = None
+        if self.speaker_diarization is not None:
+            speaker_evidence = self.speaker_diarization.execute(
+                manifest, aligned.manifest_path, aligned.artifact.audio_sha256,
+                aligned.artifact.audio_duration_ms, overwrite=selected_publication.overwrite,
+            )
+        elif "speaker_diarization" in manifest.records:
+            raise ExistingTranscriptionArtifactConflict(
+                "speaker_diarization", "existing speaker evidence requires an explicit local model configuration",
+            )
         provenance = {
             "sentence_input_sha256": input_sha256,
             "fusion_mode": "official" if fusion.used_official else "identity",
@@ -341,8 +356,15 @@ class SentenceBoundaryService:
             "boundary_policy": selected_boundary.to_dict(),
             "section_policy": selected_section.to_dict(),
             "chapter_input_sha256": chapters_sha256,
-                "editorial_policy": EDITORIAL_POLICY_VERSION,
+            "editorial_policy": EDITORIAL_POLICY_VERSION,
         }
+        if speaker_evidence is not None:
+            provenance["speaker_diarization"] = {
+                "sha256": speaker_evidence.sha256,
+                "projection": SPEAKER_PROJECTION_VERSION,
+            }
+        cache_key = _cache_key("source_alignment.v2", provenance)
+        speaker_cache_hit = speaker_evidence.cache_hit if speaker_evidence is not None else None
         cached = self._validated_cache(manifest, output_path, cache_key)
         if cached is not None:
             self._emit(
@@ -360,6 +382,7 @@ class SentenceBoundaryService:
                 cache_hit=True,
                 cache_key=cache_key,
                 provenance=provenance,
+                speaker_diarization_cache_hit=speaker_cache_hit,
             )
         if self.artifacts.exists(output_path) and not selected_publication.overwrite:
             raise ExistingTranscriptionArtifactConflict(
@@ -381,9 +404,13 @@ class SentenceBoundaryService:
                 detector_boundaries,
                 selected_boundary,
                 chapter_plan,
+                speaker_segments=speaker_evidence.segments if speaker_evidence is not None else (),
             )
             for sentence in plan.sentences:
-                self._emit_boundary(asset_id, sentence)
+                self._emit_boundary(
+                    asset_id, sentence,
+                    acoustic_change=sentence.last_word_id in plan.acoustic_boundary_word_ids,
+                )
             sections = ()
             if transcript is not None:
                 aggregation = aggregate_source_sections(
@@ -495,6 +522,11 @@ class SentenceBoundaryService:
                 ),
                 "section_count": len(alignment.sections),
                 "cache_key": cache_key,
+                **({
+                    "speaker_group_count": len({segment.group for segment in speaker_evidence.segments}),
+                    "speaker_segment_count": len(speaker_evidence.segments),
+                    "acoustic_speaker_change_count": len(plan.acoustic_boundary_word_ids),
+                } if speaker_evidence is not None else {}),
             },
         )
         return SentenceBoundaryResult(
@@ -504,6 +536,7 @@ class SentenceBoundaryService:
             cache_hit=False,
             cache_key=cache_key,
             provenance=provenance,
+            speaker_diarization_cache_hit=speaker_cache_hit,
         )
 
     def _validate_inputs(
@@ -789,7 +822,9 @@ class SentenceBoundaryService:
             details={"fallback_reason": diagnostic_reason.value},
         )
 
-    def _emit_boundary(self, asset_id: AssetId, sentence: SourceSentenceDTO) -> None:
+    def _emit_boundary(
+        self, asset_id: AssetId, sentence: SourceSentenceDTO, *, acoustic_change: bool = False,
+    ) -> None:
         code, severity, action, reason = {
             BoundarySource.FUSED_PUNCTUATION: (
                 EventCode.BOUNDARY_FUSED_APPLIED,
@@ -801,7 +836,7 @@ class SentenceBoundaryService:
                 EventCode.BOUNDARY_SPEAKER_CHANGE,
                 EventSeverity.INFO,
                 "close_before_speaker_change",
-                "reliable official speaker metadata changed",
+                "local acoustic speaker group changed" if acoustic_change else "reliable official speaker metadata changed",
             ),
             BoundarySource.DOCUMENT_END: (
                 EventCode.BOUNDARY_DOCUMENT_END,
@@ -830,6 +865,10 @@ class SentenceBoundaryService:
             source_text=sentence.text,
             start_ms=sentence.start_ms,
             end_ms=sentence.end_ms,
+            details={"speaker_group": sentence.speaker_group,
+                     "speaker_label_source": (sentence.speaker_label_source.value
+                                              if sentence.speaker_label_source is not None else None)}
+            if sentence.speaker_group is not None else None,
         )
 
     def _emit(

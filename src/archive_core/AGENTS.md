@@ -53,7 +53,7 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
 ## Transcription 公共契约
 
 - `ArtifactType` 统一定义 transcription 的规范工件名：`audio.wav`、`vad.json`、
-  `raw_asr.json`、`aligned_asr.json`、`transcript_fusion.json`、`source_alignment.json`、
+  `raw_asr.json`、`aligned_asr.json`、`transcript_fusion.json`、`speaker_diarization.json`、`source_alignment.json`、
   `transcription.log`、`transcription_report.json` 和 `transcription_manifest.json`。
 - `archive_core.interfaces` 发布 `acquisition.transcript.v2` 的
   `StructuredTranscriptDTO`，chapter 下的 paragraph 显式区分 spoken `text` 与可空
@@ -62,6 +62,8 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
   当前语言固定为 `en`。
 - 结构化 paragraph 和源句支持可选 `speaker_label_source`。已知姓名可记录
   `explicit` 或 `inherited`，旧 v2 工件可省略字段。章内继承的纯 DTO 规则仅由有此来源契约的调用方启用。
+  源句可选 `speaker_group`（资产内 `spk1..`）；只有带组的源句可用 `acoustic` 姓名来源，官网段落
+  只接受官网来源。空组保持字段缺省。
 - 同一入口发布 `transcription.source-alignment.v2` 的 `SourceAlignmentDTO`、
   `TimedWordDTO`、`SourceSentenceDTO`、`SourceSectionDTO` 及其来源/边界枚举。句界来源为
   `fused_punctuation`、`speaker_change`、`document_section_change`、`document_end`；不再解析旧

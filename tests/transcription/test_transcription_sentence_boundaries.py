@@ -1133,3 +1133,76 @@ def test_sentence_policy_rejects_previous_pause_configuration() -> None:
         SentenceBoundaryPolicy.from_dict({**_policy().to_dict(), "inferred_pause_ms": 700})
     with pytest.raises(ValueError, match="unsupported sentence boundary policy"):
         SentenceBoundaryPolicy.from_dict({**_policy().to_dict(), "version": "sentence-boundary.v2"})
+
+
+def test_speaker_evidence_is_persisted_and_reuse_checks_both_cache_layers(tmp_path: Path, monkeypatch) -> None:
+    from transcription.application.audio_asr import ExistingTranscriptionArtifactConflict
+    from transcription.application.speakers import SpeakerDiarizationService
+    from transcription.domain.speakers import SpeakerSegment
+    from transcription.interfaces import verification
+
+    class Diarizer:
+        identity = {"provider": "fake", "model_sha256": "first-model"}
+
+        def __init__(self):
+            self.calls = 0
+
+        def detect(self, audio_path, duration_ms):
+            self.calls += 1
+            assert audio_path == audio
+            assert duration_ms == 2000
+            return SpeakerSegment(100, 400, "spk1"), SpeakerSegment(500, 800, "spk2")
+
+    store = MemoryArtifactStore()
+    checksum = MemoryChecksum(store)
+    provider = Diarizer()
+    aligned, fusion = _alignment_fixture(store, tmp_path, texts=("A", "speaker", "another", "response"))
+    audio = str(Path(aligned.manifest_path).with_name("audio.wav"))
+    store.write_json(audio, {"fake": "pcm"}, overwrite=False)
+    manifest = AudioVadAsrCacheManifest.from_dict(store.read_json(aligned.manifest_path))
+    manifest.records["audio"] = CacheRecord(audio, store.size(audio), store.sha256(audio), "audio-key")
+    aligned = replace(aligned, artifact=replace(aligned.artifact, audio_sha256=store.sha256(audio)))
+    store.write_json(aligned.path, aligned.artifact.to_dict(), overwrite=True)
+    manifest.records["aligned_asr"] = replace(
+        manifest.records["aligned_asr"], size_bytes=store.size(aligned.path), sha256=store.sha256(aligned.path),
+    )
+    store.write_json(aligned.manifest_path, manifest.to_dict(), overwrite=True)
+    service = SentenceBoundaryService(
+        detector=CountingDetector(), checksum=checksum, artifacts=store, events=EventSink(),
+        output_root=str(tmp_path), speaker_diarization=SpeakerDiarizationService(provider, store, checksum),
+    )
+    first = service.execute(aligned, fusion, boundary_policy=_policy())
+    frozen = copy.deepcopy(store.data)
+    second = service.execute(aligned, fusion, boundary_policy=_policy())
+    assert first.speaker_diarization_cache_hit is False
+    assert second.speaker_diarization_cache_hit is True
+    assert second.cache_hit
+    assert first.alignment == second.alignment
+    assert provider.calls == 1 and store.data == frozen
+    assert [s.speaker_group for s in first.alignment.sentences] == ["spk1", "spk2"]
+    assert first.alignment.sentences[0].boundary_source is BoundarySource.SPEAKER_CHANGE
+
+    recorded = AudioVadAsrCacheManifest.from_dict(store.read_json(aligned.manifest_path))
+    monkeypatch.setattr(verification, "read_json", store.read_json)
+    verification._verify_speaker_evidence(recorded, second.alignment, None)
+    with pytest.raises(ValueError, match="presence differ"):
+        verification._verify_speaker_evidence(recorded, second.alignment, {})
+    with pytest.raises(ValueError, match="must be an object"):
+        verification._verify_speaker_evidence(recorded, second.alignment, {"speaker_diarization": None})
+    old_manifest = AudioVadAsrCacheManifest.from_dict(recorded.to_dict())
+    old_manifest.records.pop("speaker_diarization")
+    assert old_manifest.records.get("source_alignment")
+    with pytest.raises(ValueError, match="presence differ"):
+        verification._verify_speaker_evidence(old_manifest, second.alignment, {"speaker_diarization": {}})
+    assert provider.calls == 1 and store.data == frozen
+
+    provider.identity = {"provider": "fake", "model_sha256": "different-model"}
+    with pytest.raises(ExistingTranscriptionArtifactConflict, match="speaker_diarization"):
+        service.execute(aligned, fusion, boundary_policy=_policy())
+    assert provider.calls == 1 and store.data == frozen
+    provider.identity = Diarizer.identity
+    path = recorded.records["speaker_diarization"].path
+    store.data[path]["audio_sha256"] = "damaged"
+    with pytest.raises(ExistingTranscriptionArtifactConflict, match="file evidence is invalid"):
+        service.execute(aligned, fusion, boundary_policy=_policy())
+    assert provider.calls == 1

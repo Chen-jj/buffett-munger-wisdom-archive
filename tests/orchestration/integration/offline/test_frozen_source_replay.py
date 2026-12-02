@@ -76,6 +76,50 @@ def test_actual_public_transcription_verifier_accepts_only_explicit_path_project
     assert runner.verify_adoption(output)
 
 
+@pytest.mark.parametrize(("artifact_window", "manifest_window"), [(24, 24), (24, 64), (None, None)])
+def test_transcription_reuse_checks_available_fusion_window(
+    tmp_path, artifact_window, manifest_window,
+):
+    from transcription.interfaces import TranscriptionCommand, verify_transcription
+
+    root, workspace, manifest = source_fixture(tmp_path)
+    chapters = workspace / "chapters.json"
+    write_exclusive(chapters, {"synthetic": True})
+    chapters_sha = fingerprint(chapters)["sha256"]
+    fusion = workspace / "transcript_fusion.json"
+    payload = {"synthetic": True}
+    if artifact_window is not None:
+        payload["matching"] = {"max_local_window_words": artifact_window}
+    write_exclusive(fusion, payload)
+    fusion_fingerprint = fingerprint(fusion)
+    manifest["records"]["transcript_fusion"] = {
+        "path": str(fusion),
+        "size_bytes": fusion_fingerprint["size_bytes"],
+        "sha256": fusion_fingerprint["sha256"],
+        "cache_key": "a" * 64,
+        "status": "succeeded",
+        "provenance": {} if manifest_window is None else {"matching": {"max_local_window_words": manifest_window}},
+    }
+    manifest["workflow"]["inputs"]["chapters_sha256"] = chapters_sha
+    (workspace / "transcription_manifest.json").write_text(json.dumps(manifest))
+    command = TranscriptionCommand(runner.SAMPLE, str(workspace / "download_manifest.json"), chapters_sha)
+    before = runner.snapshot(root, all_files=True)
+
+    expected = verify_transcription(command, output_root=root)
+    if artifact_window is None:
+        assert verify_transcription(command, output_root=root, runtime={}) == expected
+    else:
+        with pytest.raises(ValueError, match="fusion window"):
+            verify_transcription(command, output_root=root, runtime={})
+    explicit = {"matching_max_local_window_words": 24}
+    if artifact_window == manifest_window:
+        assert verify_transcription(command, output_root=root, runtime=explicit) == expected
+    else:
+        with pytest.raises(ValueError, match="fusion window"):
+            verify_transcription(command, output_root=root, runtime=explicit)
+    assert runner.snapshot(root, all_files=True) == before
+
+
 @pytest.mark.parametrize("condition", ("closed", "existing", "nested", "same", "source_symlink", "parent_symlink"))
 def test_prepare_guards_fail_before_copy_or_verifier(tmp_path, monkeypatch, condition):
     source = tmp_path / "source"

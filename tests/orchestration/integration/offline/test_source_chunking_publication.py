@@ -68,7 +68,7 @@ def test_publication_and_independent_handler_reuse_are_zero_write(tmp_path):
 
 @pytest.mark.parametrize(("legacy_version", "legacy_capacity"), (
     ("english-constituency-two-pass.v1", 42), ("english-typed-cue-dp.v3", 84),
-    ("english-typed-cue-dp.v7", 84), ("english-typed-cue-dp.v8", 84),
+    ("english-typed-cue-dp.v7", 84), ("english-typed-cue-dp.v8", 84), ("english-typed-cue-dp.v9", 84),
 ))
 def test_legacy_policy_manifest_is_a_readonly_conflict(tmp_path, legacy_version, legacy_capacity):
     workspace, command = fixture(tmp_path)

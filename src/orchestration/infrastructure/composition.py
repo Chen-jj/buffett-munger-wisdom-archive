@@ -101,7 +101,7 @@ class ProductionStage:
             stage_command = self._command(command)
             root = str(Path(command.output_root).resolve())
             if self.name == "transcription":
-                verify_transcription(stage_command, output_root=root)
+                verify_transcription(stage_command, output_root=root, runtime=self.runtime or {})
             elif self.name == "source_chunking":
                 result = verify_source_chunking(stage_command, output_root=root, model_bundle_path=command.model_bundle_path)
                 if result.status == "failed":

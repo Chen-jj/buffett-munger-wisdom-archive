@@ -1,0 +1,2 @@
+# Optional local CPU diarization adapter and its native libraries.
+sherpa-onnx==2.0.3

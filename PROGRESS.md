@@ -1,6 +1,6 @@
 # 项目进度与交接
 
-最近核对 **2026-12-01（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
+最近核对 **2026-12-02（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
 
 ## 已实现、已验证
 
@@ -14,7 +14,8 @@
 | CNBC 2020 融合标点句界 v3 | 按最终融合标点切句、两类 asr_only 同等资格、先分离编辑符号，停顿留 chunking；融合 v8 为 See's./And 发布真实独立词时间。两场 743 / 1,151 句，28 个反例与 4 个连续样例通过，首轮前缀误切修复。 | [ADR-0017](docs/archive/decisions/0017-sentence-boundary-evidence.md) · [NB-17](docs/archive/tasks/NB-17-fused-punctuation-sentence-boundaries.md) · [负责人验收](output/cnbc-2020-adr0017-20261128/run-accepted-2/负责人验收.md) |
 | CNBC 2020 ASR 句尾补词标点 | 融合 v9 按双边词锚与有效句末去除五处提前句号。两场完整回放得到 740 / 1,149 句，其余断点、说话人、章节和逐词时序来源通过核对。 | [ADR-0019](docs/archive/decisions/0019-fusion-asr-sentence-tail-punctuation.md) · [NB-18](docs/archive/tasks/NB-18-fusion-sentence-tail-punctuation.md) |
 | CNBC 章内说话人 | 采集、融合与源句保留显式和继承来源。两场分别补齐 321、449 个段落，全部句界位置和逐词时间锚经对照核验。用户确认长续段、短接话和插话三个片段。 | [ADR-0022](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) · [NB-21](docs/archive/tasks/NB-21-cnbc-speaker-labels.md) |
-| 英文分块 v9 | 两场固定 CNBC 输入组合产出 1674 / 2172 块。显式换人边界、超短块与局部重切、三处超时救援及 21 对相邻句合块通过工件复验。短块合并保留 20 CPS 门槛。 | [ADR-0023](docs/archive/decisions/0023-chunking-speaker-change-guard.md) · [NB-23](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md) |
+| 英文分块 v9 | 两场固定 CNBC 输入组合产出 1674 / 2172 块。显式换人边界、超短块与局部重切、三处超时救援及 21 对相邻句合块通过工件复验。当轮短块合并保留 20 CPS 门槛。 | [ADR-0023](docs/archive/decisions/0023-chunking-speaker-change-guard.md) · [NB-23](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md) |
+| 音频说话人和短块停顿优先 | 已启用本地说话人分段，补齐两个资产的 6／2 个空姓名。短块超速合并要求实际 0–3 帧，停顿在 CPS 前比较。全长回归为 1674／2165 块。 | [ADR-0026](docs/archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) · [NB-24](docs/archive/tasks/NB-24-diarization-and-short-cue-regression.md) |
 | NB-12 固定样本迭代 | 当轮分块策略为 `english-typed-cue-dp.v8`（84 字符逻辑 cue，上屏布局由 rendering 负责）；comparison-v9 是实验编号。英文 165 块，真实初译和编辑后发布 166 cue 的唯一权威稿及 623 秒诊断样片；五阶段复用为零昂贵调用、零阶段改写。未重跑 ASR/词对齐。 | [ADR-0013](docs/archive/decisions/0013-typed-chunking-quality-and-regression.md) · [NB-12 最终验收](docs/archive/tasks/NB-12-chunking-quality-iteration.md#2026-11-15负责人目视范围与验收后doc-only收尾) |
 | 面向用户的入口 | `src/cli/` 和 `src/webui/` 仍是脚手架，没有可用的 CLI 或评审 Web UI；不在当前实施队列。 | [CLI 指南](src/cli/AGENTS.md) · [Web UI 指南](src/webui/AGENTS.md) |
 
@@ -27,6 +28,8 @@
 - 样片是本地忽略产物，不随 Git 分发：`output/orchestration-integration/NB12-20261113-frozen-source-v1/cnbc_2000_morning-ch6-7/video_中文字幕.mp4`。
 
 ## 当前队列与下一步
+
+[ADR-0026](docs/archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) 已实施。两场从实际 VAD 到 v10 分块的独立回归通过。片尾个例按用户意见搁置，听看质量另行复核。 [NB-24 验收](docs/archive/tasks/NB-24-diarization-and-short-cue-regression.md)
 
 [ADR-0024 声学词边界](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 与 [ADR-0022 说话人标签](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) 已验收归档。[ADR-0023 英文分块](docs/archive/decisions/0023-chunking-speaker-change-guard.md) 已完成单项和组合的技术验收。实际显示、双语同屏量和相关片段核听待对应阶段授权后复核。 [NB-23 验收](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
 
@@ -50,6 +53,7 @@ NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开�
 
 ## 最近验证
 
+- 2026-12-02：NB-24 完整离线 **3132 通过、1 跳过、6 排除**。两场真实 VAD、ASR、强制对齐、官网融合、说话人分段、句界和英文分块成功。实际新进程复用零调用、零改写。 [独立回归](output/nb24-20261202-fresh-regression/unified-window64/)
 - 2026-12-01：NB-23 负责人完整离线 **3099 通过、1 跳过、6 排除**。两场固定切句工件通过源词、实际 PTS、硬保护、告警、预算和复用核验。历史 25 个句内超短样例复现三条正例和两条复核切法，其余 20 例保留。 [分块验收与回放链接](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
 - 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)
 - 2026-11-29：复用 `run-accepted-2` 两场逐字节一致的 `source_alignment.json`，以 `english-typed-cue-dp.v8` 在新目录离线生成 1,654 / 2,191 个英文块，752 / 1,402 条告警。正式清单及告警报告复验通过，原始工件哈希、mtime 和 inode 核对一致。转录完成回执由六份已验证缓存补齐，复用清单记录的 64 词融合窗口，零音频提取、ASR、词对齐、融合评分、句界检测或联网调用。完整离线 **3010 passed / 1 skipped / 6 deselected**。本轮语义审阅仅覆盖代表例的文字、词时间和帧间隔。5 个超时长块中，3 个含单个超过 7 秒的词，另 2 个被超过 7 秒的句法保护跨度锁住。 [运行回执](output/cnbc-2020-chunking-20261129-n5eizpb7/run_receipt.json) · [Part 1 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunking_report.json) · [Part 2 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part2/source_chunking_report.json)

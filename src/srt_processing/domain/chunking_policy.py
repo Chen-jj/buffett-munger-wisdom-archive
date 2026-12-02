@@ -1,4 +1,4 @@
-"""The single English source chunking policy (ADR-0013, ADR-0023)."""
+"""The single English source chunking policy (ADR-0013, ADR-0023, ADR-0026)."""
 
 ENGLISH_MAX_CHARACTERS = 84
 ENGLISH_CPS_LIMIT = 20
@@ -7,6 +7,7 @@ MAX_CHUNK_DURATION_MS = 7000
 CROSS_SENTENCE_MERGE_GAP_LIMIT_MS = 500
 SHORT_RESPLIT_GAP_LIMIT_MS = 300
 COMPLETE_SENTENCE_MAX_EMPTY_FRAMES = 1
+SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES = 3
 MAX_EXTENSION_MS = 500
 CHINESE_CPS_LIMIT = 9
 CHINESE_LINE_TARGET_UNITS = 16
@@ -26,7 +27,7 @@ SCORE_FIELDS = (
 
 def chunking_policy() -> dict[str, object]:
     return {
-        "version": "english-typed-cue-dp.v9",
+        "version": "english-typed-cue-dp.v10",
         "english_counting": "unicode-codepoints-with-spaces.v1",
         "chinese_counting": "unicode14-latin-word.v2",
         "english_max_characters": ENGLISH_MAX_CHARACTERS,
@@ -45,7 +46,8 @@ def chunking_policy() -> dict[str, object]:
                         "relative_minimum_samples": GAP_RELATIVE_MIN_SAMPLES, "relative_z": [GAP_RELATIVE_WEAK_Z, GAP_RELATIVE_STRONG_Z],
                         "relative_statistic": "log1p-frame-median-mad-unscaled.v1", "maximum_boundary_reward": 2},
         "rhythm_ranking": "second-order-previous-span-absolute-character-difference.v2",
-        "short_merge_order": "speaker-guard;complete-sentences-or-same-speaker-lead;same-objective-strict-improvement.v4",
+        "short_merge_order": "speaker-guard;structure-shortfall-removed-pause-cps;strict-improvement.v5",
+        "short_merge_overspeed_max_empty_frames": SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES,
         "short_resplit_gap_limit_ms": SHORT_RESPLIT_GAP_LIMIT_MS,
         "complete_sentence_max_empty_frames": COMPLETE_SENTENCE_MAX_EMPTY_FRAMES,
     }

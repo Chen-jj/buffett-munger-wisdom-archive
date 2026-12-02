@@ -13,6 +13,7 @@ SOURCE_ALIGNMENT_SCHEMA_VERSION = "transcription.source-alignment.v2"
 
 _TIMED_WORD_ID_RE = re.compile(r"^w[1-9][0-9]*$")
 _SOURCE_SENTENCE_ID_RE = re.compile(r"^s[1-9][0-9]*$")
+_SPEAKER_GROUP_RE = re.compile(r"^spk[1-9][0-9]*$")
 _SOURCE_SECTION_ID_RE = re.compile(r"^sec[1-9][0-9]*$")
 _SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,.;:?!%\)\]\}])")
 _SPACE_AFTER_OPENING_PUNCTUATION_RE = re.compile(r"([\(\[\{])\s+")
@@ -73,6 +74,7 @@ def normalize_spoken_text(text: str) -> str:
 class SpeakerLabelSource(str, Enum):
     EXPLICIT = "explicit"
     INHERITED = "inherited"
+    ACOUSTIC = "acoustic"
 
 
 def chapter_speaker_labels(
@@ -108,6 +110,8 @@ class TranscriptParagraphDTO:
         if self.speaker_label is not None:
             _require_non_empty_string(self.speaker_label, "speaker_label")
         _validate_speaker_label_source(self.speaker_label, self.speaker_label_source)
+        if self.speaker_label_source is SpeakerLabelSource.ACOUSTIC:
+            raise ValueError("structured transcript paragraphs require official speaker evidence")
         object.__setattr__(self, "stage_directions", tuple(self.stage_directions))
         if not all(
             isinstance(direction, str) and bool(direction.strip())
@@ -366,6 +370,7 @@ class SourceSentenceDTO:
     boundary_source: BoundarySource
     boundary_status: BoundaryStatus
     speaker_label_source: SpeakerLabelSource | None = None
+    speaker_group: str | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_string(self.id, "id")
@@ -385,6 +390,13 @@ class SourceSentenceDTO:
         if self.speaker_label is not None:
             _require_non_empty_string(self.speaker_label, "speaker_label")
         _validate_speaker_label_source(self.speaker_label, self.speaker_label_source)
+        if self.speaker_group is not None and (
+            not isinstance(self.speaker_group, str)
+            or _SPEAKER_GROUP_RE.fullmatch(self.speaker_group) is None
+        ):
+            raise ValueError("speaker_group must use the asset-local spk<one-based position> format")
+        if self.speaker_label_source is SpeakerLabelSource.ACOUSTIC and self.speaker_group is None:
+            raise ValueError("an acoustic speaker label requires a speaker group")
         if not isinstance(self.text_source, TextSource):
             raise ValueError("text_source must be a TextSource")
         if not isinstance(self.boundary_source, BoundarySource):
@@ -407,6 +419,8 @@ class SourceSentenceDTO:
         }
         if self.speaker_label_source is not None:
             data["speaker_label_source"] = self.speaker_label_source.value
+        if self.speaker_group is not None:
+            data["speaker_group"] = self.speaker_group
         return data
 
     @classmethod
@@ -426,6 +440,7 @@ class SourceSentenceDTO:
             text_source=TextSource(data.get("text_source")),
             boundary_source=BoundarySource(data.get("boundary_source")),
             boundary_status=BoundaryStatus(data.get("boundary_status")),
+            speaker_group=data.get("speaker_group"),
             speaker_label_source=(
                 SpeakerLabelSource(speaker_label_source) if speaker_label_source is not None else None
             ),

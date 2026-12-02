@@ -9,7 +9,9 @@ from math import log1p
 from statistics import median
 from typing import Mapping, Protocol
 
-from archive_core.interfaces.transcription import BoundarySource, SourceAlignmentDTO, TimedWordDTO, reconstruct_sentence_text
+from archive_core.interfaces.transcription import (
+    BoundarySource, SourceAlignmentDTO, SpeakerLabelSource, TimedWordDTO, reconstruct_sentence_text,
+)
 from archive_core.interfaces.bilingual import (
     MediaBoundaryDTO, ProtectedSpanDTO, ReadingBudgetDTO, SourceChunkDTO, SourceChunkPlanDTO,
 )
@@ -18,7 +20,7 @@ from archive_core.interfaces.bilingual_timing import empty_frame_count, maximum_
 
 from .chunking_policy import (
     CHINESE_CPS_LIMIT, CHINESE_LINE_TARGET_UNITS, CROSS_SENTENCE_MERGE_GAP_LIMIT_MS,
-    COMPLETE_SENTENCE_MAX_EMPTY_FRAMES, SHORT_RESPLIT_GAP_LIMIT_MS,
+    COMPLETE_SENTENCE_MAX_EMPTY_FRAMES, SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES, SHORT_RESPLIT_GAP_LIMIT_MS,
     ENGLISH_CPS_LIMIT, ENGLISH_MAX_CHARACTERS, MAX_CHUNK_DURATION_MS,
     MAX_EXTENSION_MS, MIN_CHUNK_DURATION_MS, FLASH_DURATION_MS,
     GAP_NEUTRAL_MAX_FRAMES, GAP_WEAK_MAX_FRAMES, GAP_RELATIVE_MIN_SAMPLES,
@@ -96,6 +98,8 @@ _STRONG_RELATIONS = frozenset({
 _GOOD_RELATIONS = frozenset({"clause.independent", "clause.coordinate", "clause.adverbial", "clause.interrogative"})
 _DEPENDENT_SPANS = frozenset({"relative", "adverbial", "infinitive", "complement"})
 _SCORE_FIELDS = len(SCORE_FIELDS)
+_CPS_SCORE = SCORE_FIELDS.index("cps_exceed_cue_count")
+_PAUSE_SCORE = SCORE_FIELDS.index("negative_pause_reward")
 
 
 def _structural_level(relations):
@@ -342,11 +346,24 @@ def _complete(part, sentence):
     return part[0].id == sentence.first_word_id and part[-1].id == sentence.last_word_id
 
 
+_OFFICIAL_SPEAKER_SOURCES = frozenset({SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED})
+
+
+def _same_official_speaker(left, right):
+    return (left.speaker_label is not None and left.speaker_label == right.speaker_label
+            and left.speaker_label_source in _OFFICIAL_SPEAKER_SOURCES
+            and right.speaker_label_source in _OFFICIAL_SPEAKER_SOURCES)
+
+
 def _cross_sentence_allowed(sentence_ids, source_sentences, section_for_sentence):
     if len({section_for_sentence.get(sid) for sid in sentence_ids}) > 1:
         return False
     original = tuple(source_sentences[sid] for sid in sentence_ids)
     if len({sentence.speaker_label for sentence in original if sentence.speaker_label is not None}) > 1:
+        return False
+    grouped = (sentence for sentence in original if sentence.speaker_group is not None)
+    if any(left.speaker_group != right.speaker_group and not _same_official_speaker(left, right)
+           for left, right in pairwise(grouped)):
         return False
     return all(left.boundary_source != BoundarySource.SPEAKER_CHANGE
                and 0 <= right.start_ms - left.end_ms < CROSS_SENTENCE_MERGE_GAP_LIMIT_MS
@@ -355,9 +372,12 @@ def _cross_sentence_allowed(sentence_ids, source_sentences, section_for_sentence
 
 def _same_speaker_and_section(left, right, section_for_sentence):
     section = section_for_sentence.get(left.id)
+    if not section or section != section_for_sentence.get(right.id):
+        return False
+    if left.speaker_group is not None and left.speaker_group == right.speaker_group:
+        return True
     label = left.speaker_label
-    if (not section or section != section_for_sentence.get(right.id) or not label
-            or label != right.speaker_label):
+    if not label or label != right.speaker_label:
         return False
     normalized = label.strip().casefold()
     return bool(normalized and normalized not in {"unknown", "unknown speaker"}
@@ -380,9 +400,20 @@ def _allow_short_lead(left, right, left_ids, right_ids, source_sentences, sectio
             and reconstruct_sentence_text(left).casefold() in {"yeah.", "well", "and", "so"})
 
 
-def _short_merge_fits(combined, allow_short):
-    issues = chunk_issues(reconstruct_sentence_text(combined), _duration(combined))
-    return not any(issue != "timing.minimum_duration" or not allow_short for issue in issues)
+def _short_merge_fits(combined, allow_short, empty_frames):
+    allowed_issues = set()
+    if allow_short:
+        allowed_issues.add("timing.minimum_duration")
+    if empty_frames is not None and empty_frames <= SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES:
+        allowed_issues.add("reading.english_cps")
+    return set(chunk_issues(reconstruct_sentence_text(combined), _duration(combined))) <= allowed_issues
+
+
+def _short_merge_score(score, removed_frames=0, removed_ms=0):
+    # Preserve the DP objective elsewhere; for rescue, losing a larger pause
+    # costs more even within the neutral PTS band of the original scorer.
+    return (score[:_CPS_SCORE] + (removed_frames, removed_ms, score[_PAUSE_SCORE])
+            + score[_CPS_SCORE:_PAUSE_SCORE] + score[_PAUSE_SCORE + 1:])
 
 
 def _merge_short_chunks(groups, scorer, sentences, source_sentences, section_for_sentence):
@@ -411,12 +442,14 @@ def _merge_short_chunks(groups, scorer, sentences, source_sentences, section_for
                             left, right, left_ids, right_ids, source_sentences, section_for_sentence)):
                     continue
                 allow_short = _allow_short_pair(left, right, left_ids, right_ids, source_sentences)
-                if not _short_merge_fits(combined, allow_short):
+                empty_frames = scorer.frames.get(scorer.positions[right[0].id])
+                if not _short_merge_fits(combined, allow_short, empty_frames):
                     continue
                 candidate = groups[:first] + [combined] + groups[last + 1:]
                 if baseline is None:
-                    baseline = scorer.score(groups)
-                score = scorer.score(candidate)
+                    baseline = _short_merge_score(scorer.score(groups))
+                gap_ms = right[0].start_ms - left[-1].end_ms
+                score = _short_merge_score(scorer.score(candidate), empty_frames or 0, gap_ms)
                 if score < baseline:
                     options.append((score, first, last, combined))
             if options:

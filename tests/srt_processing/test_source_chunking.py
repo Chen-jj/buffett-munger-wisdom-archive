@@ -5,7 +5,7 @@ import pytest
 
 from archive_core.interfaces.transcription import (
     SourceAlignmentDTO, SourceSentenceDTO, SourceSectionDTO, TimedWordDTO,
-    MatchType, TextSource, TimingSource, BoundarySource, BoundaryStatus,
+    MatchType, TextSource, TimingSource, BoundarySource, BoundaryStatus, SpeakerLabelSource,
     reconstruct_sentence_text,
 )
 from archive_core.interfaces.bilingual import MediaBoundaryDTO, ProtectedSpanDTO
@@ -262,10 +262,41 @@ def test_three_short_blocks_not_searched_as_single_rescue():
     assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3",)]
 
 
-def test_merge_rejects_cps_and_tries_other_neighbor():
-    source = alignment([(["x" * 21], [(0, 1000)]), (["y"], [(1010, 1110)]), (["z"], [(1200, 2200)])])
+def test_overspeed_rescue_tries_the_other_neighbor_when_one_pause_has_four_frames():
+    source = alignment([(["x" * 28], [(0, 1000)]), (["y"], [(1160, 1260)]), (["z"], [(1350, 2350)])])
     plan = build(source)
     assert [chunk.word_ids for chunk in plan.chunks] == [("w1",), ("w2", "w3")]
+
+
+@pytest.mark.parametrize("frames_in_gap", [None, 0, 1, 2, 3, 4])
+def test_overspeed_short_merge_requires_verified_at_most_three_empty_frames(frames_in_gap):
+    source = alignment([(["x" * 20], [(0, 400)]), (["y" * 20], [(500, 1200)])])
+    pts = (0, *(400000 + n * 20000 for n in range(frames_in_gap or 0)), 500000)
+    plan = build(source, frames=None if frames_in_gap is None else pts)
+    if frames_in_gap is not None and frames_in_gap <= 3:
+        assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
+        assert plan.chunks[0].issues == ("reading.english_cps",)
+    else:
+        assert [chunk.word_ids for chunk in plan.chunks] == [("w1",), ("w2",)]
+
+
+def test_at_twenty_cps_short_merge_can_remove_more_than_three_empty_frames():
+    source = alignment([(["x" * 11], [(0, 400)]), (["y" * 12], [(500, 1200)])])
+    plan = build(source, frames=(0, 400000, 420000, 440000, 460000, 500000))
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
+    assert plan.chunks[0].issues == ()
+
+
+@pytest.mark.parametrize("left_frames", [1, 3])
+def test_short_merge_picks_the_smaller_pause_before_the_lesser_cps_cost(left_frames):
+    source = alignment([(["x" * 17], [(0, 3121)]), (["y" * 5], [(3141, 3241)]),
+                        (["z" * 47], [(3521, 5061)])])
+    pts = (0, *(3121000 + n * 5000 for n in range(left_frames)), 3141000,
+           3241000, 3341000, 3441000, 3521000)
+    plan = build(source, frames=pts)
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3",)]
+    assert plan.chunks[0].issues == ()
+    assert plan.chunks[1].issues == ("reading.english_cps",)
 
 
 def test_merge_same_objective_tie_uses_stable_cut_offsets_and_advances():
@@ -287,6 +318,44 @@ def test_explicit_speaker_change_blocks_merge_even_without_a_different_known_nam
     assert len(build(replace(source, sentences=(first, replace(last, boundary_source=BoundarySource.SPEAKER_CHANGE)))).chunks) == 1
     marked = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), last))
     assert [chunk.sentence_ids for chunk in build(marked).chunks] == [("s1",), ("s2",)]
+
+
+@pytest.mark.parametrize(("groups", "speakers", "marked", "merged"), [
+    (("spk1", "spk2"), (None, None), False, False),
+    (("spk1", "spk1"), (None, None), False, True),
+    (("spk1", "spk2"), ("A", "A"), False, True),
+    (("spk1", "spk1"), ("A", "B"), False, False),
+    (("spk1", "spk1"), (None, None), True, False),
+])
+def test_short_merge_respects_groups_and_prioritizes_official_names(groups, speakers, marked, merged):
+    source = alignment([(["Yes."], [(0, 450)]), (["Fine."], [(470, 1600)])], speakers=speakers)
+    sentences = tuple(
+        replace(sentence, speaker_group=group,
+                speaker_label_source=SpeakerLabelSource.EXPLICIT if sentence.speaker_label else None)
+        for sentence, group in zip(source.sentences, groups, strict=True)
+    )
+    if marked:
+        sentences = (replace(sentences[0], boundary_source=BoundarySource.SPEAKER_CHANGE), sentences[1])
+    plan = build(replace(source, sentences=sentences))
+    assert len(plan.chunks) == (1 if merged else 2)
+
+
+def test_short_merge_cannot_bridge_different_groups_through_unknown_group():
+    source = alignment([(["a"], [(0, 300)]), (["b"], [(350, 900)]), (["c"], [(950, 1250)])])
+    first, middle, last = source.sentences
+    plan = build(replace(source, sentences=(replace(first, speaker_group="spk1"), middle,
+                                            replace(last, speaker_group="spk2"))))
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3",)]
+
+
+@pytest.mark.parametrize(("second_group", "merged"), [("spk1", True), ("spk2", False), (None, False)])
+def test_complete_sentence_merge_accepts_the_same_known_anonymous_group(second_group, merged):
+    source = alignment([(["Yes."], [(0, 1000)]), (["Agreed."], [(1020, 1900)])],
+                       sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),))
+    first, second = source.sentences
+    plan = build(replace(source, sentences=(replace(first, speaker_group="spk1"),
+                                            replace(second, speaker_group=second_group))))
+    assert len(plan.chunks) == (1 if merged else 2)
 
 
 def test_sections_never_merge():

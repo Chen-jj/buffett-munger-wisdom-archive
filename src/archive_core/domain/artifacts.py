@@ -19,6 +19,7 @@ class ArtifactType(str, Enum):
     ALIGNED_ASR = "aligned_asr"
     TRANSCRIPT_FUSION = "transcript_fusion"
     SOURCE_ALIGNMENT = "source_alignment"
+    SPEAKER_DIARIZATION = "speaker_diarization"
     TRANSCRIPTION_LOG = "transcription_log"
     TRANSCRIPTION_REPORT = "transcription_report"
     TRANSCRIPTION_MANIFEST = "transcription_manifest"
@@ -60,6 +61,7 @@ CANONICAL_FILENAMES: dict[ArtifactType, str] = {
     ArtifactType.ALIGNED_ASR: "aligned_asr.json",
     ArtifactType.TRANSCRIPT_FUSION: "transcript_fusion.json",
     ArtifactType.SOURCE_ALIGNMENT: "source_alignment.json",
+    ArtifactType.SPEAKER_DIARIZATION: "speaker_diarization.json",
     ArtifactType.TRANSCRIPTION_LOG: "transcription.log",
     ArtifactType.TRANSCRIPTION_REPORT: "transcription_report.json",
     ArtifactType.TRANSCRIPTION_MANIFEST: "transcription_manifest.json",

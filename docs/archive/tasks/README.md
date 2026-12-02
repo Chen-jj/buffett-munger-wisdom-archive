@@ -24,6 +24,7 @@
 - [NB-21 CNBC 逐字稿说话人标签](NB-21-cnbc-speaker-labels.md) 记录来源、逐词对照、缓存复用及核听范围。
 - [NB-22 声学词边界修正与局部重对齐](NB-22-acoustic-word-boundaries.md) 记录两场组合工件、逐词证据、核听范围和缓存复用。
 - [NB-23 英文分块的换人、短块、超时及相邻完整句](NB-23-source-chunking-speaker-and-timing.md) 记录冻结消融、组合发布与复用，以及实际显示和核听待复核项。
+- [NB-24 音频说话人、超短块停顿和两场回归](NB-24-diarization-and-short-cue-regression.md) 记录冻结对照、实际模型分段、两场全长回归及复用。
 
 ## 渲染任务入口
 

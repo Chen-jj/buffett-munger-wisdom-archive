@@ -661,6 +661,24 @@ def test_failure_records_report_and_manifest_without_publishing_canonical(tmp_pa
     assert set(rerun.cache_hits) >= {"audio", "vad", "raw_asr"}
 
 
+def test_production_fusion_window_matches_accepted_profile_and_supports_runtime_override():
+    from transcription.infrastructure.composition import (
+        DEFAULT_TRANSCRIPTION_RUNTIME,
+        _workflow_config,
+        build_transcription_handler,
+    )
+
+    default = _workflow_config(build_transcription_handler().runtime).matching
+    assert (default.anchor_ngram_size, default.max_local_window_words) == (3, 64)
+
+    runtime = {**DEFAULT_TRANSCRIPTION_RUNTIME, "matching_max_local_window_words": 48}
+    explicit = _workflow_config(build_transcription_handler(runtime=runtime).runtime).matching
+    assert explicit == replace(default, max_local_window_words=48)
+
+    runtime.pop("matching_max_local_window_words")
+    assert _workflow_config(build_transcription_handler(runtime=runtime).runtime).matching == default
+
+
 def test_public_factory_construction_does_not_probe_or_load_models():
     from transcription.infrastructure.composition import build_transcription_handler
 
