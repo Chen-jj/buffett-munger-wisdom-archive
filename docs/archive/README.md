@@ -30,6 +30,7 @@
 | [ADR-0022](decisions/0022-cnbc-transcript-speaker-labels.md) | CNBC 章内说话人继承及来源传播，保留两场隔离回放与抽听记录 |
 | [ADR-0023](decisions/0023-chunking-speaker-change-guard.md) | 英文分块换人守卫、短块处理、超时救援及相邻句合块，两场固定回放与工件复验 |
 | [ADR-0024](decisions/0024-acoustic-word-boundaries-across-pauses.md) | 原 ASR 片段内的词尾修正与局部重对齐，完成两场组合回归和重点词界核听 |
+| [超时救援讨论草稿](decisions/0025-overlong-source-chunk-salvage.md) | 已并入 [ADR-0023](decisions/0023-chunking-speaker-change-guard.md#长句超时救援)，保留独立讨论和冻结对照证据 |
 | [ADR-0026](decisions/0026-acoustic-speakers-and-short-cue-pauses.md) | 本地音频说话人、三帧超速合并上限与停顿优先，两场从真实 VAD 到分块验收 |
 | [ADR-0028](decisions/0028-final-punctuation-pause-split.md) | 英文分块末轮标点长停顿切分，完整离线及两场冻结回放验收 |
 | [ADR-0029](decisions/0029-split-domain-protection.md) | 共享跨词域名识别和最小硬保护，两场冻结回放及完整离线验收 |

@@ -45,3 +45,11 @@
 - 额外发布 ADR-0024 后续两处已确认词尾修正的工件，产出 1674 / 2171 块。Part 1 `s163` 获得严格解，原 `and if we go to the next slide` 缩为 1270 ms，所以该句没有超时例外。两场同进程与新进程复用通过。 [后续基线发布](../../../output/adr0023-owner-acceptance-20261201-NB23/follow-up/)
 - 复用冻结原型的 13 项超时合成检查，12 次生产分组的切点、例外和告警与参考路径一致。 [合成复验](../../../output/adr0023-owner-acceptance-20261201-NB23/synthetic-overlong.json) · [复验脚本](../../../output/adr0023-owner-acceptance-20261201-NB23/audit_overlong.py)
 - 定向套件 599 通过。负责人执行 `.venv/bin/python -m pytest tests/ -q -m "not live"`，结果为 **3099 通过、1 跳过、6 排除**。旧 v8 的分块清单按旧策略身份报告只读冲突。
+
+## 负责人收尾与交接
+
+2026-12-02（Asia/Shanghai），用户确认结束本轮 ADR-0023 技术实施。实现提交为 `c78374f`。后续 `5a7891a` 已实施 ADR-0026 并完成两场从 VAD 到 v10 分块的独立回归，作为后续方案的基线。NB-23 的单项和组合技术验收、离线套件、工件及复用证据见上文；NB-24 完整离线为 3132 通过、1 跳过、6 排除。 [NB-24 验收](NB-24-diarization-and-short-cue-regression.md)
+
+- **ADR-0023 遗留的同步问题。** Part 2 `s706–s707` 的 `Key to that` 在 v8 分块中单列，从 v9 的相邻完整句合块起，按合块首词上屏会提前 5.201 秒，v10 沿用。ADR-0023 的原验收已记录该风险。双语同屏量、实际显示及核听仍待验证。 [v8/v9 逐块对照](../../../output/adr0023-acceptance-20261201-NB23/bound-production-part2/review.md#s706-s707)
+- **归因复核。** 最新独立审查的 34 个代表例中，32 例在最后一份 v9 和最终 v10 的分组与基础窗一致。另两例是 Part 2 `s45–s46` 的快读速合块与片尾 `s1143–s1147` 的分组变化，均在 ADR-0026 固定输入对照中复现。片尾 `s1144` 的说话人归属按用户意见搁置。Part 1 `s675` 的域名跨块早已存在于 v8 第一轮；方案验收中的另一处域名 `s33` 在最新产物仍同块。 [独立审查](../../../output/nb24-independent-chunk-review-20261202/独立审查.md) · [固定输入 v9/v10 对照](../../../output/adr0026-chunking-frozen-20261202/part2/review.md)
+- **后续入口。** [ADR-0027](../../decisions/0027-source-chunking-display-lead.md) 收录独立审查、负责人意见和复现实验设计。先讨论后句或独立分句提前显示，金额、域名、固定短语等句内切点问题作为后续研究样例保留。若发现本 ADR 已明确通过的保好条件有回归，按原条件和冻结输入复现后做定向修复。

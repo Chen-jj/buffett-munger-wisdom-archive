@@ -31,13 +31,21 @@
 
 [ADR-0026](docs/archive/decisions/0026-acoustic-speakers-and-short-cue-pauses.md) 已实施。两场从实际 VAD 到 v10 分块的独立回归通过。片尾个例按用户意见搁置，听看质量另行复核。 [NB-24 验收](docs/archive/tasks/NB-24-diarization-and-short-cue-regression.md)
 
-[ADR-0024 声学词边界](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 与 [ADR-0022 说话人标签](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) 已验收归档。[ADR-0023 英文分块](docs/archive/decisions/0023-chunking-speaker-change-guard.md) 已完成单项和组合的技术验收。实际显示、双语同屏量和相关片段核听待对应阶段授权后复核。 [NB-23 验收](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
+[ADR-0024 声学词边界](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md) 与 [ADR-0022 说话人标签](docs/archive/decisions/0022-cnbc-transcript-speaker-labels.md) 已验收归档。[ADR-0023 英文分块](docs/archive/decisions/0023-chunking-speaker-change-guard.md) 的技术实施与验收已收尾。实际显示、双语同屏量和相关片段核听仍待复核。 [NB-23 收尾与交接](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md#负责人收尾与交接)
+
+[ADR-0027 英文分块独立审阅问题集合](docs/decisions/0027-source-chunking-display-lead.md) 以 `5a7891a` 的两场 v10 工件为基线，保留 34 个代表例、版本归因、保好样例和讨论结论。固定短语暂缓，已确认的改动按各自 ADR 跟进。
 
 2026-12-02，复现两场 v10 的 1,674／2,165 块并核对全部 49 个跨源句合块。用户确认跨句提前量作为观察数据。句内标点长停顿已按 [ADR-0028](docs/archive/decisions/0028-final-punctuation-pause-split.md) 实施，空档至少 1.5 秒，两边基础窗各至少 2 秒。v11 冻结回放为 1,675／2,165 块，仅新增 Part 1 `s516` 切点，原切点和告警保持。完整离线 **3154 通过、1 跳过、6 排除**。实际听看待复核。 [NB-25 验收](docs/archive/tasks/NB-25-final-punctuation-pause-split.md#负责人验收)
 
 2026-12-02，[ADR-0029 跨词域名的最小硬保护](docs/archive/decisions/0029-split-domain-protection.md) 已实施。v12 只移动 Part 1 `s675` 的一处切点，域名两词同块。两场仍为 1,675／2,165 块、739／1,343 条告警，保留 ADR-0028 的长停顿切点。完整离线 **3169 通过、1 跳过、6 排除**。实际听看待复核。 [NB-26 验收](docs/archive/tasks/NB-26-split-domain-protection.md#负责人验收)
 
 2026-12-09，[ADR-0030 末端短块救援](docs/archive/decisions/0030-final-short-cue-rescue.md) 与 [ADR-0031 相邻数字量级保护](docs/archive/decisions/0031-adjacent-number-magnitude-protection.md) 已实施归档。v14 使用同一上游证据重跑两场，分别生成 1,675／2,159 块。Part 1 仅移动 `s576` 的金额切点，Part 2 仅合并指定六处、超短 40 → 34。两场正式复用零写，全部预算和告警按实测 PTS 复算一致。原声与双语画面待复核。 [NB-27](docs/archive/tasks/NB-27-final-short-cue-rescue.md) · [NB-28](docs/archive/tasks/NB-28-adjacent-number-magnitude-protection.md)
+
+2026-12-09，用户接受 [ADR-0032 带标点弱依附降档与状语从句优先级修正](docs/decisions/0032-punctuation-soft-attachment-and-adverbial-priority.md)（非主语内嵌逗号定语从句树层判定、带标点 `attachment.adverbial` 降档至纯标点与无标点普通词间之间、以及 `clause.adverbial` 与 `predicate.complement` 冲突修正，含必交自包含回归测试清单）。以 v14 为基线的内存预演为 1,674／2,158 块（22／20 处变化），零新增闪现/短块/超时。实施待授权。
+
+2026-12-03，用户核听 Part 2 `s575` 的笑声打断与重说，以及 `s706–s707` 的 `it` 后长停顿，接受以现有词时间继续，搁置这类疑点。 [两段原声与核听结论](docs/decisions/0027-source-chunking-display-lead.md#2026-12-03-词时间核听)
+
+2026-12-01，用户确认[相邻完整句合块](docs/archive/decisions/0023-chunking-speaker-change-guard.md#相邻完整句合块)。冻结对照按不限句首的方案从 23 对候选合并 21 对，其中 16 对原有一空帧、5 对原有零空帧，另两对因共享原块跳过。Part 2 `s9–s10` 合块为 80 字符、5.363 秒、14.92 CPS。生产组合复现全部 21 对。 [试跑结果](output/adr0023-complete-sentence-study-20261201-LKJ9A5/results.json)
 
 ADR-0017 已完成并归档。当前回归基线位于 `output/cnbc-2020-adr0017-20261128/run-accepted-2`，融合身份 `monotonic-local-dp.v8`，词数 15,504 / 20,400；句界身份 `sentence-boundary.v3`，句数 743 / 1,151。v8 保留用户确认的 v7 选稿裁决，仅将 E11 的跨句组合拆成有真实逐词时间的两个词条。原 v7 基线及全部旧产物保留。[实际输入与输出](output/cnbc-2020-adr0017-20261128/run-accepted-2/replay_receipt.json)
 
@@ -51,21 +59,29 @@ NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开�
 
 ### TODO
 
-- [ ] **翻译后处理支持省略犹豫起头的双语 cue。** 回归样例取自 CNBC 2020 Part 1 的 2026-11-29 英文分块回放。用户核听确认，两词都用于引出后一句，长停顿来自犹豫和组织语言。 [分块基线](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunks.json)
+- [ ] **翻译后处理支持省略犹豫起头的双语 cue。** 回归样例取自 CNBC 2020 Part 1 的 2026-11-29 英文分块回放。用户已核听前两例，确认连词用于引出后一句，长停顿来自犹豫和组织语言。 [分块基线](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunks.json)
   - `s173 / k373` 的 `So` 为 240 ms，停顿 2,361 ms 后进入下一章节的 `Let's move on …`。中文由「接下来谈谈……」表达转场。
   - `s217 / k481` 的 `And` 为 260 ms，停顿 3,302 ms 后进入下一章节的 `One of the things, as I look back on that period …`。中文直接表达后一句的意思。
-  - 英文 chunking 和初译各自保留 `So` 和 `And` 的独立块，初译逐块出稿。双语后处理提示词允许模型结合上下文，显式标记只起犹豫填充作用的语气词或连词。两例在成品中均省略整条 cue，英文行和中文行都不上屏。下一句只表达其本身的意思，并在实际开口时上屏。有实质意义的因果、转折等关系应保留。 [Prime Video 字幕指南 §3.1](https://videocentral.amazon.com/support/delivery-specifications/prime-video-subtitling-guidelines?language=en_US)
-  - 实施时为双语后处理增加可追溯的省略记录及校验，区分显式省略和意外漏词。验收时用冻结样例核对两条 cue 均未进入成品、下一句译义和起始词锚完整、被省略的源词、词 ID 和词时间仍可追溯，并用有实际因果含义的 `so` 作对照。 [初译契约](docs/archive/decisions/0011-contextual-chunk-translation.md) · [双语后处理契约](docs/archive/decisions/0012-bilingual-translation-postprocessing.md)
+  - `s337 / k766` 的 `And` 为 180 ms，停顿 3,582 ms 后进入下一章节的 `I would like to …`。ASR 连写为 `And I would like to …`，待核听确认停顿性质和省译效果。
+  - `s471 / k1075` 的 `So` 为 321 ms，停顿 2,602 ms 后进入下一章节的 `We will just now take a quick look …`。ASR 连写为 `So we will just now take a quick look …`，待核听确认停顿性质和省译效果。
+  - 英文 chunking 和初译各自保留 `So` 和 `And` 的独立块，初译逐块出稿。双语后处理提示词允许模型结合上下文，显式标记只起犹豫填充作用的语气词或连词。符合条件的 cue 在成品中整条省略，英文行和中文行都不上屏。下一句只表达其本身的意思，并在实际开口时上屏。有实质意义的因果、转折等关系应保留。 [Prime Video 字幕指南 §3.1](https://videocentral.amazon.com/support/delivery-specifications/prime-video-subtitling-guidelines?language=en_US)
+  - 实施时为双语后处理增加可追溯的省略记录及校验，区分显式省略和意外漏词。验收时用核听确认的冻结样例检查目标 cue 省略、下一句译义和起始词锚完整、被省略的源词、词 ID 和词时间仍可追溯，并用有实际因果含义的 `so` 作对照。 [初译契约](docs/archive/decisions/0011-contextual-chunk-translation.md) · [双语后处理契约](docs/archive/decisions/0012-bilingual-translation-postprocessing.md)
+
+- [x] **音频说话人分段。** 已在两场真实 CNBC 产物运行本地模型，保留官网姓名优先和未知回退。 [NB-24](docs/archive/tasks/NB-24-diarization-and-short-cue-regression.md)
 
 ## 最近验证
 
 - 2026-12-09：NB-27／NB-28 完整离线 **3220 通过、1 跳过、6 排除**。v12 两场工件逐字节复现，分别启用两项改动及正式组合发布，分组变化仅在两份 ADR 指定的七处。共保护 63 对相邻数字量级，净增 17 个禁切位置。 [冻结对照](output/adr0030-0031-acceptance-20261209-8nwwsz/comparison.json) · [完整离线日志](output/adr0030-0031-acceptance-20261209-8nwwsz/pytest.txt)
 - 2026-12-02：NB-24 完整离线 **3132 通过、1 跳过、6 排除**。两场真实 VAD、ASR、强制对齐、官网融合、说话人分段、句界和英文分块成功。实际新进程复用零调用、零改写。 [独立回归](output/nb24-20261202-fresh-regression/unified-window64/)
 - 2026-12-01：NB-23 负责人完整离线 **3099 通过、1 跳过、6 排除**。两场固定切句工件通过源词、实际 PTS、硬保护、告警、预算和复用核验。历史 25 个句内超短样例复现三条正例和两条复核切法，其余 20 例保留。 [分块验收与回放链接](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
-- 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)
-- 2026-11-29：复用 `run-accepted-2` 两场逐字节一致的 `source_alignment.json`，以 `english-typed-cue-dp.v8` 在新目录离线生成 1,654 / 2,191 个英文块，752 / 1,402 条告警。正式清单及告警报告复验通过，原始工件哈希、mtime 和 inode 核对一致。转录完成回执由六份已验证缓存补齐，复用清单记录的 64 词融合窗口，零音频提取、ASR、词对齐、融合评分、句界检测或联网调用。完整离线 **3010 passed / 1 skipped / 6 deselected**。本轮语义审阅仅覆盖代表例的文字、词时间和帧间隔。5 个超时长块中，3 个含单个超过 7 秒的词，另 2 个被超过 7 秒的句法保护跨度锁住。 [运行回执](output/cnbc-2020-chunking-20261129-n5eizpb7/run_receipt.json) · [Part 1 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunking_report.json) · [Part 2 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part2/source_chunking_report.json)
+- 2026-12-01：用户认可长句超时救援的三例切法，已并入 ADR-0023。冻结对照的 Part 1 `s123`、`s164`、`s230` 分为 13、11、3 块，唯一超时块分别为 7.611、9.362、8.447 秒。`s164` 把 `and if we go` 带入长块，`s230` 保住定语从句并报告一处帧间隔不足。冻结对照排除指定两例后，其余 3,840 块除位置编号外逐字段一致，十三项合成检查通过。用已验收组合切句工件复算的三例逐块一致。 [ADR-0023 超时救援验收](docs/archive/decisions/0023-chunking-speaker-change-guard.md#超时救援验收) · [两场冻结复验](output/cnbc-2020-overlong-study-20261201/nearby-boundaries/verification.json)
+- 2026-12-01：Part 2 `s439` 的 `right.` 原占 8.122 秒，其中 7.942 秒落在句号状态。用户核听确认 `All right` 出现在笑声之后，紧接提问。两种本地 CTC 模型的短窗重算将 `right` 定位到 00:51:25.2 附近。正式声学词界验收见 NB-22。 [ADR-0024 局部重对齐](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md#词放错位置时的局部重对齐候选) · [NB-22 验收](docs/archive/tasks/NB-22-acoustic-word-boundaries.md#验收记录)
+- 2026-12-01：在隔离目录用原 ASR 窗口和同一模型复现 Part 1 `s670` 的 40 个词时间。候选只缩短 `years.`，第 5 块由 8.167 秒变为 0.935 秒。源码和冻结工件未改写，词尾待核听。 [单句对照](output/s670-alignment-20261201-1lIxc7/word-comparison.md)
+- 2026-12-01：复用 CNBC 2020 两场的库存音频及固定模型，离线重放 10 个 ASR 片段。Part 1 `s670` 的 `years.` 将 7,447 ms 的停顿计入词尾，另有无标点的 `the` 等相似样本。该诊断提供了结合 CTC 字符证据与 VAD 定界的依据。 [ADR-0024](docs/archive/decisions/0024-acoustic-word-boundaries-across-pauses.md)
 - 2026-11-29：NB-20 完整离线 **3040 passed / 1 skipped / 6 deselected**。使用已保存声学证据完整回放两场，较 v10 只移除 `subsidiaries` 后的断点，保留 `I think…` 的回答分界。缓存复用零新查询和阶段改写。 [验收记录](docs/archive/tasks/NB-20-question-tail-excluded-prefix.md)
 - 2026-11-29：NB-19 负责人完整离线 **3030 passed / 1 skipped / 6 deselected**。两场按保存声学返回重新发布融合并完整恢复句界。对比 v9 只消除 `support` 后的断点，保留问答分界。同进程、新进程复用零新查询和零阶段改写。 [验收](docs/archive/tasks/NB-19-fusion-question-tail-punctuation.md)
+- 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)
+- 2026-11-29：复用 `run-accepted-2` 两场逐字节一致的 `source_alignment.json`，以 `english-typed-cue-dp.v8` 在新目录离线生成 1,654 / 2,191 个英文块，752 / 1,402 条告警。正式清单及告警报告复验通过，原始工件哈希、mtime 和 inode 核对一致。转录完成回执由六份已验证缓存补齐，复用清单记录的 64 词融合窗口，零音频提取、ASR、词对齐、融合评分、句界检测或联网调用。完整离线 **3010 passed / 1 skipped / 6 deselected**。本轮语义审阅仅覆盖代表例的文字、词时间和帧间隔。5 个超时长块中，3 个含单个超过 7 秒的词，另 2 个被超过 7 秒的句法保护跨度锁住。 [运行回执](output/cnbc-2020-chunking-20261129-n5eizpb7/run_receipt.json) · [Part 1 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunking_report.json) · [Part 2 告警](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part2/source_chunking_report.json)
 - 2026-11-28：NB-17 负责人完整离线 **3010 passed / 1 skipped / 6 deselected**；第二轮两场实际回放32/32逐例通过。独立复核所有有效融合句末、来源身份、完整覆盖及原输入指纹；同进程/新进程复用零新评分与改写，回放零模型调用。首轮未知回答前缀误切已退回子agent修正并新增回归。[最终验收](output/cnbc-2020-adr0017-20261128/run-accepted-2/负责人验收.md)
 - 2026-11-28：仅修订 ADR-0017 的融合标点权威性、例子及验收条件，撤销按官网补切逗号和按官网续说合并融合句号的要求；文档一致性与链接核验通过。未改生产或测试代码，未重跑模型、句界或完整离线套件。
 - 2026-11-27：实际发布 v7 融合及当前句界，两场公共 DTO、词时间和来源保持、原工件指纹、融合与句界缓存零改写复用通过。复用记录评分并补算一个本地 CTC 窗口，无新 ASR、全片对齐或联网下载；未核听全片，本轮未修改生产或测试代码。[回执](output/cnbc-2020-adr0017-20261127/run-boundaries-v7-3/replay_receipt.json)

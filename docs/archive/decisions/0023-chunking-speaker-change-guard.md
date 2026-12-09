@@ -4,6 +4,8 @@
 
 2026-12-02 起，超短块合并的实测空帧上限和停顿优先评分见 [ADR-0026](0026-acoustic-speakers-and-short-cue-pauses.md)。
 
+2026-12-02 负责人完成技术交付收尾。保留原验收条件和已知质量问题，成片语义同步与出版质量仍待听看。最新工件的独立审查、版本归因和后续交接见 [NB-23 收尾](../tasks/NB-23-source-chunking-speaker-and-timing.md#负责人收尾与交接)。
+
 ## 前置依赖
 
 [ADR-0024 声学词边界优化](0024-acoustic-word-boundaries-across-pauses.md) 与 [ADR-0022 优化 CNBC 逐字稿说话人标签](0022-cnbc-transcript-speaker-labels.md) 均已实施并通过验收。使用同时包含修正词时间和说话人标签的两场切句工件，绑定以下 SHA-256。用同一份切句工件和视频帧时间分别运行现行分块与候选。说话人守卫通过后，独立对照第二轮短块救援的四项优化、长句超时救援和相邻完整句合块，再验收组合。 [两场组合验收](../tasks/NB-22-acoustic-word-boundaries.md#验收记录)
