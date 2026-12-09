@@ -1,6 +1,6 @@
 # 项目进度与交接
 
-最近核对 **2026-12-02（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
+最近核对 **2026-12-09（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
 
 ## 已实现、已验证
 
@@ -35,7 +35,9 @@
 
 2026-12-02，复现两场 v10 的 1,674／2,165 块并核对全部 49 个跨源句合块。用户确认跨句提前量作为观察数据。句内标点长停顿已按 [ADR-0028](docs/archive/decisions/0028-final-punctuation-pause-split.md) 实施，空档至少 1.5 秒，两边基础窗各至少 2 秒。v11 冻结回放为 1,675／2,165 块，仅新增 Part 1 `s516` 切点，原切点和告警保持。完整离线 **3154 通过、1 跳过、6 排除**。实际听看待复核。 [NB-25 验收](docs/archive/tasks/NB-25-final-punctuation-pause-split.md#负责人验收)
 
-2026-12-02，[ADR-0029 跨词域名的最小硬保护](docs/archive/decisions/0029-split-domain-protection.md) 已实施。v12 只移动 Part 1 `s675` 的一处切点，域名两词同块。两场仍为 1,675／2,165 块、739／1,343 条告警，保留 ADR-0028 的长停顿切点。完整离线 **3169 通过、1 跳过、6 排除**。实际听看待复核，金额与固定短语的保护范围待讨论。 [NB-26 验收](docs/archive/tasks/NB-26-split-domain-protection.md#负责人验收)
+2026-12-02，[ADR-0029 跨词域名的最小硬保护](docs/archive/decisions/0029-split-domain-protection.md) 已实施。v12 只移动 Part 1 `s675` 的一处切点，域名两词同块。两场仍为 1,675／2,165 块、739／1,343 条告警，保留 ADR-0028 的长停顿切点。完整离线 **3169 通过、1 跳过、6 排除**。实际听看待复核。 [NB-26 验收](docs/archive/tasks/NB-26-split-domain-protection.md#负责人验收)
+
+2026-12-09，[ADR-0030 末端短块救援](docs/archive/decisions/0030-final-short-cue-rescue.md) 与 [ADR-0031 相邻数字量级保护](docs/archive/decisions/0031-adjacent-number-magnitude-protection.md) 已实施归档。v14 使用同一上游证据重跑两场，分别生成 1,675／2,159 块。Part 1 仅移动 `s576` 的金额切点，Part 2 仅合并指定六处、超短 40 → 34。两场正式复用零写，全部预算和告警按实测 PTS 复算一致。原声与双语画面待复核。 [NB-27](docs/archive/tasks/NB-27-final-short-cue-rescue.md) · [NB-28](docs/archive/tasks/NB-28-adjacent-number-magnitude-protection.md)
 
 ADR-0017 已完成并归档。当前回归基线位于 `output/cnbc-2020-adr0017-20261128/run-accepted-2`，融合身份 `monotonic-local-dp.v8`，词数 15,504 / 20,400；句界身份 `sentence-boundary.v3`，句数 743 / 1,151。v8 保留用户确认的 v7 选稿裁决，仅将 E11 的跨句组合拆成有真实逐词时间的两个词条。原 v7 基线及全部旧产物保留。[实际输入与输出](output/cnbc-2020-adr0017-20261128/run-accepted-2/replay_receipt.json)
 
@@ -57,6 +59,7 @@ NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开�
 
 ## 最近验证
 
+- 2026-12-09：NB-27／NB-28 完整离线 **3220 通过、1 跳过、6 排除**。v12 两场工件逐字节复现，分别启用两项改动及正式组合发布，分组变化仅在两份 ADR 指定的七处。共保护 63 对相邻数字量级，净增 17 个禁切位置。 [冻结对照](output/adr0030-0031-acceptance-20261209-8nwwsz/comparison.json) · [完整离线日志](output/adr0030-0031-acceptance-20261209-8nwwsz/pytest.txt)
 - 2026-12-02：NB-24 完整离线 **3132 通过、1 跳过、6 排除**。两场真实 VAD、ASR、强制对齐、官网融合、说话人分段、句界和英文分块成功。实际新进程复用零调用、零改写。 [独立回归](output/nb24-20261202-fresh-regression/unified-window64/)
 - 2026-12-01：NB-23 负责人完整离线 **3099 通过、1 跳过、6 排除**。两场固定切句工件通过源词、实际 PTS、硬保护、告警、预算和复用核验。历史 25 个句内超短样例复现三条正例和两条复核切法，其余 20 例保留。 [分块验收与回放链接](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)
 - 2026-11-29：NB-18 负责人完整离线 **3021 passed / 1 skipped / 6 deselected**。两场用已存声学返回从融合服务重新发布，完整重跑句界恢复，逐项核对只移除五个目标断点。原工件指纹和公开 DTO 通过；同进程、新进程复用零新查询和阶段工件改写。 [回放回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/replay_receipt.json) · [新进程复用回执](output/cnbc-2020-adr0019-20261129/run-accepted-2/new_process_reuse_receipt.json)

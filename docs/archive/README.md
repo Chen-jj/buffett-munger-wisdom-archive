@@ -33,6 +33,8 @@
 | [ADR-0026](decisions/0026-acoustic-speakers-and-short-cue-pauses.md) | 本地音频说话人、三帧超速合并上限与停顿优先，两场从真实 VAD 到分块验收 |
 | [ADR-0028](decisions/0028-final-punctuation-pause-split.md) | 英文分块末轮标点长停顿切分，完整离线及两场冻结回放验收 |
 | [ADR-0029](decisions/0029-split-domain-protection.md) | 共享跨词域名识别和最小硬保护，两场冻结回放及完整离线验收 |
+| [ADR-0030](decisions/0030-final-short-cue-rescue.md) | 英文末端短块救援，两场冻结回放确认指定六处合并 |
+| [ADR-0031](decisions/0031-adjacent-number-magnitude-protection.md) | 相邻数字与量级两词硬保护，冻结回放确认唯一切点移动及组合发布 |
 
 归档不自动撤销仍生效的契约。2026-11-23 归档 ADR-0006、ADR-0013 与 NB-12 的已结束实施记录，不关闭整体语义/出版质量问题，不将未核听改为已核听。
 

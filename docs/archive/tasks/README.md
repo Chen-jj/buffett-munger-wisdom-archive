@@ -27,6 +27,8 @@
 - [NB-24 音频说话人、超短块停顿和两场回归](NB-24-diarization-and-short-cue-regression.md) 记录冻结对照、实际模型分段、两场全长回归及复用。
 - [NB-25 句内标点长停顿末轮切分](NB-25-final-punctuation-pause-split.md) 记录策略身份、完整离线与两场冻结回放。
 - [NB-26 跨词域名的最小硬保护](NB-26-split-domain-protection.md) 记录首轮及末轮回归、两场冻结输入和实际 PTS 复算。
+- [NB-27 英文分块末端的残留短块救援](NB-27-final-short-cue-rescue.md) 记录六处合并、保好样例和警告复算。
+- [NB-28 数字与相邻量级的最小硬保护](NB-28-adjacent-number-magnitude-protection.md) 记录融合等价对照、两场分块发布与复用，以及组合版本验收。
 
 ## 渲染任务入口
 

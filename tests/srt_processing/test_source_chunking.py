@@ -207,6 +207,81 @@ def test_split_domain_protection_does_not_cross_source_sentences():
     assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3", "w4")]
 
 
+@pytest.mark.parametrize(("number", "magnitude"), [
+    ("$8", "billion"),
+    ("7", "billion"),
+    ("3.75", "THOUSAND"),
+    ("£−1,234.50", "million,"),
+    ("−€1.25", "trillion.”"),
+    ("-1,000", "million."),
+])
+def test_number_magnitude_pair_blocks_a_preferred_syntax_cut(number, magnitude):
+    tokens = ["a" * 42, number, magnitude, "z" * 78]
+    source = alignment([(tokens, [(n * 1100, n * 1100 + 1000) for n in range(len(tokens))])])
+    analyzer = Analyzer(scores=((2, 0),))
+    plan = build(source, analyzer)
+
+    assert analyzer.calls == [source.words]
+    assert plan.protected_spans == (ProtectedSpanDTO("w2", "w3", "canonical.number-magnitude.v1"),)
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2", "w3"), ("w4",)]
+    assert plan.chunks[0].english_text.endswith(f"{number} {magnitude}")
+
+
+@pytest.mark.parametrize(("number", "magnitude"), [
+    ("8,", "billion"),
+    ("8;", "billion"),
+    ("12,34", "billion"),
+    ("+$8", "billion"),
+    ("eight", "billion"),
+    ("8", "billions"),
+    ("8", "(billion)"),
+])
+def test_separated_or_invalid_number_magnitude_pair_does_not_block_cut(number, magnitude):
+    tokens = ["a" * 42, number, magnitude, "z" * 40]
+    source = alignment([(tokens, [(n * 1100, n * 1100 + 1000) for n in range(len(tokens))])])
+    plan = build(source, Analyzer(scores=((2, 0),)))
+
+    assert not plan.protected_spans
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2"), ("w3", "w4")]
+
+
+@pytest.mark.parametrize(("leading", "connector", "number", "preferred_cut"), [
+    ("7", "or", "8", 2),
+    ("7", "or", "8", 3),
+    ("$7", "and", "$8", 3),
+])
+def test_number_magnitude_keeps_range_and_coordination_cuts(leading, connector, number, preferred_cut):
+    tokens = ["a" * 60, "between", leading, connector, number, "billion", "z" * 40]
+    source = alignment([(tokens, [(n * 900, n * 900 + 800) for n in range(len(tokens))])])
+    plan = build(source, Analyzer(scores=((preferred_cut, 0), (5, 0))))
+
+    assert plan.protected_spans == (ProtectedSpanDTO("w5", "w6", "canonical.number-magnitude.v1"),)
+    assert [chunk.word_ids for chunk in plan.chunks] == [
+        tuple(word.id for word in source.words[:preferred_cut]),
+        tuple(word.id for word in source.words[preferred_cut:]),
+    ]
+
+
+def test_number_magnitude_protection_does_not_cross_source_sentences():
+    source = alignment([(["Up", "to", "7"], [(0, 300), (340, 500), (540, 2000)]),
+                        (["billion", "dollars."], [(2100, 2500), (2540, 4200)])])
+    plan = build(source)
+
+    assert not plan.protected_spans
+    assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2", "w3"), ("w4", "w5")]
+
+
+def test_number_magnitude_keeps_trailing_punctuation_for_final_pause_split():
+    tokens = ["Earned", "$8", "billion,", "then", "reinvested."]
+    times = [(0, 1000), (1040, 1360), (1400, 2200), (3800, 4500), (4540, 6100)]
+    analyzer = Analyzer()
+    plan = build(alignment([(tokens, times)]), analyzer)
+
+    assert not analyzer.calls
+    assert plan.protected_spans == (ProtectedSpanDTO("w2", "w3", "canonical.number-magnitude.v1"),)
+    assert [chunk.english_text for chunk in plan.chunks] == ["Earned $8 billion,", "then reinvested."]
+
+
 def test_confirmed_span_blocks_a_comma_and_syntax_receives_complete_sentence():
     tokens = ["a" * 42 + ",", "b" * 27, "c" * 27]
     source = alignment([(tokens, [(n * 1100, n * 1100 + 1000) for n in range(len(tokens))])])
@@ -400,7 +475,7 @@ def test_sections_never_merge():
 def test_only_a_complete_same_speaker_lead_can_attach_to_the_next_first_fragment(lead, speaker, marked, merged):
     source = alignment(
         [(lead.split(), [(0, 380)] if " " not in lead else [(0, 180), (200, 380)]),
-         (["We", "agreed,", "x" * 81], [(400, 750), (770, 1500), (1520, 6000)])],
+         (["We", "agreed,", "x" * 81], [(490, 750), (770, 1500), (1520, 6000)])],
         sections=(SourceSectionDTO("sec1", "one", "s1", "s2"),), speakers=["Greg", speaker],
     )
     first, last = source.sentences
@@ -605,6 +680,147 @@ def test_final_punctuation_pause_uses_the_longest_gap_and_splits_once(monkeypatc
     start = 3500 + second_gap
     source = alignment([(["One,", "two,", "three."], [(0, 1000), (2500, 3500), (start, start + 1000)])])
     assert [chunk.word_ids for chunk in build(source).chunks] == expected
+
+
+def test_final_rescue_runs_once_after_the_existing_repairs_and_before_budget(monkeypatch):
+    stages = ("_merge_short_chunks", "_resplit_short_chunks", "_apply_overlong_rescue",
+              "_merge_complete_sentences", "_split_final_punctuation_pauses",
+              "_rescue_final_short_chunks", "reading_budget")
+    called = []
+
+    def record(name, operation):
+        def run(*args):
+            called.append(name)
+            return operation(*args)
+        return run
+
+    for stage in stages:
+        monkeypatch.setattr(chunking, stage, record(stage, getattr(chunking, stage)))
+    build(alignment([(["One."], [(0, 1000)])]))
+    assert called == list(stages)
+
+
+@pytest.mark.parametrize(("gap", "empty_frames", "merged"), [
+    (100, 3, True), (101, 3, False), (100, 4, False), (100, None, False),
+])
+def test_final_same_sentence_rescue_waives_new_outer_mix_at_a_short_measured_gap(
+    monkeypatch, gap, empty_frames, merged,
+):
+    right = 8135 + gap
+    source = alignment([(["Before", "indeed", "we", "agree."],
+                         [(0, 6000), (7535, 8135), (right, 10000), (10010, 12000)])])
+
+    class Clauses(Analyzer):
+        def analyze(self, words):
+            return SyntaxAnalysis(
+                (SyntaxBoundary(1, ("attachment.nominal-of",)), SyntaxBoundary(2, ("clause.independent",))),
+                (), (SyntaxSpan(1, 2, "complement"), SyntaxSpan(2, 4, "statement")),
+            )
+
+    frames = None if empty_frames is None else (0, *(8135000 + k * 10000 for k in range(empty_frames)))
+    adjusted = []
+    cost = _PartitionScorer.cost
+
+    def observe_cost(scorer, *args, ignore_statement_mixing=False):
+        result = cost(scorer, *args, ignore_statement_mixing=ignore_statement_mixing)
+        if ignore_statement_mixing:
+            adjusted.append(result[:2])
+        return result
+
+    monkeypatch.setattr(_PartitionScorer, "cost", observe_cost)
+    plan = build(source, Clauses(), frames=frames)
+    assert [chunk.word_ids for chunk in plan.chunks] == (
+        [("w1",), ("w2", "w3", "w4")] if merged else [("w1",), ("w2",), ("w3", "w4")]
+    )
+    assert (plan.chunks[0].base_end_ms, plan.chunks[1].start_ms) == (6000, 7535)
+    assert adjusted == ([(0, 1)] if merged else [])  # The outer nominal attachment still costs a point.
+
+
+@pytest.mark.parametrize(("lead_ms", "lead_characters", "gap", "empty_frames", "merged"), [
+    (249, 4, 20, 0, True), (250, 4, 20, 0, False),
+    (425, 9, 100, 3, False), (425, 10, 100, 3, True), (499, 11, 100, 3, True),
+    (500, 11, 100, 3, False), (425, 10, 101, 3, False), (425, 10, 100, 4, False),
+    (425, 10, 100, None, False),
+])
+def test_final_very_short_lead_requires_reading_pressure_and_a_short_measured_gap(
+    lead_ms, lead_characters, gap, empty_frames, merged,
+):
+    right = lead_ms + gap
+    source = alignment([(["a" * lead_characters], [(0, lead_ms)]),
+                        (["b" * 16, "z" * 81], [(right, right + 1200), (right + 1220, right + 6220)])],
+                       sections=(SourceSectionDTO("sec1", "chapter", "s1", "s2"),), speakers=["A", "A"])
+    frames = None if empty_frames is None else (0, *((lead_ms + 25 * k) * 1000 for k in range(empty_frames)))
+    plan = build(source, frames=frames)
+    assert [chunk.word_ids for chunk in plan.chunks] == (
+        [("w1", "w2"), ("w3",)] if merged else [("w1",), ("w2",), ("w3",)]
+    )
+    if merged:
+        assert plan.chunks[0].sentence_ids == ("s1", "s2")
+        assert plan.chunks[0].issues == ("timing.short_frame_gap",)
+
+
+@pytest.mark.parametrize(("lead_ms", "head_ms", "lead_chars", "head_chars", "merged"), [
+    (200, 640, 5, 15, True), (200, 640, 5, 16, False),  # Keep the two-cue peak CPS.
+    (200, 634, 4, 8, True), (200, 633, 4, 8, False),  # Require at least 834 ms.
+    (200, 4000, 16, 67, True), (200, 4000, 16, 68, False),  # At most 84 characters.
+])
+def test_final_very_short_lead_preserves_capacity_and_peak_cps(lead_ms, head_ms, lead_chars, head_chars, merged):
+    end = lead_ms + head_ms
+    source = alignment([(["a" * lead_chars], [(0, lead_ms)]),
+                        (["b" * head_chars, "z" * 81], [(lead_ms, end), (end + 20, end + 4020)])],
+                       sections=(SourceSectionDTO("sec1", "chapter", "s1", "s2"),), speakers=["A", "A"])
+    plan = build(source, frames=(0, end * 1000))
+    assert [chunk.word_ids for chunk in plan.chunks] == (
+        [("w1", "w2"), ("w3",)] if merged else [("w1",), ("w2",), ("w3",)]
+    )
+    if merged and head_chars == 15:
+        assert plan.chunks[0].issues == ("reading.english_cps", "timing.short_frame_gap")
+
+
+@pytest.mark.parametrize("barrier", ["speaker", "change", "chapter", "unknown", "long_next"])
+def test_final_very_short_lead_checks_cross_sentence_guards(barrier):
+    right = (["and details."], [(220, 7221)]) if barrier == "long_next" else (
+        ["details", "z" * 81], [(220, 1250), (1270, 4270)],
+    )
+    sections = ((SourceSectionDTO("sec1", "one", "s1", "s1"), SourceSectionDTO("sec2", "two", "s2", "s2"))
+                if barrier == "chapter" else (SourceSectionDTO("sec1", "chapter", "s1", "s2"),))
+    speakers = {"speaker": ("A", "B"), "unknown": ("Unknown", "Unknown")}.get(barrier, ("A", "A"))
+    source = alignment([(["Thanks."], [(0, 200)]), right], sections=sections, speakers=speakers)
+    if barrier == "change":
+        first, second = source.sentences
+        source = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), second))
+    plan = build(source)
+    assert plan.chunks[0].word_ids == ("w1",)
+    if barrier == "long_next":
+        assert "timing.maximum_duration" in plan.chunks[1].issues
+
+
+@pytest.mark.parametrize(("lead_ms", "length", "gap", "empty_frames", "merged"), [
+    (500, 11, 40, 1, True), (833, 17, 40, 1, True),
+    (834, 17, 40, 1, False), (500, 10, 40, 1, False),
+    (500, 11, 41, 1, False), (500, 11, 40, 2, False),
+    (500, 11, 40, None, False),
+])
+def test_final_overlong_rescue_uses_only_the_same_sentence_and_keeps_actual_warnings(
+    lead_ms, length, gap, empty_frames, merged,
+):
+    end = 7540
+    source = alignment([(["a" * length, "b" * (83 - length)], [(0, lead_ms), (lead_ms + gap, end)])])
+    frames = None if empty_frames is None else (0, *(lead_ms * 1000 + k * 10000 for k in range(empty_frames)))
+    plan = build(source, frames=frames)
+    assert [chunk.word_ids for chunk in plan.chunks] == (
+        [("w1", "w2")] if merged else [("w1",), ("w2",)]
+    )
+    if merged:
+        assert plan.chunks[0].issues == ("timing.maximum_duration",)
+        assert plan.chunks[0].budget.extension_ms == 0
+        assert (plan.chunks[0].start_ms, plan.chunks[0].base_end_ms) == (0, end)
+
+
+def test_final_overlong_rescue_does_not_cross_a_source_sentence_boundary():
+    source = alignment([(["a" * 11], [(0, 500)]), (["b" * 72], [(540, 7540)])],
+                       sections=(SourceSectionDTO("sec1", "chapter", "s1", "s2"),), speakers=["A", "A"])
+    assert [chunk.word_ids for chunk in build(source, frames=(0, 500000)).chunks] == [("w1",), ("w2",)]
 
 
 @pytest.mark.parametrize("alternative_gap", [300, 301])

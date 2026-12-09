@@ -1,4 +1,4 @@
-"""Deterministic source grouping with a final punctuation pause check."""
+"""Deterministic source grouping with punctuation pause and residual short-cue checks."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from math import log1p
 from statistics import median
 from typing import Mapping, Protocol
 
-from archive_core.domain import is_split_domain
+from archive_core.domain import is_adjacent_number_magnitude, is_split_domain
 from archive_core.interfaces.transcription import (
     BoundarySource, SourceAlignmentDTO, SpeakerLabelSource, TimedWordDTO, reconstruct_sentence_text,
 )
@@ -25,6 +25,8 @@ from .chunking_policy import (
     ENGLISH_CPS_LIMIT, ENGLISH_MAX_CHARACTERS, MAX_CHUNK_DURATION_MS,
     MAX_EXTENSION_MS, MIN_CHUNK_DURATION_MS, MIN_CHUNK_GAP_FRAMES, FLASH_DURATION_MS,
     FINAL_PAUSE_MIN_GAP_MS, FINAL_PAUSE_MIN_SIDE_DURATION_MS,
+    FINAL_RESCUE_GAP_LIMIT_MS, FINAL_RESCUE_MAX_EMPTY_FRAMES, FINAL_RESCUE_VERY_SHORT_LIMIT_MS,
+    FINAL_RESCUE_OVERLONG_GAP_LIMIT_MS, FINAL_RESCUE_OVERLONG_MAX_EMPTY_FRAMES,
     GAP_NEUTRAL_MAX_FRAMES, GAP_WEAK_MAX_FRAMES, GAP_RELATIVE_MIN_SAMPLES,
     GAP_RELATIVE_WEAK_Z, GAP_RELATIVE_STRONG_Z, SCORE_FIELDS, chunking_policy,
 )
@@ -133,6 +135,8 @@ def _canonical_punctuation(words):
             protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.numeric-comma.v1"))
         elif is_split_domain(left.text, right.text):
             protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.split-domain.v1"))
+        elif is_adjacent_number_magnitude(left.text, right.text):
+            protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.number-magnitude.v1"))
         elif left.text.endswith((",", ";", ":", ".", "?", "!")):
             boundaries.append(SyntaxBoundary(offset, ("punctuation",)))
     return SyntaxAnalysis(tuple(boundaries), tuple(protected))
@@ -238,9 +242,10 @@ class _PartitionScorer:
             relative = 2 if z >= GAP_RELATIVE_STRONG_Z else (1 if z >= GAP_RELATIVE_WEAK_Z else 0)
         return min(2, fixed + relative)
 
-    def cost(self, first, last, previous_first=None):
+    def cost(self, first, last, previous_first=None, *, ignore_statement_mixing=False):
         characters, duration = self.metrics(first, last)
-        level = self.cue_level(first, last, previous_first)
+        level = (_structural_level(self.relations[first]) if ignore_statement_mixing
+                 else self.cue_level(first, last, previous_first))
         grade = _ordinary_grade(self.relations[first]) if first and not level else 0
         cps_excess = max(0, characters * 1000 - ENGLISH_CPS_LIMIT * duration) if self.use_reading else 0
         previous_characters = self.metrics(previous_first, first)[0] if previous_first is not None else None
@@ -614,12 +619,127 @@ def _split_final_punctuation_pauses(groups, scorer, sentences, punctuation_offse
     groups[:] = result
 
 
+def _final_rescue_gap(left, right, scorer, gap_limit, frame_limit):
+    gap = right[0].start_ms - left[-1].end_ms
+    frames = scorer.frames.get(scorer.positions[right[0].id])
+    if 0 <= gap <= gap_limit and frames is not None and 0 <= frames <= frame_limit:
+        return gap, frames
+    return None
+
+
+def _final_same_sentence_merge_score(groups, position, combined, scorer, gap, frames):
+    # Reprice only newly mixed statements at the two cuts that keep their word anchors.
+    first = scorer.positions[combined[0].id]
+    removed = scorer.positions[groups[position + 1][0].id]
+    last = first + len(combined)
+    previous = scorer.positions[groups[position - 1][0].id] if position else None
+    edges = [(first, removed, previous, last, previous)]
+    if position + 2 < len(groups):
+        following = last + len(groups[position + 2])
+        edges.append((last, following, removed, following, first))
+    adjustments = [
+        (scorer.cost(cut, new_end, new_previous),
+         scorer.cost(cut, new_end, new_previous, ignore_statement_mixing=True))
+        for cut, old_end, old_previous, new_end, new_previous in edges
+        if cut and not scorer.mixes_statements(cut, old_end, old_previous)
+        and scorer.mixes_statements(cut, new_end, new_previous)
+    ]
+    if adjustments:
+        original = scorer.score(groups)
+        merged = scorer.score(groups[:position] + [combined] + groups[position + 2:])
+        adjusted = tuple(value + sum(after[field] - before[field] for before, after in adjustments)
+                         for field, value in enumerate(merged[:-1])) + merged[-1:]
+        baseline = _short_merge_score(original)
+        score = _short_merge_score(adjusted, frames, gap)
+        if score < baseline <= _short_merge_score(merged, frames, gap):
+            return score
+    return None
+
+
+def _rescue_final_short_chunks(groups, scorer, sentences, source_sentences, section_for_sentence):
+    used = set()
+    current = 0
+    while current < len(groups):
+        part = groups[current]
+        options = []
+        if part[0].id not in used and _duration(part) < MIN_CHUNK_DURATION_MS:
+            for position in (current - 1, current):
+                if not 0 <= position < len(groups) - 1:
+                    continue
+                left, right = groups[position:position + 2]
+                combined = left + right
+                if left[0].id in used or right[0].id in used or len(sentences(combined)) != 1:
+                    continue
+                gap = _final_rescue_gap(left, right, scorer, FINAL_RESCUE_GAP_LIMIT_MS,
+                                        FINAL_RESCUE_MAX_EMPTY_FRAMES)
+                first, last = scorer.positions[left[0].id], scorer.positions[right[-1].id] + 1
+                if (gap is None or not scorer.legal(first, last)
+                        or chunk_issues(reconstruct_sentence_text(combined), _duration(combined))):
+                    continue
+                score = _final_same_sentence_merge_score(groups, position, combined, scorer, *gap)
+                if score is not None:
+                    options.append((score, position, combined))
+        if options:
+            _, position, combined = min(options, key=lambda option: option[:2])
+            groups[position:position + 2] = [combined]
+            used.add(combined[0].id)
+            current = position + 1
+        else:
+            current += 1
+
+    for overlong in (False, True):
+        current = 0
+        while current + 1 < len(groups):
+            left, right = groups[current:current + 2]
+            left_ms = _duration(left)
+            if ((FINAL_RESCUE_VERY_SHORT_LIMIT_MS <= left_ms < MIN_CHUNK_DURATION_MS if overlong
+                    else left_ms < FINAL_RESCUE_VERY_SHORT_LIMIT_MS)
+                    and _can_rescue_final_short_lead(left, right, scorer, sentences, source_sentences,
+                                                     section_for_sentence, overlong=overlong)):
+                groups[current:current + 2] = [left + right]
+            current += 1
+
+
+def _can_rescue_final_short_lead(left, right, scorer, sentences, source_sentences,
+                                 section_for_sentence, *, overlong):
+    gap_limit = FINAL_RESCUE_OVERLONG_GAP_LIMIT_MS if overlong else FINAL_RESCUE_GAP_LIMIT_MS
+    frame_limit = FINAL_RESCUE_OVERLONG_MAX_EMPTY_FRAMES if overlong else FINAL_RESCUE_MAX_EMPTY_FRAMES
+    if _duration(right) > MAX_CHUNK_DURATION_MS or _final_rescue_gap(left, right, scorer, gap_limit, frame_limit) is None:
+        return False
+    first, cut, last = (scorer.positions[left[0].id], scorer.positions[right[0].id],
+                        scorer.positions[right[-1].id] + 1)
+    if first in scorer.forbidden or last in scorer.forbidden:
+        return False
+    characters, duration = scorer.metrics(first, last)
+    if characters > ENGLISH_MAX_CHARACTERS or duration < MIN_CHUNK_DURATION_MS:
+        return False
+    ids = sentences(left + right)
+    if len(ids) > 1:
+        if (overlong or len(ids) != 2 or sentences(left) != ids[:1] or sentences(right) != ids[1:]
+                or not _cross_sentence_allowed(ids, source_sentences, section_for_sentence)):
+            return False
+        a, b = (source_sentences[sid] for sid in ids)
+        if (not _complete(left, a) or right[0].id != b.first_word_id
+                or not _same_speaker_and_section(a, b, section_for_sentence)):
+            return False
+    left_characters, left_ms = scorer.metrics(first, cut)
+    extension = maximum_extension_ms(scorer.media, left[0].start_ms, left[-1].end_ms, right[0].start_ms)
+    if left_ms >= FLASH_DURATION_MS and left_characters * 1000 <= ENGLISH_CPS_LIMIT * (left_ms + extension):
+        return False
+    if overlong:
+        return duration > MAX_CHUNK_DURATION_MS and characters * 1000 <= ENGLISH_CPS_LIMIT * duration
+    right_characters, right_ms = scorer.metrics(cut, last)
+    return (characters * 1000 <= ENGLISH_CPS_LIMIT * duration
+            or characters * left_ms <= left_characters * duration
+            or characters * right_ms <= right_characters * duration)
+
+
 def build_source_chunks(
     *, asset_id: str, alignment: SourceAlignmentDTO, source_alignment_sha256: str,
     media: MediaBoundaryDTO, analyzer: ConstituencyAnalyzer,
     confirmed_protections: tuple[ProtectedSpanDTO, ...] = (),
 ) -> SourceChunkPlanDTO:
-    """Group for capacity and duration, then check eligible punctuation pauses."""
+    """Group source words, repair eligible boundaries, and measure the final cues."""
     if not alignment.words:
         raise ValueError("source chunking needs at least one source word")
     if alignment.words[-1].end_ms > media.duration_ms:
@@ -694,6 +814,7 @@ def build_source_chunks(
     _apply_overlong_rescue(groups, rescue_scorer, failed_sentences, confirmed_protections)
     _merge_complete_sentences(groups, rescue_scorer, sentences, source_sentences, section_for_sentence)
     _split_final_punctuation_pauses(groups, rescue_scorer, sentences, punctuation_offsets)
+    _rescue_final_short_chunks(groups, rescue_scorer, sentences, source_sentences, section_for_sentence)
 
     chunks = []
     for position, part in enumerate(groups):

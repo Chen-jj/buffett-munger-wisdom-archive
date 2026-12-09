@@ -10,6 +10,7 @@ import re
 import unicodedata
 from typing import AbstractSet, Any, Mapping, Sequence
 
+from archive_core.domain.spoken_text import CURRENCY_NUMBER_PATTERN, NUMBER_MAGNITUDES, NUMBER_PATTERN
 from archive_core.interfaces import (
     MatchType,
     SpeakerLabelSource,
@@ -46,12 +47,10 @@ _CURRENCY_NAMES = {
     "£": ("pound", "pounds"),
     "€": ("euro", "euros"),
 }
-_MAGNITUDES = {"trillion": 10**12, "billion": 10**9, "million": 10**6, "thousand": 1000}
-_UNSIGNED_NUMBER_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
-_NUMBER_PATTERN = rf"[-−]?{_UNSIGNED_NUMBER_PATTERN}"
+_MAGNITUDES = dict(zip(NUMBER_MAGNITUDES, (10**12, 10**9, 10**6, 10**3), strict=True))
 _FRACTION_PATTERN = r"(?:\d+\s+)?\d+/\s*\d+"
-_PERCENT_PATTERN = rf"(?:{_FRACTION_PATTERN}|{_NUMBER_PATTERN})(?:\s*%|\s+percent)"
-_AMOUNT_PATTERN = rf"(?:[-−][$£€]|[$£€][-−]?){_UNSIGNED_NUMBER_PATTERN}(?:\s+(?:{'|'.join(_MAGNITUDES)}))?"
+_PERCENT_PATTERN = rf"(?:{_FRACTION_PATTERN}|{NUMBER_PATTERN})(?:\s*%|\s+percent)"
+_AMOUNT_PATTERN = rf"{CURRENCY_NUMBER_PATTERN}(?:\s+(?:{'|'.join(NUMBER_MAGNITUDES)}))?"
 _ORDINAL_PATTERN = r"\d{1,4}\s*(?:st|nd|rd|th)"
 _DECADE_PATTERN = r"(?:the['’]\s+|['’])(?:\d{2})?\d0\s*s"
 _SLASH_DATE_PATTERN = r"(?:9/11|\d{1,2}/\d{1,2}/\d{4})"
@@ -316,7 +315,7 @@ def normalize_token(
     if quantity is not None:
         return quantity[0]
     numeric_body = text.strip(_QUANTITY_PUNCTUATION)
-    if numeric_body.startswith(("-", "−")) and re.fullmatch(_NUMBER_PATTERN, numeric_body):
+    if numeric_body.startswith(("-", "−")) and re.fullmatch(NUMBER_PATTERN, numeric_body):
         return _decimal_words(numeric_body)
     currency = next((symbol for symbol in _CURRENCY_NAMES if symbol in text), None)
     percent = "%" in text
@@ -472,7 +471,7 @@ def is_explicit_fusion_quantity(surface: str) -> bool:
     return (
         _formatted_quantity(text) is not None
         or _spoken_percent(text) is not None
-        or re.fullmatch(_NUMBER_PATTERN, text.strip(_QUANTITY_PUNCTUATION)) is not None
+        or re.fullmatch(NUMBER_PATTERN, text.strip(_QUANTITY_PUNCTUATION)) is not None
     )
 
 
@@ -534,7 +533,7 @@ class MoneyAmount:
 
 
 def _money_coefficient(text: str) -> str | None:
-    if re.fullmatch(_NUMBER_PATTERN, text):
+    if re.fullmatch(NUMBER_PATTERN, text):
         return text.replace(",", "").replace("−", "-")
     if re.fullmatch(_FRACTION_PATTERN, text):
         fraction = _fraction_value(text)
@@ -647,7 +646,7 @@ def fusion_candidate_text(surface: str) -> str:
     if quantity is not None and all(unit.isalpha() for unit in quantity[0]):
         return " ".join(quantity[0])
     number = surface.strip(_QUANTITY_PUNCTUATION)
-    if re.fullmatch(_NUMBER_PATTERN, number):
+    if re.fullmatch(NUMBER_PATTERN, number):
         return " ".join(normalize_token(number))
     return surface
 

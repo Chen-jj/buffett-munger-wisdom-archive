@@ -29,6 +29,7 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
 - `infrastructure/`：读写核心 manifest 的最小共享适配器（仅当不属于某个具体功能模块时）。
 - `interfaces/`：供 CLI、Web UI、review、orchestration 使用的 DTO 与序列化器。
 - ADR-0029 的跨词域名识别为共享纯文本规则，沿用英文词面的包裹标点、默认缩写和首字母判断。
+- ADR-0031 在 `domain.spoken_text` 共享融合现用的数字、币种数字格式和量级词表，以及分块使用的相邻数字量级识别。金额换算、格式化和同义判定由转录融合负责。
 
 ## 技术方向
 

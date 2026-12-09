@@ -1,4 +1,4 @@
-"""The single English source chunking policy (ADR-0013, ADR-0023, ADR-0026, ADR-0028)."""
+"""The single English source chunking policy."""
 
 ENGLISH_MAX_CHARACTERS = 84
 ENGLISH_CPS_LIMIT = 20
@@ -13,6 +13,11 @@ MIN_CHUNK_GAP_FRAMES = 2
 FINAL_PAUSE_MIN_GAP_MS = 1500
 # ADR-0028 empirical minimum for each split side's base window, excluding reading extension.
 FINAL_PAUSE_MIN_SIDE_DURATION_MS = 2000
+FINAL_RESCUE_GAP_LIMIT_MS = 100
+FINAL_RESCUE_MAX_EMPTY_FRAMES = 3
+FINAL_RESCUE_VERY_SHORT_LIMIT_MS = 500
+FINAL_RESCUE_OVERLONG_GAP_LIMIT_MS = 40
+FINAL_RESCUE_OVERLONG_MAX_EMPTY_FRAMES = 1
 MAX_EXTENSION_MS = 500
 CHINESE_CPS_LIMIT = 9
 CHINESE_LINE_TARGET_UNITS = 16
@@ -32,7 +37,7 @@ SCORE_FIELDS = (
 
 def chunking_policy() -> dict[str, object]:
     return {
-        "version": "english-typed-cue-dp.v12",
+        "version": "english-typed-cue-dp.v14",
         "english_counting": "unicode-codepoints-with-spaces.v1",
         "chinese_counting": "unicode14-latin-word.v2",
         "english_max_characters": ENGLISH_MAX_CHARACTERS,
@@ -58,4 +63,9 @@ def chunking_policy() -> dict[str, object]:
         "final_pause_min_gap_ms": FINAL_PAUSE_MIN_GAP_MS,
         "final_pause_min_side_duration_ms": FINAL_PAUSE_MIN_SIDE_DURATION_MS,
         "final_pause_min_empty_frames": MIN_CHUNK_GAP_FRAMES,
+        "final_rescue_gap_limit_ms": FINAL_RESCUE_GAP_LIMIT_MS,
+        "final_rescue_max_empty_frames": FINAL_RESCUE_MAX_EMPTY_FRAMES,
+        "final_rescue_very_short_limit_ms": FINAL_RESCUE_VERY_SHORT_LIMIT_MS,
+        "final_rescue_overlong_gap_limit_ms": FINAL_RESCUE_OVERLONG_GAP_LIMIT_MS,
+        "final_rescue_overlong_max_empty_frames": FINAL_RESCUE_OVERLONG_MAX_EMPTY_FRAMES,
     }

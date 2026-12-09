@@ -1,5 +1,13 @@
 # 当前 ADR
 
+## 审阅记录
+
+[ADR-0027 英文分块独立审阅问题集合](0027-source-chunking-display-lead.md) 汇总样例、复算证据和讨论结论。实施状态见各项对应的 ADR。
+
+## 已归档
+
+[ADR-0030 英文分块末端的残留短块救援](../archive/decisions/0030-final-short-cue-rescue.md) 与 [ADR-0031 数字与相邻量级的最小硬保护](../archive/decisions/0031-adjacent-number-magnitude-protection.md) 已实施，完整离线和两场固定输入集成验收通过。
+
 [ADR-0029 跨词域名的最小硬保护](../archive/decisions/0029-split-domain-protection.md) 已实施归档。
 
 [ADR-0028 英文分块末轮按标点长停顿切分](../archive/decisions/0028-final-punctuation-pause-split.md) 已实施归档。

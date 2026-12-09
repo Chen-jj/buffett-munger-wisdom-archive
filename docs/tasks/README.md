@@ -1,6 +1,8 @@
 # 当前实施任务
 
-暂无活跃实施任务。[NB-26 跨词域名的最小硬保护](../archive/tasks/NB-26-split-domain-protection.md)、[NB-25 句内标点长停顿末轮切分](../archive/tasks/NB-25-final-punctuation-pause-split.md) 和 [NB-24 音频说话人、超短块停顿和两场回归](../archive/tasks/NB-24-diarization-and-short-cue-regression.md) 已验收归档。
+暂无活跃实施任务。[NB-27 英文分块末端的残留短块救援](../archive/tasks/NB-27-final-short-cue-rescue.md) 和 [NB-28 数字与相邻量级的最小硬保护](../archive/tasks/NB-28-adjacent-number-magnitude-protection.md) 已验收归档。
+
+[NB-26 跨词域名的最小硬保护](../archive/tasks/NB-26-split-domain-protection.md)、[NB-25 句内标点长停顿末轮切分](../archive/tasks/NB-25-final-punctuation-pause-split.md) 和 [NB-24 音频说话人、超短块停顿和两场回归](../archive/tasks/NB-24-diarization-and-short-cue-regression.md) 已验收归档。
 
 [NB-23 英文分块的换人、短块、超时及相邻完整句](../archive/tasks/NB-23-source-chunking-speaker-and-timing.md) 已归档。
 
