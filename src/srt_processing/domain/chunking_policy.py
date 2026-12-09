@@ -37,7 +37,7 @@ SCORE_FIELDS = (
 
 def chunking_policy() -> dict[str, object]:
     return {
-        "version": "english-typed-cue-dp.v14",
+        "version": "english-typed-cue-dp.v15",
         "english_counting": "unicode-codepoints-with-spaces.v1",
         "chinese_counting": "unicode14-latin-word.v2",
         "english_max_characters": ENGLISH_MAX_CHARACTERS,
@@ -48,9 +48,9 @@ def chunking_policy() -> dict[str, object]:
         "maximum_extension_ms": MAX_EXTENSION_MS,
         "chinese_cps_limit": CHINESE_CPS_LIMIT,
         "chinese_line_target_units": CHINESE_LINE_TARGET_UNITS,
-        "boundary_ranking": "typed-cut-anchor-local-units-adjectival-short-syntax-ordinary2-cps-count-pause-rhythm-headroom-offset.v8",
+        "boundary_ranking": "typed-cut-anchor-local-units-adjectival-short-syntax-ordinary3-cps-count-pause-rhythm-headroom-offset.v9",
         "score_fields": list(SCORE_FIELDS),
-        "ordinary_default_grade": 2,
+        "ordinary_default_grade": 3,
         "flash_duration_ms": FLASH_DURATION_MS,
         "gap_ranking": {"neutral_max_frames": GAP_NEUTRAL_MAX_FRAMES, "weak_max_frames": GAP_WEAK_MAX_FRAMES,
                         "relative_minimum_samples": GAP_RELATIVE_MIN_SAMPLES, "relative_z": [GAP_RELATIVE_WEAK_Z, GAP_RELATIVE_STRONG_Z],

@@ -97,7 +97,7 @@ def reading_budget(media, start_ms, base_end_ms, next_start_ms):
 
 
 _STRONG_RELATIONS = frozenset({
-    "subject.predicate", "predicate.complement", "noun.infinitive", "connector.after",
+    "subject.predicate", "noun.infinitive", "connector.after",
 })
 _GOOD_RELATIONS = frozenset({"clause.independent", "clause.coordinate", "clause.adverbial", "clause.interrogative"})
 _DEPENDENT_SPANS = frozenset({"relative", "adverbial", "infinitive", "complement"})
@@ -108,12 +108,20 @@ _PAUSE_SCORE = SCORE_FIELDS.index("negative_pause_reward")
 
 def _structural_level(relations):
     if (_STRONG_RELATIONS.intersection(relations)
+            or ("predicate.complement" in relations and "clause.adverbial" not in relations)
             or ("clause.relative" in relations and "evidence.relative.no-comma" in relations)):
         return 2
+    if {
+        "attachment.quantity", "attachment.nominal-of", "attachment.coordination", "attachment.scope",
+        "attachment.frequency", "attachment.temporal", "attachment.adjectival", "noun.clause",
+    }.intersection(relations):
+        return 1
+    punctuated = "punctuation" in relations
     if ("clause.relative" in relations
-            or {"attachment.adverbial", "attachment.quantity", "attachment.nominal-of",
-                "attachment.coordination", "attachment.scope", "attachment.frequency",
-                "attachment.temporal", "attachment.adjectival", "noun.clause"}.intersection(relations)):
+            and not (punctuated and "evidence.relative.comma" in relations
+                     and "evidence.relative.subject-embedded" not in relations)):
+        return 1
+    if "attachment.adverbial" in relations and not punctuated:
         return 1
     return 0
 
@@ -124,8 +132,8 @@ def _ordinary_grade(relations):
     if _GOOD_RELATIONS.intersection(relations):
         return 0
     if "punctuation" in relations:
-        return 1
-    return 2
+        return 2 if "clause.relative" in relations or "attachment.adverbial" in relations else 1
+    return 3
 
 
 def _canonical_punctuation(words):

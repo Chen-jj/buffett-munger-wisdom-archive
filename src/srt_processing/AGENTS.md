@@ -19,7 +19,7 @@
 
 - NB-12 / ADR-0013 已实现并技术交付（质量未过）：英文 Unicode code points 含空格/标点，项目逻辑容量84字符/cue、20 CPS、834–7000ms；显示换行/字号/像素仍归 rendering，不新增单行门禁。当前代码及定向测试不代表全97句/未见集/新样片质量已通过。
 - 只容量或最长时长违规触发完整句 Stanza 与统一 DP；数字逗号及已知最小保护不切。严格切分失败且恰有一个受硬保护的多词单元超时时，尝试将超时限制在包含它的一块。仍无完整分组时保留整句和实际告警。
-- 适配器保存有类型边界与半开结构跨度，domain局部计费：强依附/混接与<250ms工程闪现为高影响、一般结构单列，再比较超短数量/缺口、普通边界等级（未知默认2）、CPS负担、cue数、有条件帧停顿、相邻字符节奏与贴顶风险，最后稳定offset。诊断多标签按每个实际cut及其左右cue表现最高级收费一次，不按单cue全max合并不同cut，也不全局set重复/漏计。
+- 适配器保存有类型边界与半开结构跨度，domain局部计费：强依附/混接与<250ms工程闪现为高影响、一般结构单列，再比较超短数量/缺口、普通边界等级（未知默认3）、CPS负担、cue数、有条件帧停顿、相邻字符节奏与贴顶风险，最后稳定offset。诊断多标签按每个实际cut及其左右cue表现最高级收费一次，不按单cue全max合并不同cut，也不全局set重复/漏计。
 - objective-v1四组固定源实验后，负责人已授权将US作为唯一生产目标：未知ordinary回普通2、普通语法等级先于CPS，policy为`english-typed-cue-dp.v4`；ordered `SCORE_FIELDS`及其policy身份是报告字段顺序的唯一来源。不提供运行时B/U/S/US分支；旧实验仅由测试侧冻结源码重放。此选择不代表问句核心、名词附着等残余或整体源语质量通过，尚未放行真实provider/新样片。
 - US实现已在独立`production-us-proof-v1`精确等于冻结objective US的全部非policy字段、实际指标及有序评分，证明不等于源语质量通过。随后独立CF/question阶段已落地：`clause.interrogative`为低档、`noun.clause`为一般结构，policy/ranking为typed v5，US字段顺序/阈值不变；adapter四guards及类型契约已定向/完整离线验证，实际97句文本质量仍待独立审读，不新增全部名词of硬保护。
 - CF最终完整question guard已离线验证并完成独立comparison-v5回放，整体质量仍未通过。随后另开NomOf软附着：NP/NML/WHNP/QP下有名词/数量/WH头或all/most/some量词的直接of-PP标`attachment.nominal-of`一般档，policy/ranking typed v6；不删候选/扩硬保护、不改VP prep-of/非of PP，不混scope/短ADVP。US有序字段、排序与阈值不变，本轮实际分组质量待v6验证。
@@ -35,6 +35,9 @@
 - ADR-0029：`english-typed-cue-dp.v12` 在同一源句为已识别的跨词域名发布 `canonical.split-domain.v1` 两词硬保护。域名内的点不作为源标点切点，域名末词的标点按既有规则处理。
 - ADR-0030：`english-typed-cue-dp.v13` 在长停顿切分后单独执行末端救援。依次考虑达标的同句合并、有阅读压力的不足 500 ms 前块、以及读不完且适用超时例外的 500–833 ms 同句前块。使用实测空帧和原词时间，只移除共享切点，最终预算和告警按救援结果统一计算。
 - ADR-0031：`english-typed-cue-dp.v14` 用共享词面规则在同一句为直接相邻的数字与量级发布 `canonical.number-magnitude.v1` 两词硬保护。币种符号可省，量级限 `thousand`、`million`、`billion`、`trillion`，保护跨度在各分组阶段共用。
+- ADR-0032 的 `typed-constituency-relations.v11` 沿连续名词短语父链定位子句中的主语，检查其右侧兄弟节点是否含谓语，并发布 `evidence.relative.subject-embedded`。
+  `english-typed-cue-dp.v15` 将非主语内嵌的带逗号定语从句与带标点的 `attachment.adverbial` 降为普通 grade 2，介于纯标点 grade 1 和默认 grade 3 之间。
+  共存的 `clause.adverbial` 仅抵消 `predicate.complement` 的强罚分，其余强依附及不可降档的一般依附仍优先计费。
 - 合并按同一目标比较含邻块的分组，严格改善才采纳。最终按源词锚确定基础窗，再统一计算实际告警和只读预算。
 - Stanza 以精确 token 字符跨度映射到 canonical word，不在词内切，不用辅助编辑标记评分。
   已分析句 ID 和可保护范围进入公开结果；缺模型、映射不确定、实际时间轴错误均失败，不 fallback。

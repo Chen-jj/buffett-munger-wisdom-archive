@@ -1,5 +1,9 @@
 # 当前 ADR
 
+## 已接受（待实施）
+
+[ADR-0032 带标点弱依附降档与状语从句优先级修正](0032-punctuation-soft-attachment-and-adverbial-priority.md) 已接受。涵盖非主语内嵌逗号定语从句（树层判定）与带标点 `attachment.adverbial` 降档至普通边界与纯标点之间，以及 `clause.adverbial` 与 `predicate.complement` 标签冲突修正，实施待授权。
+
 ## 审阅记录
 
 [ADR-0027 英文分块独立审阅问题集合](0027-source-chunking-display-lead.md) 汇总样例、复算证据和讨论结论。实施状态见各项对应的 ADR。

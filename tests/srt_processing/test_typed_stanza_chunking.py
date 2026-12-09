@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from dataclasses import replace
 from types import SimpleNamespace as NS
 
 import pytest
@@ -10,7 +11,7 @@ import pytest
 from archive_core.interfaces.transcription import (
     MatchType, TextSource, TimedWordDTO, TimingSource, reconstruct_sentence_text,
 )
-from srt_processing.domain.chunking import SyntaxSpan, _split_sentence
+from srt_processing.domain.chunking import SyntaxSpan, _ordinary_grade, _split_sentence, _structural_level
 from srt_processing.infrastructure import stanza_chunking
 
 
@@ -117,6 +118,104 @@ def test_relative_attachment_is_typed_not_hard_protected_and_comma_is_evidence(c
     assert 2 not in forbidden(result)
     assert SyntaxSpan(2, 4, "relative") in result.spans
     assert [span for span in result.spans if span.kind == "statement"] == [SyntaxSpan(0, 5, "statement")]
+    assert _structural_level(found) == (1 if comma else 2)
+
+
+# Fixed word intervals are rebased to the start of each excerpt.
+@pytest.mark.parametrize("left,right,tree,timings", [
+    pytest.param(
+        "and I'd say heading something called the Nuclear Threat Initiative,",
+        "which most of you haven't heard of, but have been slightly involved in it.",
+        """(ROOT (S (CC and) (NP (PRP I)) (VP (MD 'd) (VP (VB say)
+            (S (VP (VBG heading) (NP (NP (NN something)) (VP (VBN called)
+                (NP (NP (DT the) (NNP Nuclear) (NNP Threat) (NNP Initiative)) (, ,)
+                    (SBAR (WHNP (WDT which)) (S (NP (JJS most) (PP (IN of) (NP (PRP you))))
+                        (VP (VBP have) (RB n't) (VP (VBN heard) (PRT (RP of))) (, ,) (CC but)
+                            (VP (VBP have) (VP (VBN been) (ADVP (RB slightly))
+                                (VP (VBN involved) (PP (IN in) (NP (PRP it)))))))))))))))) (. .)))""",
+        ((0, 121), (141, 321), (361, 581), (2281, 2581), (2621, 2921), (2961, 3161),
+         (3181, 3261), (3281, 3661), (4001, 4321), (4341, 4782), (4822, 5042), (6122, 6282),
+         (6342, 6402), (6422, 6562), (6602, 6882), (6922, 7102), (7142, 7442), (7702, 7942),
+         (8762, 8882), (8902, 9062), (9122, 9443), (9483, 9903), (9943, 9983), (10003, 10123)),
+        id="part1-s337",
+    ),
+    pytest.param(
+        "And maybe he'll name a silly price that he'll buy at,",
+        "in which case you sell, if you want to.",
+        """(ROOT (S (CC And) (ADVP (RB maybe)) (NP (PRP he)) (VP (MD 'll)
+            (VP (VB name) (NP (NP (DT a) (JJ silly) (NN price))
+                (SBAR (WHNP (WDT that)) (S (NP (PRP he)) (VP (MD 'll) (VP (VB buy) (PRT (RP at))))))
+                (, ,) (SBAR (WHPP (IN in) (WHNP (WDT which) (NN case)))
+                    (S (NP (PRP you)) (VP (VBP sell) (, ,)
+                        (SBAR (IN if) (S (NP (PRP you)) (VP (VBP want) (S (VP (TO to)))))))))))) (. .)))""",
+        ((0, 121), (161, 401), (421, 601), (621, 801), (841, 881), (941, 1201), (1241, 2202),
+         (2498, 2598), (2598, 2794), (2838, 3058), (3078, 3258), (3278, 3399), (3439, 3599),
+         (3639, 3839), (3859, 4019), (4059, 4339), (4379, 4439), (4459, 4619), (4639, 4799), (4819, 4959)),
+        id="part1-s412",
+    ),
+])
+def test_partition_uses_comma_before_non_subject_relative_clause(left, right, tree, timings):
+    words, document = fixture(tree, (left + " " + right).split())
+    words = tuple(replace(word, start_ms=start, end_ms=end)
+                  for word, (start, end) in zip(words, timings, strict=True))
+    result = stanza_chunking.analyze_stanza_sentence(words, document)
+    offset = len(left.split())
+    found = relations(result)[offset]
+    assert {"punctuation", "clause.relative", "evidence.relative.comma"} <= found
+    assert "evidence.relative.subject-embedded" not in found
+    assert _structural_level(found) == 0
+    assert _ordinary_grade(found) == 2
+    assert offset not in forbidden(result)
+    parts = _split_sentence(words, result, ())
+    assert parts == (words[:offset], words[offset:])
+
+
+@pytest.mark.parametrize("tree", [
+    pytest.param("""(ROOT (S (NP (NP (PRP$ my) (NN dad)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD was) (NP (NP (CD 26) (NNS years))
+            (PP (IN of) (NP (NN age)))) (ADVP (RB then))))) (, ,))
+        (VP (VBD was) (VP (VBN employed)))))""", id="part1-s193"),
+    pytest.param("""(ROOT (SBAR (IN before) (S (NP (NP (NNP Bill) (NNP Martin)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD was) (VP (VBG running)
+            (NP (DT the) (NNP Federal) (NNP Reserve)))))) (, ,)) (VP (VBD testified)))))""",
+        id="part1-s258"),
+    pytest.param("""(ROOT (S (NP (NP (NNP Jane)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD volunteered)))) (, ,))
+        (ADVP (RB later)) (VP (VBD testified))))""", id="intervening-adverb"),
+    pytest.param("""(ROOT (S (NP (NML (NP (NNP Jane) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD volunteered)))) (, ,)))
+        (CC and) (NP (NNP Alex))) (VP (VBD testified))))""", id="coordinated-subject"),
+    pytest.param("""(ROOT (SINV (NP (NP (NNP Jane)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD volunteered)))) (, ,))
+        (ADVP (RB later)) (VBD testified)))""", id="finite-verb-sibling"),
+])
+def test_comma_relative_in_subject_np_retains_structural_penalty(tree):
+    result = analyze(tree)
+    (relative,) = (span for span in result.spans if span.kind == "relative")
+    found = relations(result)[relative.first]
+    assert {"punctuation", "clause.relative", "evidence.relative.comma", "evidence.relative.subject-embedded"} <= found
+    assert relative.first not in forbidden(result)
+    assert _structural_level(found) == 1
+
+
+@pytest.mark.parametrize("tree", [
+    pytest.param("""(ROOT (S (PP (IN After) (NP (NP (DT the) (NN meeting)) (, ,)
+        (SBAR (WHNP (WDT which)) (S (VP (VBD ran) (ADVP (RB late))))))) (, ,)
+        (NP (PRP we)) (VP (VBD left))))""", id="sentence-initial-prepositional-phrase"),
+    pytest.param("""(ROOT (S (NP (NP (NNP Jane)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD volunteered)))) (, ,)) (NP (NN VP))))""",
+        id="literal-predicate-label"),
+    pytest.param("""(ROOT (SINV (VP (VBD testified)) (NP (NP (NNP Jane)) (, ,)
+        (SBAR (WHNP (WP who)) (S (VP (VBD volunteered)))) (, ,))))""", id="leftward-predicate"),
+])
+def test_comma_relative_outside_subject_np_does_not_gain_subject_evidence(tree):
+    result = analyze(tree)
+    (relative,) = (span for span in result.spans if span.kind == "relative")
+    found = relations(result)[relative.first]
+    assert {"punctuation", "clause.relative", "evidence.relative.comma"} <= found
+    assert "evidence.relative.subject-embedded" not in found
+    assert _structural_level(found) == 0
+    assert _ordinary_grade(found) == 2
 
 
 def test_clause_complement_retains_punctuation_without_losing_dependency():
@@ -916,5 +1015,5 @@ def test_identity_versions_features_and_protection_without_changing_the_model(tm
     analyzer = stanza_chunking.StanzaConstituencyAnalyzer(str(tmp_path))
     assert analyzer.identity["mapping"] == "exact-char-spans.v1"
     assert analyzer.identity["protection"] == "minimal-np-pp-quantity-aux-marker-inversion-scope-predicate.v6"
-    assert analyzer.identity["ranking"] == "typed-constituency-relations.v10"
+    assert analyzer.identity["ranking"] == "typed-constituency-relations.v11"
     assert analyzer._pipeline is None

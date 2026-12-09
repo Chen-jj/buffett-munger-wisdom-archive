@@ -168,6 +168,21 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
         labels = tuple(child.label for child in node.children)
         return "NP" in labels and ("VP" in labels or bool(_FINITE_TAGS.intersection(labels)))
 
+    def contains_predicate(node):
+        return bool(node.children) and (
+            node.label == "VP" or node.label in _FINITE_TAGS
+            or any(contains_predicate(child) for child in node.children))
+
+    def subject_embedded(top_np):
+        ancestor = parents[id(top_np)]
+        while ancestor is not None and ancestor.label in _NOMINALS:
+            top_np = ancestor
+            ancestor = parents[id(top_np)]
+        if ancestor is None or ancestor.label not in {"S", "SINV", "SQ"}:
+            return False
+        position = next(index for index, child in enumerate(ancestor.children) if child is top_np)
+        return any(contains_predicate(child) for child in ancestor.children[position + 1:])
+
     def nominal_of_head(node):
         first, _ = ranges[id(node)]
         if node.label in _NOMINAL_OF_PARENTS:
@@ -341,6 +356,8 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
                 comma = first > 0 and leaves[first - 1][0] == ","
                 before(first, "evidence.relative.comma" if comma else "evidence.relative.no-comma")
                 expression(first, last, "relative")
+                if subject_embedded(parent):
+                    before(first, "evidence.relative.subject-embedded")
             else:
                 # A direct WH POS plus a complete S does not prove a restrictive RC.
                 before(first, "noun.clause")
@@ -615,7 +632,7 @@ class StanzaConstituencyAnalyzer:
             "model_manifest_sha256": _sha256(self._root / "model_identity.json"),
             "processors": lock["processors"],
             "mapping": "exact-char-spans.v1", "protection": "minimal-np-pp-quantity-aux-marker-inversion-scope-predicate.v6",
-            "ranking": "typed-constituency-relations.v10",
+            "ranking": "typed-constituency-relations.v11",
         }
 
     @property

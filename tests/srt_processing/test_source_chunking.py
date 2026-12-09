@@ -13,6 +13,7 @@ from srt_processing.domain import chunking
 from srt_processing.domain.chunking import (
     build_source_chunks, SyntaxAnalysis, SyntaxBoundary, SyntaxSpan,
     evaluate_partition, _split_sentence, _PartitionScorer, _ordinary_grade, _resplit_short_chunks,
+    _structural_level,
 )
 from srt_processing.infrastructure.stanza_chunking import analyze_stanza_sentence
 
@@ -1074,7 +1075,7 @@ def test_second_order_dp_matches_independent_exhaustive_oracle(reading, rhythm):
                          protections=(ProtectedSpanDTO("w3", "w4", "confirmed-name"),))
         parts = _split_sentence(source.words, analysis, (), use_gap=False,
                                 use_reading=reading, use_rhythm=rhythm)
-        oracle, cuts = exhaustive_oracle(source.words, strong=(2,), forbidden=(3,), grades={1: 1, 4: 2, 6: 2},
+        oracle, cuts = exhaustive_oracle(source.words, strong=(2,), forbidden=(3,), grades={1: 1, 4: 3, 6: 3},
                                         reading=reading, rhythm=rhythm)
         assert evaluate_partition(source.words, parts, analysis, use_gap=False,
                                   use_reading=reading, use_rhythm=rhythm) == oracle
@@ -1218,7 +1219,7 @@ def test_second_order_dp_matches_cut_interaction_oracle_without_global_dedup_set
                                          6: (general_relation,), 7: ("phrase.preposition",)},
                          spans=tuple(SyntaxSpan(first, last, "statement") for first, last in statements))
         oracle, cuts = cut_interaction_oracle(source.words, statements, strong=(3,), general=(6,),
-                                               grades={1: 1, 4: 2, 7: 2}, reading=reading, rhythm=rhythm)
+                                               grades={1: 1, 4: 3, 7: 3}, reading=reading, rhythm=rhythm)
         parts = _split_sentence(source.words, analysis, (), use_gap=False,
                                 use_reading=reading, use_rhythm=rhythm)
         assert evaluate_partition(source.words, parts, analysis, use_gap=False,
@@ -1227,7 +1228,7 @@ def test_second_order_dp_matches_cut_interaction_oracle_without_global_dedup_set
 
 
 def test_quantity_attachment_is_general_structure_not_washed_away_by_punctuation():
-    source = alignment([(["five,", "ten"], [(0, 1000), (1200, 2200)])])
+    source = alignment([(["10,", "20,", "30"], [(0, 1000), (1200, 2200), (2300, 3200)])])
     analysis = typed(source.words, {1: ("attachment.quantity", "evidence.quantity.enumeration", "punctuation")})
     parts = (source.words[:1], source.words[1:])
     score = evaluate_partition(source.words, parts, analysis)
@@ -1284,16 +1285,105 @@ def test_s16_shape_owned_and_allows_future_assuming_without_a_false_mixing_charg
     assert evaluate_partition(source.words, bad, analysis)[0] == 1
 
 
-def test_unknown_boundaries_are_ordinary_two_not_an_observed_weak_relation():
-    assert _ordinary_grade(("ordinary",)) == 2
-    assert _ordinary_grade(("unrecognised.evidence",)) == 2
-    assert _ordinary_grade(("phrase.preposition",)) == 2
+def test_unknown_and_unpunctuated_preposition_boundaries_use_ordinary_grade_three():
+    assert _ordinary_grade(("ordinary",)) == 3
+    assert _ordinary_grade(("unrecognised.evidence",)) == 3
+    assert _ordinary_grade(("phrase.preposition",)) == 3
     assert _ordinary_grade(("punctuation",)) == 1
     assert _ordinary_grade(("clause.independent",)) == 0
     # A known dependency remains in its independent structural tier, not this grade.
     source = alignment([(["one", "two"], [(0, 1000), (1000, 2000)])])
     analysis = typed(source.words, {1: ("subject.predicate", "punctuation")})
     assert evaluate_partition(source.words, (source.words[:1], source.words[1:]), analysis)[:2] == (1, 0)
+
+
+@pytest.mark.parametrize("left,right,word_step", [
+    ("And it took us a long time to,", "at least partially, correct that.", 700),
+    ("a enormously sound investment,", "as long as they're an investment,", 850),
+], ids=["part1-s293", "part1-s373"])
+def test_punctuated_adverbial_attachment_returns_the_cut_to_the_comma(left, right, word_step):
+    tokens = left.split() + right.split()
+    words = alignment([(tokens, [(n * word_step, (n + 1) * word_step - 50) for n in range(len(tokens))])]).words
+    cut = len(left.split())
+    relations = ("punctuation", "attachment.adverbial")
+    boundaries = tuple(SyntaxBoundary(n, relations if n == cut else ("punctuation",))
+                       for n, token in enumerate(tokens[:-1], 1) if token.endswith(","))
+    analysis = SyntaxAnalysis(boundaries, ())
+    assert _structural_level(relations) == 0
+    assert _ordinary_grade(relations) == 2
+    assert _split_sentence(words, analysis, ()) == (words[:cut], words[cut:])
+
+
+@pytest.mark.parametrize("left,right,punctuation", [
+    ("But the truth is,", "if you owned the businesses you liked", ("punctuation",)),
+    ("if you'll put up the next slide", "that we are now a better country", ()),
+    ("the degree of what's happened", "we said, essentially, when you buy", ()),
+    ('or whoever it was,"', "If the facts change, I change my mind.", ()),
+], ids=["part1-s421", "part1-s287", "part2-s641", "part2-s965"])
+def test_adverbial_clause_conflict_uses_the_good_boundary_rank(left, right, punctuation):
+    tokens = left.split() + right.split()
+    words = alignment([(tokens, [(n * 400, (n + 1) * 400) for n in range(len(tokens))])]).words
+    cut = len(left.split())
+    relations = ("clause.adverbial", "predicate.complement", *punctuation)
+    analysis = SyntaxAnalysis((SyntaxBoundary(cut, relations),), ())
+    assert _structural_level(relations) == 0
+    assert _ordinary_grade(relations) == 0
+    assert evaluate_partition(words, (words[:cut], words[cut:]), analysis)[:7] == (0,) * 7
+
+
+@pytest.mark.parametrize("extra_relations", [
+    ("connector.after",), ("subject.predicate",), ("noun.infinitive",),
+    ("clause.relative", "evidence.relative.no-comma"),
+])
+def test_adverbial_clause_conflict_still_preserves_other_strong_relations(extra_relations):
+    words = alignment([(["and", "if", "we", "can"], [(n * 1000, (n + 1) * 1000) for n in range(4)])]).words
+    relations = ("clause.adverbial", "predicate.complement", *extra_relations)
+    analysis = SyntaxAnalysis((SyntaxBoundary(1, relations),), ())
+    assert _structural_level(("clause.adverbial", *extra_relations)) == 2
+    assert _structural_level(relations) == 2
+    assert evaluate_partition(words, (words[:1], words[1:]), analysis)[:7] == (1, 0, 0, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("relation", [
+    "attachment.quantity", "attachment.nominal-of", "attachment.coordination", "attachment.scope",
+    "attachment.frequency", "attachment.temporal", "attachment.adjectival", "noun.clause",
+])
+def test_level_one_relations_survive_a_punctuated_adverbial_downgrade(relation):
+    assert _structural_level((relation, "punctuation", "attachment.adverbial",
+                              "clause.adverbial", "predicate.complement")) == 1
+
+
+@pytest.mark.parametrize("tokens,relations,level", [
+    (("people", "who", "invest"), ("clause.relative", "evidence.relative.no-comma"), 2),
+    (("people,", "who", "invest"), ("clause.relative", "punctuation"), 1),
+    (("people,", "who", "invest"), ("clause.relative", "evidence.relative.comma"), 1),
+    (("works", "quite", "well"), ("attachment.adverbial",), 1),
+    (("and,", "very", "quickly"), ("attachment.adverbial", "connector.after", "punctuation"), 2),
+    (("said,", "that", "works"), ("predicate.complement", "punctuation"), 2),
+])
+def test_weak_attachment_rules_require_the_right_evidence_and_preserve_strong_relations(tokens, relations, level):
+    words = alignment([(tokens, [(0, 1000), (1000, 2000), (2000, 3000)])]).words
+    analysis = SyntaxAnalysis((SyntaxBoundary(1, relations),), ())
+    assert _structural_level(relations) == level
+    assert evaluate_partition(words, (words[:1], words[1:]), analysis)[:7] == (
+        int(level == 2), int(level == 1), 0, 0, 0, 0, 0,
+    )
+
+
+@pytest.mark.parametrize("soft_relations", [
+    ("attachment.adverbial",), ("clause.relative", "evidence.relative.comma"),
+])
+def test_punctuated_soft_attachment_scores_between_punctuation_and_ordinary(soft_relations):
+    tokens = "Look again, even, here for five years.".split()
+    times = [(0, 833), *((n * 1000, (n + 1) * 1000) for n in range(1, len(tokens)))]
+    words = alignment([(tokens, times)]).words
+    analysis = typed(words, {1: ("clause.independent",), 2: ("punctuation",),
+                             3: ("punctuation", *soft_relations), 4: ("ordinary",),
+                             5: ("attachment.quantity",), 6: ("predicate.complement",)})
+    short, punctuation, soft, ordinary, level_one, level_two = (
+        evaluate_partition(words, (words[:cut], words[cut:]), analysis) for cut in range(1, len(words))
+    )
+    assert punctuation < soft < ordinary < short < level_one < level_two
 
 
 def test_better_ordinary_syntax_can_win_over_lower_cps_burden_without_disabling_cps():
@@ -1325,8 +1415,8 @@ def test_one_ordinary_unknown_cut_need_not_lose_to_three_prepositional_fragments
     coherent = (source.words[:2], source.words[2:])
     fragments = tuple((word,) for word in source.words)
     score = evaluate_partition(source.words, coherent, analysis, use_gap=False)
-    assert dict(zip(SCORE_FIELDS, score))["ordinary_grade3_count"] == 0
-    assert dict(zip(SCORE_FIELDS, score))["ordinary_grade2_count"] == 1
+    assert dict(zip(SCORE_FIELDS, score))["ordinary_grade3_count"] == 1
+    assert dict(zip(SCORE_FIELDS, score))["ordinary_grade2_count"] == 0
     assert score < evaluate_partition(source.words, fragments, analysis, use_gap=False)
     assert _split_sentence(source.words, analysis, (), use_gap=False) == coherent
 
@@ -1380,7 +1470,7 @@ def test_unannotated_verbal_or_other_preposition_boundary_is_not_a_nominal_attac
     analysis = typed(source.words, {1: ("phrase.preposition",)})
     score = evaluate_partition(source.words, (source.words[:1], source.words[1:]), analysis)
     assert score[:2] == (0, 0)
-    assert score[4:7] == (0, 1, 0)
+    assert score[4:7] == (1, 0, 0)
 
 
 def test_long_nominal_of_attachment_is_still_a_legal_soft_cut_when_capacity_requires_it():
