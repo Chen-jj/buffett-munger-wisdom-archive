@@ -1,6 +1,6 @@
 # 项目进度与交接
 
-最近核对 **2026-12-09（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
+最近核对 **2026-12-10（Asia/Shanghai）**。流程规则见 [AGENTS.md](AGENTS.md)，细节和历史证据见 [文档索引](docs/README.md)。
 
 ## 已实现、已验证
 
@@ -41,6 +41,8 @@
 
 2026-12-09，[ADR-0030 末端短块救援](docs/archive/decisions/0030-final-short-cue-rescue.md) 与 [ADR-0031 相邻数字量级保护](docs/archive/decisions/0031-adjacent-number-magnitude-protection.md) 已实施归档。v14 使用同一上游证据重跑两场，分别生成 1,675／2,159 块。Part 1 仅移动 `s576` 的金额切点，Part 2 仅合并指定六处、超短 40 → 34。两场正式复用零写，全部预算和告警按实测 PTS 复算一致。原声与双语画面待复核。 [NB-27](docs/archive/tasks/NB-27-final-short-cue-rescue.md) · [NB-28](docs/archive/tasks/NB-28-adjacent-number-magnitude-protection.md)
 
+2026-12-10，[ADR-0034 双语后处理按条件局部审校与受限修订重构](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md) 已实施归档（默认关闭「精致校对」开关，落地 T1–T8 最小权限触发矩阵、Judge 1 次与 Refiner 最多 3 次分离、路径 B 不退化护栏、`adjust_boundary` 整句放权、同步 v15 `merge_allowed` 及 T8 `omitted_cues` 显式省略溯源），完成阶段一全量离线/两场干跑及阶段二 v15 Part 1 切片 `r2` 真实后处理验收；全片长篇实跑、成片烧录与原声核听仍待后续确认。另保留 [ADR-0033 初译口语表达与中文风格规范](docs/decisions/0033-initial-translation-spoken-style-guidelines.md) 讨论稿与 P2「精致校对」开关 TODO。
+
 2026-12-09，用户接受 [ADR-0032 带标点弱依附降档与状语从句优先级修正](docs/decisions/0032-punctuation-soft-attachment-and-adverbial-priority.md)（非主语内嵌逗号定语从句树层判定、带标点 `attachment.adverbial` 降档至纯标点与无标点普通词间之间、以及 `clause.adverbial` 与 `predicate.complement` 冲突修正，含必交自包含回归测试清单）。以 v14 为基线的内存预演为 1,674／2,158 块（22／20 处变化），零新增闪现/短块/超时。实施待授权。
 
 2026-12-03，用户核听 Part 2 `s575` 的笑声打断与重说，以及 `s706–s707` 的 `it` 后长停顿，接受以现有词时间继续，搁置这类疑点。 [两段原声与核听结论](docs/decisions/0027-source-chunking-display-lead.md#2026-12-03-词时间核听)
@@ -59,18 +61,19 @@ NB-12 本轮技术交付已收尾，质量问题仍开放，未自动排入开�
 
 ### TODO
 
-- [ ] **翻译后处理支持省略犹豫起头的双语 cue。** 回归样例取自 CNBC 2020 Part 1 的 2026-11-29 英文分块回放。用户已核听前两例，确认连词用于引出后一句，长停顿来自犹豫和组织语言。 [分块基线](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunks.json)
-  - `s173 / k373` 的 `So` 为 240 ms，停顿 2,361 ms 后进入下一章节的 `Let's move on …`。中文由「接下来谈谈……」表达转场。
-  - `s217 / k481` 的 `And` 为 260 ms，停顿 3,302 ms 后进入下一章节的 `One of the things, as I look back on that period …`。中文直接表达后一句的意思。
-  - `s337 / k766` 的 `And` 为 180 ms，停顿 3,582 ms 后进入下一章节的 `I would like to …`。ASR 连写为 `And I would like to …`，待核听确认停顿性质和省译效果。
-  - `s471 / k1075` 的 `So` 为 321 ms，停顿 2,602 ms 后进入下一章节的 `We will just now take a quick look …`。ASR 连写为 `So we will just now take a quick look …`，待核听确认停顿性质和省译效果。
-  - 英文 chunking 和初译各自保留 `So` 和 `And` 的独立块，初译逐块出稿。双语后处理提示词允许模型结合上下文，显式标记只起犹豫填充作用的语气词或连词。符合条件的 cue 在成品中整条省略，英文行和中文行都不上屏。下一句只表达其本身的意思，并在实际开口时上屏。有实质意义的因果、转折等关系应保留。 [Prime Video 字幕指南 §3.1](https://videocentral.amazon.com/support/delivery-specifications/prime-video-subtitling-guidelines?language=en_US)
-  - 实施时为双语后处理增加可追溯的省略记录及校验，区分显式省略和意外漏词。验收时用核听确认的冻结样例检查目标 cue 省略、下一句译义和起始词锚完整、被省略的源词、词 ID 和词时间仍可追溯，并用有实际因果含义的 `so` 作对照。 [初译契约](docs/archive/decisions/0011-contextual-chunk-translation.md) · [双语后处理契约](docs/archive/decisions/0012-bilingual-translation-postprocessing.md)
+- [ ] **[P2] 双语后处理新增「精致校对」功能开关（暂不实施，预留架构扩展位）。**
+  - 默认关闭：后处理仅按程序条件局部触发（阅读/时长硬残余、显性线索与候选犹豫起头省略等），采用 Judge（评审）→ Refiner（修订）分层，在严格护栏下做受约束改写，不做无差别全量重译。
+  - 开启时（P2 远期能力）：对全量句子开启，赋予大模型更高权限，涵盖纯语义与语用审校、译文润色及更充分的受控重切能力。
+  - 架构与契约要求：本次后处理重构在范围规划（Scope Planner）与策略身份（manifest `identity`）上预留该开关扩展位，确保开关开/关两套产物身份隔离、不互相误复用。
+
+- [x] **翻译后处理支持省略犹豫起头的双语 cue。** 已随 [ADR-0034](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md) 在后处理管线落地（T8 触发判定、`omitted_cues` 显式省略溯源、全源词守恒与三份 SRT 剔除投影，并在 v15 Part 1 切片真实试跑验证 `k1093 / k34` 省略与 `So` 因果对照测试）；其余 Part 1 全量章节实跑与原声核听留待全片复核。 [分块基线](output/cnbc-2020-chunking-20261129-n5eizpb7/cnbc_2020_part1/source_chunks.json) · [初译契约](docs/archive/decisions/0011-contextual-chunk-translation.md) · [旧双语后处理契约](docs/archive/decisions/0012-bilingual-translation-postprocessing.md)
 
 - [x] **音频说话人分段。** 已在两场真实 CNBC 产物运行本地模型，保留官网姓名优先和未知回退。 [NB-24](docs/archive/tasks/NB-24-diarization-and-short-cue-regression.md)
 
 ## 最近验证
 
+- 2026-12-10：ADR-0034 阶段一完整离线技术验收通过：**3380 passed, 1 skipped, 6 deselected**（含 `adjust_boundary` 对目标块所属完整源句放权修正、7 类离线回归、三份 SRT 显式省略投影与源词守恒、账本恢复、旧版隔离及零写复用；`src/` AST 跨层导入零违规、`git diff --check` 干净）。 [翻译模块契约](src/translation/AGENTS.md) · [归档 ADR-0034](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md)
+- 2026-12-10：ADR-0034 阶段一 Scope Planner 冻结干跑为 **0 次外部调用**：v15 两场（占位中文仅测源侧 T1–T3/T8）触发 `10／12` 窗、直接命中 `10／12` 块（Part 1 四例 T8 全命中，Part 2 `T8=0` 且 5 处 `_allow_short_lead` 全部通过 `merge_allowed`）；11.17 冻结初译触发 `52／76` 窗、直接命中 `56／78` 块（3.36%／3.56%），窗外块 `1,514／1,988`（90.93%／90.82%）零改动。阶段二 v15 Part 1 三章节切片（`sec18 + sec19 + sec26`，63 句 / 131 块）真实试跑 `r2` 复用初译（0 次新初译调用），后处理仅 3 次调用（2 Judge + 1 Refiner）、0 回退：`win1`（`k34` `So`）直接省略并入 `omitted_cues` 且从三份 SRT 剔除，`win2`（`s57`）1 次重切为 4 块、句内 `<834 ms` 残块 `1 → 0`，同/新进程复用零调用零写文件；未核听原声与出版签字。 [阶段二 r2 证据](output/adr0034-stage2-v15-slice-20261210-r2/stage2_r2_summary.json)
 - 2026-12-09：NB-27／NB-28 完整离线 **3220 通过、1 跳过、6 排除**。v12 两场工件逐字节复现，分别启用两项改动及正式组合发布，分组变化仅在两份 ADR 指定的七处。共保护 63 对相邻数字量级，净增 17 个禁切位置。 [冻结对照](output/adr0030-0031-acceptance-20261209-8nwwsz/comparison.json) · [完整离线日志](output/adr0030-0031-acceptance-20261209-8nwwsz/pytest.txt)
 - 2026-12-02：NB-24 完整离线 **3132 通过、1 跳过、6 排除**。两场真实 VAD、ASR、强制对齐、官网融合、说话人分段、句界和英文分块成功。实际新进程复用零调用、零改写。 [独立回归](output/nb24-20261202-fresh-regression/unified-window64/)
 - 2026-12-01：NB-23 负责人完整离线 **3099 通过、1 跳过、6 排除**。两场固定切句工件通过源词、实际 PTS、硬保护、告警、预算和复用核验。历史 25 个句内超短样例复现三条正例和两条复核切法，其余 20 例保留。 [分块验收与回放链接](docs/archive/tasks/NB-23-source-chunking-speaker-and-timing.md)

@@ -36,6 +36,7 @@
 | [ADR-0029](decisions/0029-split-domain-protection.md) | 共享跨词域名识别和最小硬保护，两场冻结回放及完整离线验收 |
 | [ADR-0030](decisions/0030-final-short-cue-rescue.md) | 英文末端短块救援，两场冻结回放确认指定六处合并 |
 | [ADR-0031](decisions/0031-adjacent-number-magnitude-protection.md) | 相邻数字与量级两词硬保护，冻结回放确认唯一切点移动及组合发布 |
+| [ADR-0034](decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md) | 条件触发局部双语后处理（Judge/Refiner 分离、T1–T8 权限矩阵、路径 B 护栏与 `omitted_cues`），完整离线、两场干跑及 v15 切片真实复跑技术验收通过；全片核听与出版质量仍待复核 |
 
 归档不自动撤销仍生效的契约。2026-11-23 归档 ADR-0006、ADR-0013 与 NB-12 的已结束实施记录，不关闭整体语义/出版质量问题，不将未核听改为已核听。
 

@@ -1,5 +1,9 @@
 # 当前 ADR
 
+## 提议（讨论中）
+
+[ADR-0033 初译口语表达与中文风格规范](0033-initial-translation-spoken-style-guidelines.md) 为讨论稿，界定只影响中文表达风格、不增删英文块与边界的初译口径（填充音、口误重起、自我修正、标点风格与精炼边界），待专题讨论收敛。
+
 ## 已接受（待实施）
 
 [ADR-0032 带标点弱依附降档与状语从句优先级修正](0032-punctuation-soft-attachment-and-adverbial-priority.md) 已接受。涵盖非主语内嵌逗号定语从句（树层判定）与带标点 `attachment.adverbial` 降档至普通边界与纯标点之间，以及 `clause.adverbial` 与 `predicate.complement` 标签冲突修正，实施待授权。
@@ -9,6 +13,8 @@
 [ADR-0027 英文分块独立审阅问题集合](0027-source-chunking-display-lead.md) 汇总样例、复算证据和讨论结论。实施状态见各项对应的 ADR。
 
 ## 已归档
+
+[ADR-0034 双语后处理按条件局部审校与受限修订重构](../archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md) 已实施并完成阶段一离线/两场干跑及阶段二 v15 切片真实复跑技术验收，已归档；全片真实审校、成片烧录与原声核听仍待后续确认。
 
 [ADR-0030 英文分块末端的残留短块救援](../archive/decisions/0030-final-short-cue-rescue.md) 与 [ADR-0031 数字与相邻量级的最小硬保护](../archive/decisions/0031-adjacent-number-magnitude-protection.md) 已实施，完整离线和两场固定输入集成验收通过。
 
