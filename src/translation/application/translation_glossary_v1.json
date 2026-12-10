@@ -1,25 +1,20 @@
 {
   "schema_version": "translation.glossary.v1",
   "entries": [
-    {"source": "margin of safety", "target": "安全边际"},
-    {"source": "intrinsic value", "target": "内在价值"},
     {"source": "underlying value", "target": "内在价值"},
     {"source": "net worth", "target": "净资产"},
-    {"source": "opportunity cost", "target": "机会成本"},
     {"source": "mathematical edge", "target": "数学上的优势"},
-    {"source": "Warren Buffett", "target": "沃伦·巴菲特"},
-    {"source": "Warren", "target": "沃伦"},
-    {"source": "Buffett", "target": "巴菲特"},
-    {"source": "Charlie Munger", "target": "查理·芒格"},
-    {"source": "Charlie", "target": "查理"},
-    {"source": "Munger", "target": "芒格"},
     {"source": "Ajit Jain", "target": "阿吉特·贾恩"},
-    {"source": "Berkshire Hathaway", "target": "伯克希尔哈撒韦"},
-    {"source": "Berkshire", "target": "伯克希尔"},
     {"source": "Buffett Limited Partnership", "target": "巴菲特有限合伙公司"},
-    {"source": "Coca-Cola", "target": "可口可乐"},
-    {"source": "Coke", "target": "可口可乐"},
-    {"source": "Gillette", "target": "吉列"},
-    {"source": "See's Candy", "target": "喜诗糖果"}
+    {"source": "Ben Graham", "target": "本·格雷厄姆"},
+    {"source": "Benjamin Graham", "target": "本·格雷厄姆"},
+    {"source": "See's Candy", "target": "喜诗糖果"},
+    {"source": "See's", "target": "喜诗糖果"},
+    {"source": "S&P 500", "target": "标普500"},
+    {"source": "S& P 500", "target": "标普500"},
+    {"source": "Standard Poor's", "target": "标普"},
+    {"source": "PacifiCorp", "target": "太平洋电力公司"},
+    {"source": "Precision Castparts", "target": "精密铸件公司"},
+    {"source": "FDIC", "target": "FDIC"}
   ]
 }

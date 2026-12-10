@@ -1,7 +1,12 @@
 """Current workflow with real local evidence/checkpoint/store and fake provider."""
 
+from dataclasses import replace
 import json
+from pathlib import Path
+
 import pytest
+import translation.application.workflow as translation_workflow
+import translation.infrastructure.local as translation_local
 from translation.domain import ProviderIdentity
 from tests.orchestration.integration.offline.translation.workflow_support import prepared, snapshot
 
@@ -54,6 +59,47 @@ def test_changed_provider_identity_invalidates_reuse_without_overwrite(tmp_path)
     provider.identity=ProviderIdentity("fake","changed",{})
     assert handler.handle(command).error_category=="artifact_conflict"
     assert len(provider.calls)==1 and snapshot(workspace)==before
+
+
+def test_published_v5_manifest_conflicts_with_v6_without_overwrite(tmp_path, monkeypatch):
+    handler, command, provider, workspace = prepared(tmp_path)
+    command = replace(command, overwrite=False)
+    v5 = "translation.contextual-chunks.zh-hans.v5"
+    with monkeypatch.context() as legacy:
+        legacy.setattr(translation_local, "PROMPT_VERSION", v5)
+        legacy.setattr(translation_workflow, "PROMPT_VERSION", v5)
+        assert handler.handle(command).status == "succeeded"
+        manifest = json.loads((workspace / "translation_manifest.json").read_bytes())
+        assert manifest["identity"]["prompt_version"] == v5
+        assert handler.verify(command).status == "reused"
+
+    assert handler.workflow.prompts.load().version == "translation.contextual-chunks.zh-hans.v6"
+    before = snapshot(workspace)
+    for run in (handler.verify, handler.handle):
+        assert run(command).error_category == "artifact_conflict"
+        assert len(provider.calls) == 1
+        assert snapshot(workspace) == before
+
+
+def test_glossary_content_change_conflicts_with_published_manifest_without_overwrite(tmp_path):
+    handler, command, provider, workspace = prepared(tmp_path)
+    glossary_path = tmp_path / "glossary.json"
+    current_glossary = Path(handler.workflow.default_glossary_path).read_bytes()
+    legacy_glossary = json.loads(current_glossary)
+    legacy_glossary["entries"].append({"source": "Warren", "target": "沃伦"})
+    glossary_path.write_text(json.dumps(legacy_glossary), encoding="utf-8")
+    command = replace(command, glossary_path=str(glossary_path), overwrite=False)
+    assert handler.handle(command).status == "succeeded"
+    assert handler.verify(command).status == "reused"
+
+    manifest = json.loads((workspace / "translation_manifest.json").read_bytes())
+    glossary_path.write_bytes(current_glossary)
+    assert manifest["identity"]["glossary_sha256"] != handler.workflow.checksum.sha256(str(glossary_path))
+    before = snapshot(workspace)
+    for run in (handler.verify, handler.handle):
+        assert run(command).error_category == "artifact_conflict"
+        assert len(provider.calls) == 1
+        assert snapshot(workspace) == before
 
 
 def test_source_change_during_provider_call_blocks_publication(tmp_path):
