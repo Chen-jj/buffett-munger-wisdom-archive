@@ -2,7 +2,7 @@
 
 Local media pipeline for collecting Buffett and Munger archive videos, generating bilingual subtitles, and rendering review videos.
 
-See [project progress](PROGRESS.md) for current capabilities, subtitle quality limits, and next steps, or [documentation](docs/README.md) for decisions and implementation records.
+See [project progress](PROGRESS.md) for open quality findings and next steps, or [documentation](docs/README.md) for decisions and implementation records.
 
 ## Quick Start
 
@@ -54,10 +54,10 @@ python -m pip install -r requirements.txt -r requirements-dev.txt
 
 ### 3. Smoke Test
 
-Run the offline test suite:
-
-```bash
-python -m pytest tests/ -q -m "not live"
-```
+From this environment, run the [offline verification command](AGENTS.md).
 
 For ASR/alignment workflows, `faster-whisper` and `whisperx` may download model files on first real use.
+
+## Real media review
+
+Use the [media acceptance skill](.agents/skills/media-pipeline-acceptance/SKILL.md) for the scenario commands and evidence requirements.
