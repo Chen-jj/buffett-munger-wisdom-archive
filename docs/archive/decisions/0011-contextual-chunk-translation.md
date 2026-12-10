@@ -3,7 +3,7 @@
 原 ADR-0002、0005、0011，TA-05～16、NB-03/04 与 SP-08A。
 
 - 旧按完整句先译再按字符分摊的路径无法确定词义应在哪个 cue 显示。现行初译逐源语块输出，完整源句组维持批次内关系。同章上下文仅帮助理解。标题、编辑注记、待译正文和预算是不同输入角色。数字、否定、条件及结果要留在对应屏，预算超限保留实际诊断。
-- 默认术语依据本批待译正文，只对已确认来源定名。Ajit Jain 可按术语表定稿，疑似 a JET 保留既有源稿拼写待核。go— ahead 的破折号来自编辑注记，口述仍为连续的 go ahead。更细的口语取舍见 [ADR-0033](../../decisions/0033-initial-translation-spoken-style-guidelines.md)。
+- 默认术语依据本批待译正文，只对已确认来源定名。Ajit Jain 可按术语表定稿，疑似 a JET 保留既有源稿拼写待核。go— ahead 的破折号来自编辑注记，口述仍为连续的 go ahead。更细的口语取舍见 [ADR-0033](0033-initial-translation-spoken-style-guidelines.md)。
 - Codex CLI 采用经验证的 ChatGPT 登录和显式模型参数。OpenAI Responses 的身份和复用独立，认证或额度失败不自动转为 API 计费。中断后只复用匹配输入、请求和 prompt 证据的批次，未知 usage 单独记录。
 - TA-16／NB-03/04 合成场景确认真实 provider 发布与重复运行零新请求。NB-08／NB-09 的 CNBC 译文另以同源初译清单为证。人工恢复继续使用既有额度账本。
 
