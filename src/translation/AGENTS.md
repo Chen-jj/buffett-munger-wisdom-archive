@@ -1,6 +1,6 @@
 # translation AGENTS.md
 
-## 当前验收（2026-11-15，验收后doc-only）
+## 历史验收（2026-11-15，NB-12）
 
 NB-12在新根真实初译4次、双语编辑10次/10窗口首请求结构采纳，发布166 cue权威最终稿及173条实际warning；沿用默认provider、20项术语和既有每批3次额度，不手改稿/改prompt/重置账本。用户明确允许英文/词时/上下文等外发后正常获准运行，不发送视频音频；此前启动前权限拒绝记录保留。
 负责人及独立agent全97文本复审，c69每天比源per day提前4042ms，c66/c69将每份8盎司改为8盎司装存在计量精度风险，口语/措辞与原偏好残余另列NB-12；整体语义同步/出版NOT PASSED。JET按canonical源残余保留，不因Ajit Jain词条猜改；s60原say/five与780ms尾片已由本次编辑实际重切修复。现仅交诊断样片供用户复审，未核听；五阶段同/新进程复用0内容请求/0阶段改写。
@@ -17,7 +17,7 @@ NB-09最终真实下游刷新：初译4批，编辑10批/10请求首采纳，163
 整体与独立参考同档，保留177条实际指标warning及措辞精度取舍，未核听/无人类出版签字。编排完整回归及
 两种零调用复用已验证。这里是本样本质量结论，不是运行时语义门禁或对所有新视频的质量保证。
 
-已直接切换到 [ADR-0011 初译](../../docs/archive/decisions/0011-contextual-chunk-translation.md) 和
+当时切换到 [ADR-0011 初译](../../docs/archive/decisions/0011-contextual-chunk-translation.md) 和
 [ADR-0012 后处理](../../docs/archive/decisions/0012-bilingual-translation-postprocessing.md)。旧句级生产
 用例和公共 result/manifest 解析已退出，不提供兼容或 provider fallback。完整真实集成及语义/音画
 审核以 [ADR-0008](../../docs/archive/decisions/0008-local-orchestration-and-integration-tests.md) 为准；
@@ -40,27 +40,35 @@ NB-09最终真实下游刷新：初译4批，编辑10批/10请求首采纳，163
   不因预算超标重译，不改英文、词时或 chunk 边界；非空 section
   标题只在第一批翻译。严格响应后保存按批 checkpoint；全批通过才发布 `translation_result.json`
   与成功 `translation_manifest.json`。
-- `interfaces.build_bilingual_postprocessing_handler()` / `BilingualPostprocessingCommand`：全量有界双语编辑生成、统一最终排时。
-  从原始初译而不是机械短 gap 合并结果开始；完整句组按 180 个源词、50 个初始 cue 分批，不跨 section，
-  单个超限完整句组独立发送。模型给中文及源词范围，不做语义评分或发布裁决。含义与逐屏对应优先，
-  其次自然停顿，最后阅读指标；可以保留原有好稿，不为消除空帧告警拆坏语义。
-  程序从 canonical words 重建英文及声学锚，源覆盖/来源链/保护跨度/section/speaker/跨句资格不可绕过。
-  跨句合并必须覆盖完整原句；未知或未匹配人名、专名和缩写保留源拉丁字形。无自动语义门禁。
+- `interfaces.build_bilingual_postprocessing_handler()` / `BilingualPostprocessingCommand` 按
+  [ADR-0034](../../docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md) 执行
+  只读预排时、Scope Planner、Judge、按需 Refiner 和全片确定性排时。默认 `conditional_local` 从不可变初译
+  规划独立完整句组窗口，取同章前 3 句、后 2 句的只读上下文。旧 180 词全量分批路径已移除。
+  窗口外原样保留源词分组、英文和初译中文。
+- T1–T4（英文超过 84 字符、基础窗超过 10 秒、句内残块短于 834 ms、中文超过 64 半单位）允许重切及修订中文。
+  T5–T7（合法借时后中文超过 10 CPS、缺失显性数字线索、缺失命中术语的译名）仅允许修订中文。
+  T8 将短于 834 ms、后有至少 1500 ms 停顿的独立候选犹豫起头块与下一句组配对，允许显式省略并按需微调衔接中文。
+  同窗权限取并集。短帧间隙、单行中文长度、普通英文 CPS 和未命中 T8 的独立完整短句保留为相应诊断。
+- Judge 按窗口权限裁剪提示词与 Schema，默认 `keep`。保留或直接省略时跳过 Refiner。
+  `adjust_boundary` 将重切及中文修订权限扩展到目标块所涉源句内的可重切块，句外保持锁定，`revise_text` 的修订目标仍由 `target_chunk_ids` 指定。
+  纯文本修订只提交中文差量，保持源词分组。重切须通过源词守恒、保护跨度、说话人、
+  章节及路径 B 不退化校验，保留 v15 合法的短句首跨句块。重切不得增加基础窗超过 7 秒的 cue 数，
+  并单独检验 10 秒硬时长阈值。逐屏译义优先，无自动语义评分或发布裁决。
 - 后处理发布唯一权威 `final_bilingual_draft.json`、`bilingual_postprocessing_report.json`、成功
-  `bilingual_postprocessing_manifest.json`。长度、CPS、显示时长及非重叠短/未知帧间隔可带 warning
-  正式发布；源覆盖、来源链、越界和实际重叠仍是硬错。SRT/ASS 消费权威稿，不由本模块输出或烧录。
+  `bilingual_postprocessing_manifest.json`。全局排时用 canonical words 重建英文和起止词锚，按实测 PTS 按需借时，
+  并复验来源链、媒体边界、重叠和实际残余诊断。省略的 cue 在 `omitted_cues` 保留源词、源句、初译块、
+  原双语文本、起止时间和原因。上屏 cue 与省略记录合计覆盖全部源词一次，SRT/ASS 只投影上屏 cue。
 
 ## 复用、额度与持久化
 
 - 初译 checkpoint 绑定源 alignment/chunk 证据、实际批请求、版本化 prompt/schema、术语规则和
   provider 身份。命中仍重验结构；失败不发布部分正式译文。初译仅瞬态 provider 错误有限重试。
-- 后处理每个稳定编辑批次最多三次内容请求，先持久化再调用；恢复重构同一请求及历史响应并重算
-  覆盖和权限，不能信任账本自报接纳。始终开放本批完整源句的重切权限；格式失败不扩批或重置额度。
-  阅读/CPS/长度/时长与非重叠短帧间隔仅如实报告，不作候选拒绝、强行合并或重试条件。
-  三次均无结构合格稿则明确记录 retained_initial_draft、partial_unresolved，保留该批原初译和实际告警；
-  不是语义通过。该编辑生成直接替换旧的机械触发、固定/重切放权及告警改善门禁，不提供并行旧路径。
-  新政策/输入的新生成身份不同于原策略恢复；旧账本仍保留，恢复同一新身份不能重置三次额度。
-  全片 PTS 留作本地证据，不发入请求；词记录仅传 ID、原文与现有起止时间，不外发冗余来源链元数据。
+- 各窗 Judge 最多 1 次、Refiner 最多 3 次（含重试），共用已配置的 provider。调用前持久化对应额度。
+  恢复时重构请求并复验历史响应及接纳结果，延续已用额度。Judge 裁决失效或 Refiner 耗尽额度时保留原初译，
+  报告记为 `retained_initial_draft` 和 `partial_unresolved`。有重切权限的 Judge 与重切模式的 Refiner 请求
+  才携带词 ID、文本、时间和保护跨度。全片 PTS 与完整分块策略留在本地。
+- manifest 身份绑定 `review_mode`、策略阈值、权限对应的 prompt/schema、provider 和来源证据。
+  `polished_full` 为 P2「精致校对」预留，当前 `polished_review=True` 的新执行返回输入错误，遇到默认模式产物返回身份冲突。
 - 输出先同文件系统暂存并核对，再按正文/报告、成功 manifest 最后发布；不是多文件事务。
   中断保留残留，旧 manifest 不能签认混合代次。无显式覆盖，冲突即失败，不自动删除或覆盖。
 - handler `verify()` 只读重验当前配置、prompt、请求、公开工件和来源链；不构造或探测 provider、不

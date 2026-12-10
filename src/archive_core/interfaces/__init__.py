@@ -136,7 +136,7 @@ __all__ = [
 from .bilingual import (
     ArtifactEvidenceDTO, MediaBoundaryDTO, ProtectedSpanDTO, ReadingBudgetDTO,
     SourceChunkDTO, SourceChunkPlanDTO, ChunkTranslationDTO,
-    ChunkTranslationResultDTO, FinalCueDTO, FinalBilingualDraftDTO, StageManifestDTO,
+    ChunkTranslationResultDTO, FinalCueDTO, OmittedCueDTO, FinalBilingualDraftDTO, StageManifestDTO,
 )
 from .bilingual_timing import (
     COUNTING_VERSION, FRAME_GAP_VERSION, chinese_half_units, english_characters,

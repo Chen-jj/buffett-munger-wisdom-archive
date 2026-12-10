@@ -83,6 +83,7 @@ class BilingualPostprocessingCommand:
     translation_manifest_path: str
     glossary_path: str | None = None
     overwrite: bool = False
+    polished_review: bool = False
 
 
 @dataclass(frozen=True)

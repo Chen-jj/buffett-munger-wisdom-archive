@@ -8,7 +8,7 @@ import pytest
 from archive_core.application import build_pipeline_run_path
 from archive_core.domain import AssetId
 from archive_core.interfaces import (
-    BoundarySource, BoundaryStatus, MatchType, SourceAlignmentDTO,
+    BoundarySource, BoundaryStatus, MatchType, OmittedCueDTO, SourceAlignmentDTO,
     SourceSentenceDTO, TextSource, TimedWordDTO, TimingSource,
 )
 from archive_core.interfaces.bilingual import (
@@ -19,6 +19,7 @@ from archive_core.interfaces.bilingual import (
 from archive_core.interfaces.bilingual_timing import (
     chinese_half_units, empty_frame_count, english_characters, maximum_extension_ms,
 )
+from tests.support.current_bilingual import alignment as support_alignment, source_plan
 
 
 HASH = "a" * 64
@@ -45,6 +46,13 @@ def inputs():
     return alignment, chunks, translation, draft
 
 
+def inputs_with_omission():
+    alignment, chunks, translation, draft = inputs()
+    omitted = OmittedCueDTO(("w1",), ("s1",), "Hello", "你好", ("k1",), 0, 400, "hesitation")
+    cue = replace(draft.cues[0], word_ids=("w2",), english_text="world.", chinese_text="世界。", start_ms=500)
+    return alignment, chunks, translation, replace(draft, cues=(cue,), omitted_cues=(omitted,))
+
+
 @pytest.mark.parametrize("position", range(1, 4))
 def test_new_artifacts_round_trip_and_cross_validate(position):
     alignment, chunks, translation, draft = inputs()
@@ -53,6 +61,127 @@ def test_new_artifacts_round_trip_and_cross_validate(position):
     chunks.validate_against_alignment(alignment)
     translation.validate_against_inputs(alignment, chunks)
     draft.validate_against_inputs(alignment, chunks, translation)
+
+
+@pytest.mark.parametrize("factory", (inputs, inputs_with_omission))
+def test_final_draft_round_trips_omissions_as_json_array(factory):
+    alignment, chunks, translation, draft = factory()
+    data = json.loads(json.dumps(draft.to_dict(), ensure_ascii=False))
+    assert data["omitted_cues"] == [cue.to_dict() for cue in draft.omitted_cues]
+    restored = FinalBilingualDraftDTO.from_dict(data)
+    assert restored == draft
+    restored.validate_against_inputs(alignment, chunks, translation)
+
+
+def test_final_draft_v1_accepts_missing_omitted_cues():
+    alignment, chunks, translation, draft = inputs()
+    data = draft.to_dict()
+    del data["omitted_cues"]
+    restored = FinalBilingualDraftDTO.from_dict(data)
+    assert restored == draft
+    assert restored.to_dict()["omitted_cues"] == []
+    restored.validate_against_inputs(alignment, chunks, translation)
+
+
+@pytest.mark.parametrize("value", (None, {}, "", [None]))
+def test_final_draft_rejects_invalid_omitted_cues_json(value):
+    data = inputs()[3].to_dict()
+    data["omitted_cues"] = value
+    with pytest.raises(ValueError):
+        FinalBilingualDraftDTO.from_dict(data)
+
+
+@pytest.mark.parametrize("present", (True, False))
+def test_final_draft_rejects_unknown_fields_with_or_without_omissions(present):
+    data = inputs_with_omission()[3].to_dict()
+    if not present:
+        del data["omitted_cues"]
+    with pytest.raises(ValueError, match="unknown fields"):
+        FinalBilingualDraftDTO.from_dict({**data, "extra": True})
+
+
+def test_omitted_cue_rejects_missing_and_unknown_fields():
+    data = inputs_with_omission()[3].omitted_cues[0].to_dict()
+    with pytest.raises(ValueError, match="missing or unknown fields"):
+        OmittedCueDTO.from_dict({**data, "extra": True})
+    del data["reason"]
+    with pytest.raises(ValueError, match="missing or unknown fields"):
+        OmittedCueDTO.from_dict(data)
+
+
+@pytest.mark.parametrize("field,value", (
+    ("word_ids", ()), ("word_ids", ("w2", "w1")), ("word_ids", ("w1", "w3")), ("word_ids", ("w01",)),
+    ("sentence_ids", ()), ("sentence_ids", ("s1", "s1")), ("sentence_ids", ("s0",)),
+    ("initial_chunk_ids", ()), ("initial_chunk_ids", ("k1", "k1")), ("initial_chunk_ids", ("c1",)),
+    ("english_text", "Hello\nworld"), ("initial_chinese_text", " "), ("start_ms", True),
+    ("start_ms", 401), ("start_ms", 400), ("end_ms", 0), ("reason", " "),
+))
+def test_omitted_cue_rejects_invalid_fields(field, value):
+    data = inputs_with_omission()[3].omitted_cues[0].to_dict()
+    with pytest.raises(ValueError):
+        OmittedCueDTO.from_dict({**data, field: value})
+
+
+def test_final_draft_rejects_missing_source_words_without_omission():
+    alignment, chunks, translation, draft = inputs_with_omission()
+    with pytest.raises(ValueError, match="covered in order exactly once"):
+        replace(draft, omitted_cues=()).validate_against_inputs(alignment, chunks, translation)
+
+
+def test_final_draft_rejects_rendered_and_omitted_word_overlap():
+    draft = inputs()[3]
+    omitted = inputs_with_omission()[3].omitted_cues[0]
+    with pytest.raises(ValueError, match="word IDs must be disjoint"):
+        replace(draft, omitted_cues=(omitted,))
+
+
+def test_final_draft_checks_omission_order_overlap_and_media_bounds():
+    draft = inputs_with_omission()[3]
+    first = draft.omitted_cues[0]
+    second = replace(first, word_ids=("w2",), english_text="world.", start_ms=500, end_ms=1000)
+    assert replace(draft, cues=(), omitted_cues=[first, second]).omitted_cues == (first, second)
+    for omissions in ((second, first), (first, first), (replace(first, end_ms=draft.media.duration_ms + 1),)):
+        with pytest.raises(ValueError, match="omitted cues must be ordered, non-overlapping and within media"):
+            replace(draft, cues=(), omitted_cues=omissions)
+
+
+def test_final_draft_rejects_protected_span_split_by_omission():
+    alignment, chunks, translation, draft = inputs_with_omission()
+    chunks = replace(chunks, protected_spans=(ProtectedSpanDTO("w1", "w2", "protected phrase"),))
+    with pytest.raises(ValueError, match="final boundary breaks a known protected span"):
+        draft.validate_against_inputs(alignment, chunks, translation)
+
+
+@pytest.mark.parametrize("changes,error", (
+    ({"initial_chunk_ids": ("k2",)}, "initial chunk provenance"),
+    ({"english_text": "Hi"}, "English must be reconstructed"),
+    ({"sentence_ids": ("s2",)}, "sentence IDs do not match"),
+    ({"start_ms": 1}, "source timing anchors"),
+    ({"end_ms": 399}, "source timing anchors"),
+))
+def test_omission_must_preserve_source_anchors_and_chunk_provenance(changes, error):
+    alignment, chunks, translation, draft = inputs_with_omission()
+    bad = replace(draft, omitted_cues=(replace(draft.omitted_cues[0], **changes),))
+    with pytest.raises(ValueError, match=error):
+        bad.validate_against_inputs(alignment, chunks, translation)
+
+
+def test_rendered_cue_can_extend_across_an_omitted_window():
+    alignment = support_alignment(sections=False)
+    draft = source_plan()
+    source_cues = draft.cues
+    chunks = SourceChunkPlanDTO(draft.asset_id, draft.source_alignment_sha256, draft.media, {"version": "test"},
+                               {"version": "test"}, tuple(
+        SourceChunkDTO(cue.initial_chunk_ids[0], cue.word_ids, cue.sentence_ids, cue.english_text,
+                       cue.start_ms, cue.base_end_ms, ReadingBudgetDTO(9, 13, 500), ()) for cue in source_cues
+    ), (), ())
+    translation = ChunkTranslationResultDTO(draft.asset_id, draft.source_alignment_sha256, draft.source_chunks_sha256,
+                                           tuple(ChunkTranslationDTO(cue.initial_chunk_ids[0], cue.chinese_text)
+                                                 for cue in source_cues), ())
+    omitted = OmittedCueDTO(("w2",), ("s1",), "agree.", "同意。", ("k1",), 400, 1000, "test omission")
+    rendered = replace(source_cues[0], word_ids=("w1",), english_text="We", chinese_text="我们",
+                       base_end_ms=350, final_end_ms=650)
+    replace(draft, cues=(rendered, source_cues[1]), omitted_cues=(omitted,)).validate_against_inputs(alignment, chunks, translation)
 
 
 @pytest.mark.parametrize("position", range(1, 4))

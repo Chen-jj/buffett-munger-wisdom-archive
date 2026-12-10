@@ -97,6 +97,8 @@ FinalBilingualDraftDTO、StageManifestDTO，以及严格证据/实际帧PTS/保�
   已识别保护范围、实际媒体帧、证据及阶段 manifest DTO，拒绝旧形状，不提供兼容分支。
 - `FinalBilingualDraftDTO` 是 SRT/ASS 唯一内容和毫秒权威，中文不要求等于旧译文切片。
   词覆盖/锚点/时序/来源错误阻断；可读性指标 warning 不改变内容。
+- ADR-0034 Slice 1 在 `subtitle.final-draft.v1` 中增加 `omitted_cues` 省略溯源，缺省时按空数组读取。
+  `cues` 和 `omitted_cues` 按源词顺序合并后须恰好覆盖全部源词，且不能切开保护跨度。SRT/ASS 仅投影 `cues`。
 - `archive_core.interfaces.subtitles` 当前仅保存严格 `SrtExportReportDTO`。旧比例 plan、
   多版本 profile/codec 和 SRT 旧 manifest 已直接替换，不保留生产读取入口。
 - `bilingual_timing` 发布同一版本化计数和实际 decoded frame PTS 的半开区间规则；

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
+from heapq import merge
 from math import isfinite
 from pathlib import Path
 import re
@@ -178,16 +179,21 @@ class ReadingBudgetDTO(_Contract):
         return cls(**_keys(data, cls))
 
 
-def _range_fields(item: object) -> None:
-    object.__setattr__(item, "word_ids", _strings(item.word_ids, "word_ids", nonempty=True))
-    object.__setattr__(item, "sentence_ids", _strings(item.sentence_ids, "sentence_ids", nonempty=True))
+def _word_range(value: object) -> tuple[str, ...]:
+    word_ids = _strings(value, "word_ids", nonempty=True)
     positions = []
-    for word_id in item.word_ids:
+    for word_id in word_ids:
         if _WORD.fullmatch(word_id) is None:
             raise ValueError("invalid source word ID")
         positions.append(int(word_id[1:]))
-    if positions != list(range(positions[0], positions[-1] + 1)):
+    if positions != list(range(positions[0], positions[0] + len(positions))):
         raise ValueError("word IDs must form a continuous range")
+    return word_ids
+
+
+def _range_fields(item: object) -> None:
+    object.__setattr__(item, "word_ids", _word_range(item.word_ids))
+    object.__setattr__(item, "sentence_ids", _strings(item.sentence_ids, "sentence_ids", nonempty=True))
     _logical(item.english_text, "english_text")
     _int(item.start_ms, "start_ms")
     _int(item.base_end_ms, "base_end_ms", 1)
@@ -221,7 +227,11 @@ class SourceChunkDTO(_Contract):
         return cls(**data)
 
 
-def _validate_ranges(items: tuple, alignment: SourceAlignmentDTO, duration_ms: int) -> None:
+def _validate_ranges(
+    items: tuple[SourceChunkDTO | FinalCueDTO | OmittedCueDTO, ...],
+    alignment: SourceAlignmentDTO,
+    duration_ms: int,
+) -> None:
     position = 0
     word_positions = {word.id: index for index, word in enumerate(alignment.words)}
     sentence_for_word = {}
@@ -243,22 +253,26 @@ def _validate_ranges(items: tuple, alignment: SourceAlignmentDTO, duration_ms: i
         sentences = tuple(dict.fromkeys(sentence_for_word[word.id].id for word in words))
         if item.sentence_ids != sentences:
             raise ValueError("sentence IDs do not match source words")
-        if any(source_sentences[right].start_ms - source_sentences[left].end_ms >= 500
-               for left, right in zip(sentences, sentences[1:])):
-            raise ValueError("cue crosses a forbidden source sentence gap")
-        if len({section_for_sentence[sid] for sid in sentences if sid in section_for_sentence}) > 1:
-            raise ValueError("a cue cannot cross section boundaries")
-        speakers = {sentence_for_word[word.id].speaker_label for word in words} - {None}
-        if len(speakers) > 1:
-            raise ValueError("a cue cannot bridge different known speakers")
+        omitted = isinstance(item, OmittedCueDTO)
+        if not omitted:
+            if any(source_sentences[right].start_ms - source_sentences[left].end_ms >= 500
+                   for left, right in zip(sentences, sentences[1:])):
+                raise ValueError("cue crosses a forbidden source sentence gap")
+            if len({section_for_sentence[sid] for sid in sentences if sid in section_for_sentence}) > 1:
+                raise ValueError("a cue cannot cross section boundaries")
+            speakers = {sentence_for_word[word.id].speaker_label for word in words} - {None}
+            if len(speakers) > 1:
+                raise ValueError("a cue cannot bridge different known speakers")
         if item.english_text != reconstruct_sentence_text(words):
             raise ValueError("English must be reconstructed from the source words")
-        if item.start_ms != words[0].start_ms or item.base_end_ms != words[-1].end_ms:
+        base_end_ms = item.end_ms if omitted else item.base_end_ms
+        if item.start_ms != words[0].start_ms or base_end_ms != words[-1].end_ms:
             raise ValueError("source timing anchors must not move")
-        end_ms = getattr(item, "final_end_ms", item.base_end_ms)
-        if item.start_ms < previous_end or end_ms > duration_ms:
+        end_ms = getattr(item, "final_end_ms", base_end_ms)
+        if end_ms > duration_ms or (not omitted and item.start_ms < previous_end):
             raise ValueError("cues must not overlap or exceed media")
-        previous_end = end_ms
+        if not omitted:
+            previous_end = end_ms
         position += len(words)
     if position != len(alignment.words):
         raise ValueError("source word coverage is incomplete")
@@ -412,6 +426,38 @@ class FinalCueDTO(_Contract):
 
 
 @dataclass(frozen=True)
+class OmittedCueDTO(_Contract):
+    word_ids: tuple[str, ...]
+    sentence_ids: tuple[str, ...]
+    english_text: str
+    initial_chinese_text: str
+    initial_chunk_ids: tuple[str, ...]
+    start_ms: int
+    end_ms: int
+    reason: str
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "word_ids", _word_range(self.word_ids))
+        object.__setattr__(self, "sentence_ids", _strings(self.sentence_ids, "sentence_ids", nonempty=True))
+        if any(re.fullmatch(r"s[1-9][0-9]*", sid) is None for sid in self.sentence_ids):
+            raise ValueError("invalid source sentence ID")
+        object.__setattr__(self, "initial_chunk_ids", _strings(self.initial_chunk_ids, "initial_chunk_ids", nonempty=True))
+        if any(re.fullmatch(r"k[1-9][0-9]*", cid) is None for cid in self.initial_chunk_ids):
+            raise ValueError("invalid initial chunk ID")
+        _logical(self.english_text, "english_text")
+        _logical(self.initial_chinese_text, "initial_chinese_text")
+        _int(self.start_ms, "start_ms", 0)
+        _int(self.end_ms, "end_ms", 1)
+        if self.end_ms <= self.start_ms:
+            raise ValueError("omitted source window must have positive duration")
+        _text(self.reason, "reason")
+
+    @classmethod
+    def from_dict(cls, data: object) -> OmittedCueDTO:
+        return cls(**_keys(data, cls))
+
+
+@dataclass(frozen=True)
 class FinalBilingualDraftDTO(_Contract):
     asset_id: str
     source_alignment_sha256: str
@@ -423,6 +469,7 @@ class FinalBilingualDraftDTO(_Contract):
     section_titles: tuple[SectionTitleTranslationDTO, ...]
     diagnostics: tuple[Mapping[str, Any], ...]
     schema_version: str = "subtitle.final-draft.v1"
+    omitted_cues: tuple[OmittedCueDTO, ...] = ()
 
     def __post_init__(self) -> None:
         if self.schema_version != "subtitle.final-draft.v1":
@@ -436,6 +483,7 @@ class FinalBilingualDraftDTO(_Contract):
             raise ValueError("policy must be a nonempty identity object")
         object.__setattr__(self, "policy", _json(self.policy))
         object.__setattr__(self, "cues", _typed(self.cues, FinalCueDTO, "cues"))
+        object.__setattr__(self, "omitted_cues", _typed(self.omitted_cues, OmittedCueDTO, "omitted_cues"))
         object.__setattr__(self, "section_titles", _titles(self.section_titles))
         if not isinstance(self.diagnostics, (tuple, list)) or not all(isinstance(item, Mapping) for item in self.diagnostics):
             raise ValueError("diagnostics must be an array of JSON objects")
@@ -445,6 +493,15 @@ class FinalBilingualDraftDTO(_Contract):
             if cue.id != f"c{position}" or cue.start_ms < previous_end or cue.end_ms > self.media.duration_ms:
                 raise ValueError("final cues must be ordered, non-overlapping and within media")
             previous_end = cue.end_ms
+        if self.omitted_cues:
+            rendered_words = {word_id for cue in self.cues for word_id in cue.word_ids}
+            previous_word = 0
+            for cue in self.omitted_cues:
+                if int(cue.word_ids[0][1:]) <= previous_word or cue.end_ms > self.media.duration_ms:
+                    raise ValueError("omitted cues must be ordered, non-overlapping and within media")
+                if rendered_words.intersection(cue.word_ids):
+                    raise ValueError("rendered and omitted word IDs must be disjoint")
+                previous_word = int(cue.word_ids[-1][1:])
 
     def validate_against_inputs(self, alignment: SourceAlignmentDTO, source_chunks: SourceChunkPlanDTO, translation: ChunkTranslationResultDTO) -> None:
         translation.validate_against_inputs(alignment, source_chunks)
@@ -453,23 +510,31 @@ class FinalBilingualDraftDTO(_Contract):
             raise ValueError("final draft source identity mismatch")
         if self.section_titles != translation.section_titles:
             raise ValueError("final draft must preserve initial section titles")
-        _validate_ranges(self.cues, alignment, self.media.duration_ms)
+        # Preserve each sequence's order while merging by the alignment's w1..wN IDs.
+        items = tuple(merge(self.cues, self.omitted_cues, key=lambda item: int(item.word_ids[0][1:])))
+        _validate_ranges(items, alignment, self.media.duration_ms)
         for position, cue in enumerate(self.cues):
             next_start = self.cues[position + 1].start_ms if position + 1 < len(self.cues) else None
             if cue.extension_ms > maximum_extension_ms(self.media, cue.start_ms, cue.base_end_ms, next_start):
                 raise ValueError("final cue extension exceeds the verified media/frame limit")
-            word_ids = set(cue.word_ids)
+        for item in items:
+            word_ids = set(item.word_ids)
             expected = tuple(chunk.id for chunk in source_chunks.chunks if word_ids.intersection(chunk.word_ids))
-            if cue.initial_chunk_ids != expected:
+            if item.initial_chunk_ids != expected:
                 raise ValueError("initial chunk provenance does not match final word range")
-        boundaries = {int(cue.word_ids[-1][1:]) for cue in self.cues[:-1]}
+        boundaries = {int(item.word_ids[-1][1:]) for item in items[:-1]}
         for span in source_chunks.protected_spans:
             if any(int(span.first_word_id[1:]) <= boundary < int(span.last_word_id[1:]) for boundary in boundaries):
                 raise ValueError("final boundary breaks a known protected span")
 
     @classmethod
     def from_dict(cls, data: object) -> FinalBilingualDraftDTO:
+        if isinstance(data, Mapping) and "omitted_cues" not in data:
+            data = {**data, "omitted_cues": ()}
         data = _keys(data, cls)
+        if not isinstance(data["omitted_cues"], (list, tuple)):
+            raise ValueError("omitted_cues must be an array")
+        data["omitted_cues"] = tuple(OmittedCueDTO.from_dict(item) for item in data["omitted_cues"])
         data["media"] = MediaBoundaryDTO.from_dict(data["media"])
         data["cues"] = tuple(FinalCueDTO.from_dict(item) for item in data["cues"])
         data["section_titles"] = tuple(SectionTitleTranslationDTO.from_dict(item) for item in data["section_titles"])

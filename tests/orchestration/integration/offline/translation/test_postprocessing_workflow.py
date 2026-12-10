@@ -1,200 +1,403 @@
-"""Durable request budgets, warning publication and real local final authority."""
+"""Conditional review, guardrail retries and authoritative SRT export through local stores."""
 
 import json
+from pathlib import Path
 
 import pytest
 
-from tests.orchestration.integration.offline.translation.workflow_support import prepared, snapshot, Clock
-from translation.domain import ProviderIdentity, ProviderResponse, ProviderStatus, PermanentProviderError
+from archive_core.interfaces import SourceAlignmentDTO
+from archive_core.interfaces.bilingual import (
+    ChunkTranslationResultDTO,
+    FinalBilingualDraftDTO,
+    SourceChunkPlanDTO,
+)
+from srt_processing.infrastructure.codec import Pysubs2SrtCodec
+from srt_processing.interfaces import SrtProcessingCommand, build_srt_processing_handler
+from tests.orchestration.integration.offline.translation.workflow_support import (
+    Clock,
+    Provider,
+    postprocessing_source,
+    prepared,
+)
+from translation.domain import ProviderIdentity, ProviderResponse, ProviderStatus
 from translation.interfaces import BilingualPostprocessingCommand, build_bilingual_postprocessing_handler
 
 
-class RevisionProvider:
-    identity=ProviderIdentity("fake-revision","fixed",{})
-    def __init__(self,mode="valid"):self.calls=[];self.mode=mode
-    def translate(self,call):
+JUDGE = "bilingual_postprocessing_judge"
+REFINER = "bilingual_postprocessing_refiner"
+
+
+class ReviewProvider:
+    identity = ProviderIdentity("fake-review", "fixed", {})
+
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def translate(self, call):
+        position = len(self.calls)
         self.calls.append(call)
-        if self.mode=="fail":raise PermanentProviderError("private",code="configuration")
-        if self.mode=="invalid":return ProviderResponse(ProviderStatus.COMPLETED,{"english":"not allowed"},1)
-        if self.mode=="unresolved":return ProviderResponse(ProviderStatus.COMPLETED,{"status":"unresolved","cues":[]},1)
-        payload=call.request.to_dict()
-        result={"status":"proposed","cues":[{"first_word_id":row["word_ids"][0],"last_word_id":row["word_ids"][-1],
-            "translated_text":"译"}
-            for row in payload["current_cues"]]}
-        return ProviderResponse(ProviderStatus.COMPLETED,result,1)
+        if position >= len(self.responses):
+            pytest.fail("unexpected postprocessing request")
+        assert call.max_attempts == 1
+        return ProviderResponse(ProviderStatus.COMPLETED, self.responses[position], 1)
 
 
-def setup(tmp_path,mode="valid",count=3):
-    handler,command,initial,workspace=prepared(tmp_path,count)
-    assert handler.handle(command).status=="succeeded"
-    provider=RevisionProvider(mode)
-    post=build_bilingual_postprocessing_handler(output_root=handler.workflow.output_root,provider=provider,clock=Clock())
-    postcommand=BilingualPostprocessingCommand(command.asset_id,command.transcription_manifest_path,
-        command.source_chunking_manifest_path,str(workspace/"translation_manifest.json"))
-    return post,postcommand,provider,workspace
+def prepare_review(tmp_path, words, translations, *responses, frame_timestamps_us=None):
+    initial, command, _, workspace = prepared(
+        tmp_path,
+        inputs=postprocessing_source(words, frame_timestamps_us=frame_timestamps_us),
+        provider=Provider(translations),
+    )
+    assert initial.handle(command).status == "succeeded"
+    provider = ReviewProvider(responses)
+    review = build_bilingual_postprocessing_handler(
+        output_root=initial.workflow.output_root, provider=provider, clock=Clock(),
+    )
+    post_command = BilingualPostprocessingCommand(
+        command.asset_id,
+        command.transcription_manifest_path,
+        command.source_chunking_manifest_path,
+        str(workspace / "translation_manifest.json"),
+    )
+    return review, post_command, provider, workspace
 
 
-def test_final_authority_uses_program_english_times_and_reuses_zero_requests(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path)
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==1
-    draft=json.loads((workspace/"final_bilingual_draft.json").read_bytes())
-    assert [c["chinese_text"] for c in draft["cues"]]==["译"]*3
-    assert [c["english_text"] for c in draft["cues"]]==["Word1.","Word2.","Word3."]
-    assert all(c["start_ms"]==i*1100 and c["final_end_ms"]==i*1100+1000 for i,c in enumerate(draft["cues"]))
-    assert all(call.max_attempts==1 for call in provider.calls)
-    report=json.loads((workspace/"bilingual_postprocessing_report.json").read_bytes())
-    assert report["editorial_generation"]=="completed" and report["semantic_review"]=="not_run"
-    assert len(report["batches"])==1 and report["batches"][0]["adopted"]
-    before=snapshot(workspace)
-    assert handler.handle(command).status=="reused"
-    assert len(provider.calls)==1 and snapshot(workspace)==before
+def read_json(workspace, name):
+    return json.loads((workspace / name).read_bytes())
 
 
-@pytest.mark.parametrize("mode",["invalid","unresolved"])
-def test_three_requests_per_window_exhaust_then_publish_warning_without_reset(tmp_path,mode):
-    handler,command,provider,workspace=setup(tmp_path,mode,count=1)
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==3 and result.warning_count>0
-    report=json.loads((workspace/"bilingual_postprocessing_report.json").read_bytes())
-    assert report["batches"][0]["request_count"]==3 and not report["batches"][0]["adopted"]
-    assert report["batches"][0]["retained_initial_draft"]
-    assert report["editorial_generation"]=="partial_unresolved" and report["semantic_review"]=="not_run"
-    assert [call.request.to_dict()["task"] for call in provider.calls]==["bilingual_editorial_generation"]*3
-    assert handler.handle(command).status=="reused" and len(provider.calls)==3
-
-
-def test_reading_metrics_are_truthfully_reported_not_retried_or_used_as_semantic_quality(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    def long_faithful_candidate(call):
-        provider.calls.append(call)
-        return ProviderResponse(ProviderStatus.COMPLETED,{"status":"proposed","cues":[{
-            "first_word_id":"w1","last_word_id":"w1","translated_text":"未删减的完整译文"*10}]},1)
-    provider.translate=long_faithful_candidate
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==1 and result.warning_count>0
-    report=json.loads((workspace/"bilingual_postprocessing_report.json").read_bytes())
-    assert report["editorial_generation"]=="completed" and report["semantic_review"]=="not_run"
-    assert {"chinese_cps","chinese_length"}<={row["code"] for row in report["diagnostics"]}
-    assert handler.handle(command).status=="reused" and len(provider.calls)==1
-
-
-def test_interruption_or_provider_failure_consumes_persistent_allowance(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,"fail",count=1)
-    first=handler.handle(command)
-    assert first.status=="failed" and first.error_category=="provider_failed"
-    assert not (workspace/"final_bilingual_draft.json").exists()
-    provider.mode="invalid"
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==2 and len(provider.calls)==3
-    report=json.loads((workspace/"bilingual_postprocessing_report.json").read_bytes())
-    assert report["batches"][0]["request_count"]==3
-
-
-def test_verify_is_zero_provider_identity_process_checkpoint_and_writes(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    assert handler.handle(command).status=="succeeded"
-    class Forbidden:
-        @property
-        def identity(self):pytest.fail("provider identity/preflight on verify")
-        def translate(self,call):pytest.fail("content request on verify")
-    handler.workflow.provider=Forbidden()
-    before=snapshot(workspace)
-    assert handler.verify(command).status=="reused"
-    assert snapshot(workspace)==before
-
-
-@pytest.mark.parametrize("field",["request","accepted","error"])
-def test_replayed_request_ledger_cannot_self_authorize_permissions_or_acceptance(tmp_path,field):
-    handler,command,provider,workspace=setup(tmp_path,"fail",count=1)
-    assert handler.handle(command).status=="failed"
-    store=handler.workflow.checkpoints
-    path=next(p for p in store.directory.glob("*.json")
-              if json.loads(p.read_bytes())["schema_version"]=="translation.editorial-ledger.v1")
-    state=json.loads(path.read_bytes())
-    if field=="request":state["attempts"][0]["request"]["task"]="other"
-    elif field=="accepted":state["attempts"][0]["accepted"]=True
-    else:state["attempts"][0]["error"]="made_up"
-    path.write_text(json.dumps(state))
-    provider.mode="valid"
-    result=handler.handle(command)
-    assert result.status=="failed" and result.error_category=="checkpoint_invalid"
-    assert len(provider.calls)==1
-
-
-def test_revision_request_uses_window_summaries_not_all_media_frame_pts(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    assert handler.handle(command).status=="succeeded"
-    payload=provider.calls[0].request.to_dict()
-    assert "frame_timestamps_us" not in payload["media"]
-    assert "trial" in payload and "outer_neighbors" in payload
-    assert set(payload["words"][0])=={"id","text","start_ms","end_ms"}
-    assert payload["task"]=="bilingual_editorial_generation"
-    assert "mode" not in payload and "target_word_ranges" not in payload
-
-
-def test_list_status_is_format_retry_without_permission_escalation(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    def malformed(call):
-        provider.calls.append(call)
-        return ProviderResponse(ProviderStatus.COMPLETED,{"status":[],"cues":[]},1)
-    provider.translate=malformed
-    result=handler.handle(command)
-    assert result.status=="succeeded" and len(provider.calls)==3
-    assert [call.request.to_dict()["task"] for call in provider.calls]==["bilingual_editorial_generation"]*3
-
-
-def test_resume_after_format_rejection_and_provider_failure_replays_original_request_history(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    original=provider.translate
-    def reject_then_fail(call):
-        provider.calls.append(call)
-        if len(provider.calls)==1:
-            raise PermanentProviderError("unparseable adapter output",code="malformed_response")
-        raise PermanentProviderError("backend failed",code="configuration")
-    provider.translate=reject_then_fail
-    failed=handler.handle(command)
-    assert failed.error_category=="provider_failed" and len(provider.calls)==2
-    provider.translate=original
-    resumed=handler.handle(command)
-    assert resumed.status=="succeeded" and resumed.provider_calls==1
-    assert [call.request.to_dict()["task"] for call in provider.calls]==["bilingual_editorial_generation"]*3
-    assert [call.request.to_dict()["previous_errors"] for call in provider.calls]==[
-        [],["malformed_response"],["malformed_response","provider_failed"],
+def assert_initial_cues_preserved(workspace, draft):
+    chunks = read_json(workspace, "source_chunks.json")["chunks"]
+    translations = read_json(workspace, "translation_result.json")["chunks"]
+    assert [
+        (cue["word_ids"], cue["sentence_ids"], cue["english_text"], cue["chinese_text"],
+         cue["initial_chunk_ids"], cue["start_ms"], cue["base_end_ms"])
+        for cue in draft["cues"]
+    ] == [
+        (chunk["word_ids"], chunk["sentence_ids"], chunk["english_text"], translation["translated_text"],
+         [chunk["id"]], chunk["start_ms"], chunk["base_end_ms"])
+        for chunk, translation in zip(chunks, translations, strict=True)
     ]
+    assert draft["omitted_cues"] == []
 
 
-def test_valid_revision_replayed_after_failed_publication_without_another_content_request(tmp_path,monkeypatch):
-    handler,command,provider,workspace=setup(tmp_path,count=1)
-    store=handler.workflow.artifacts
-    original=store.publish_json_bundle
-    def fail(*args,**kwargs):
-        raise OSError("injected publication failure")
-    monkeypatch.setattr(store,"publish_json_bundle",fail)
-    assert handler.handle(command).error_category=="publication_failed"
-    assert len(provider.calls)==1
-    monkeypatch.setattr(store,"publish_json_bundle",original)
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==0 and result.checkpoint_reuse_count==1
-    assert len(provider.calls)==1
+def test_untriggered_draft_preserves_every_cue_and_reports_reading_warnings(tmp_path):
+    words = (
+        ("No.", 0, 600, 1, 1),
+        ("That", 620, 820, 2, 2),
+        ("seems", 880, 1100, 2, 2),
+        ("reasonable.", 1140, 1620, 2, 2),
+        ("We", 1640, 1950, 3, 3),
+        ("changed", 2060, 2480, 3, 3),
+        ("our", 2650, 2890, 3, 3),
+        ("minds.", 3130, 4040, 3, 3),
+        ("Right.", 4200, 5400, 4, 4),
+    )
+    translations = {
+        "k1": "不。", "k2": "这听起来合理。", "k3": "我们经过认真考虑以后终于改变了原来的想法", "k4": "对。",
+    }
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, words, translations, frame_timestamps_us=tuple(range(0, 5400000, 40000)),
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == 0
+    assert provider.calls == []
+    draft = read_json(workspace, "final_bilingual_draft.json")
+    assert_initial_cues_preserved(workspace, draft)
+    assert [cue["final_end_ms"] for cue in draft["cues"]] == [600, 1620, 4040, 5400]
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    assert report["total_initial_chunks"] == 4 and report["triggered_chunks"] == 0
+    assert report["trigger_counts"] == {} and report["windows"] == []
+    assert report["editorial_generation"] == "completed" and report["semantic_review"] == "not_run"
+    assert report["diagnostics"] == draft["diagnostics"]
+    assert outcome.warning_count == len(report["diagnostics"]) == 5
+    assert {(row["cue_id"], row["code"]) for row in report["diagnostics"]} == {
+        ("c1", "minimum_duration"), ("c1", "short_gap"), ("c2", "english_cps"),
+        ("c2", "short_gap"), ("c3", "chinese_length"),
+    }
 
 
-def test_complete_editorial_batch_does_not_premerge_original_initial_cues(tmp_path):
-    handler,command,provider,workspace=setup(tmp_path,count=3)
-    assert handler.handle(command).status=="succeeded"
-    assert len(provider.calls)==1
-    assert [cue["word_ids"] for cue in provider.calls[0].request.to_dict()["current_cues"]]==[["w1"],["w2"],["w3"]]
+@pytest.mark.parametrize(
+    ("decision", "adjust_next_chinese"),
+    [("keep", False), ("omit", False), ("omit", True)],
+    ids=["causal-keep", "direct-omit", "omit-and-revise-next"],
+)
+def test_hesitation_decision_controls_refinement_and_srt_projection(tmp_path, decision, adjust_next_chinese):
+    keep = decision == "keep"
+    next_words = ("We", "cut", "costs.") if keep else ("Let's", "move", "on.")
+    next_chinese = "我们削减了成本。" if keep else "所以我们进入下个话题。"
+    words = (
+        ("Sales", 0, 500, 1, 1), ("fell.", 510, 1200, 1, 1),
+        ("So", 1400, 1640, 2, 2),
+        (next_words[0], 4001, 4350, 3, 3), (next_words[1], 4510, 4810, 3, 3),
+        (next_words[2], 5000, 5400, 3, 3),
+    )
+    reason = "Links the decline in sales to the cost cut." if keep else "Filler before a topic transition."
+    judge = {"decision": decision, "adjust_next_chinese": adjust_next_chinese, "reason": reason}
+    revised = "接下来谈下个话题。"
+    responses = [judge]
+    if adjust_next_chinese:
+        responses.append({"status": "proposed", "revisions": [{"chunk_id": "k3", "translated_text": revised}]})
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, words, {"k1": "销量下滑了。", "k2": "所以", "k3": next_chinese}, *responses,
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == len(responses)
+    requests = [call.request.to_dict() for call in provider.calls]
+    assert [request["task"] for request in requests] == ([JUDGE, REFINER] if adjust_next_chinese else [JUDGE])
+    assert requests[0]["triggers"] == [
+        {"code": "T8", "chunk_id": "k2", "base_duration_ms": 240, "silence_gap_ms": 2361},
+    ]
+    if adjust_next_chinese:
+        assert requests[1]["mode"] == "revise_text"
+        assert [cue["chunk_id"] for cue in requests[1]["cues"]] == ["k3"]
+        assert "words" not in requests[1]
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    window, = report["windows"]
+    assert window["judge_decision"]["decision"] == decision
+    assert window["judge_attempt_count"] == 1 and window["refiner_attempt_count"] == int(adjust_next_chinese)
+    assert window["retained_initial_draft"] is False and window["errors"] == []
+    assert report["editorial_generation"] == "completed"
+
+    draft_data = read_json(workspace, "final_bilingual_draft.json")
+    if keep:
+        assert_initial_cues_preserved(workspace, draft_data)
+    else:
+        assert draft_data["omitted_cues"] == [{
+            "word_ids": ["w3"],
+            "sentence_ids": ["s2"],
+            "english_text": "So",
+            "initial_chinese_text": "所以",
+            "initial_chunk_ids": ["k2"],
+            "start_ms": 1400,
+            "end_ms": 1640,
+            "reason": reason,
+        }]
+    draft = FinalBilingualDraftDTO.from_dict(draft_data)
+    draft.validate_against_inputs(
+        SourceAlignmentDTO.from_dict(read_json(workspace, "source_alignment.json")),
+        SourceChunkPlanDTO.from_dict(read_json(workspace, "source_chunks.json")),
+        ChunkTranslationResultDTO.from_dict(read_json(workspace, "translation_result.json")),
+    )
+
+    codec = Pysubs2SrtCodec()
+    exporter = build_srt_processing_handler(output_root=handler.workflow.output_root, codec=codec, clock=Clock())
+    export = exporter.handle(SrtProcessingCommand(command.asset_id, outcome.manifest_path))
+
+    assert export.status == "succeeded" and export.cue_count == (3 if keep else 2)
+    expected = [(0, 1200, "Sales fell.", "销量下滑了。")]
+    if keep:
+        expected.append((1400, 1640, "So", "所以"))
+    expected.append((4001, 5400, " ".join(next_words), revised if adjust_next_chinese else next_chinese))
+    for path, expected_text in (
+        (export.english_srt_path, [en for _, _, en, _ in expected]),
+        (export.chinese_srt_path, [zh for _, _, _, zh in expected]),
+        (export.bilingual_srt_path, [f"{zh}\n{en}" for _, _, en, zh in expected]),
+    ):
+        cues = codec.decode(Path(path).read_bytes())
+        assert [cue.text for cue in cues] == expected_text
+        assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(start, end) for start, end, _, _ in expected]
 
 
-def test_unresolved_draft_can_be_replayed_after_publication_failure_without_reset(tmp_path,monkeypatch):
-    handler,command,provider,workspace=setup(tmp_path,"unresolved",count=1)
-    store=handler.workflow.artifacts
-    original=store.publish_json_bundle
-    monkeypatch.setattr(store,"publish_json_bundle",lambda *args,**kwargs:(_ for _ in ()).throw(OSError("injected")))
-    assert handler.handle(command).error_category=="publication_failed"
-    assert len(provider.calls)==3
-    monkeypatch.setattr(store,"publish_json_bundle",original)
-    result=handler.handle(command)
-    assert result.status=="succeeded" and result.provider_calls==0 and len(provider.calls)==3
-    report=json.loads((workspace/"bilingual_postprocessing_report.json").read_bytes())
-    assert report["editorial_generation"]=="partial_unresolved" and report["batches"][0]["retained_initial_draft"]
+def test_text_only_window_rejects_judge_boundary_request_without_retry(tmp_path):
+    judge = {
+        "decision": "adjust_boundary", "target_chunk_ids": ["k1"],
+        "guidance": "Try a new cut.", "reason": "A signal needs review.",
+    }
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, (("COVID-19.", 0, 1200, 1, 1),), {"k1": "新冠。"}, judge,
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == 1
+    call, = provider.calls
+    request = call.request.to_dict()
+    assert request["task"] == JUDGE and request["permissions"] == ["revise_text"]
+    assert "words" not in request
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    window, = report["windows"]
+    assert window["triggers"] == ["T6"]
+    assert window["judge_attempt_count"] == 1 and window["refiner_attempt_count"] == 0
+    assert window["judge_decision"] is None and window["errors"] == ["unauthorized Judge decision"]
+    assert window["retained_initial_draft"] is True and report["editorial_generation"] == "partial_unresolved"
+    assert_initial_cues_preserved(workspace, read_json(workspace, "final_bilingual_draft.json"))
+
+
+def boundary_response(*ranges):
+    return {
+        "status": "proposed",
+        "cues": [
+            {"first_word_id": first, "last_word_id": last, "translated_text": "修订稿"}
+            for first, last in ranges
+        ],
+        "omitted_word_ranges": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("words", "ranges", "error"),
+    [
+        pytest.param(
+            tuple(
+                (word, index * 600, index * 600 + 500, 1, 1 if index < 5 else 2)
+                for index, word in enumerate(
+                    "We considered several plausible alternatives before reaching our investment decision.".split()
+                )
+            ),
+            (("w1", "w10"),),
+            "boundary change worsens English length above 84",
+            id="english-length",
+        ),
+        pytest.param(
+            (("Investors", 0, 3500, 1, 1), ("wait.", 3601, 7100, 1, 2)),
+            (("w1", "w2"),),
+            "boundary change worsens base duration above 7000",
+            id="base-duration",
+        ),
+        pytest.param(
+            (("We", 0, 400, 1, 1), ("can", 400, 1200, 1, 1), ("wait.", 1250, 2450, 1, 2)),
+            (("w1", "w1"), ("w2", "w3")),
+            "boundary change worsens short intra-sentence fragments",
+            id="short-fragment",
+        ),
+    ],
+)
+def test_boundary_guardrail_errors_are_retried_then_preserve_the_initial_draft(tmp_path, words, ranges, error):
+    judge = {
+        "decision": "adjust_boundary", "target_chunk_ids": ["k1", "k2"],
+        "guidance": "Use a natural cut.", "reason": "The Chinese exceeds the capacity.",
+    }
+    plan = boundary_response(*ranges)
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, words, {"k1": "长" * 33, "k2": "等待。"}, judge, plan, plan, plan,
+    )
+
+    assert_rejected_refinements(handler, command, provider, workspace, "adjust_boundary", error)
+
+
+def test_text_only_refinement_cannot_change_source_word_ids(tmp_path):
+    judge = {
+        "decision": "revise_text", "target_chunk_ids": ["k1"],
+        "guidance": "Review the explicit numeric signal.", "reason": "Check the source name.",
+    }
+    revision = {
+        "status": "proposed",
+        "revisions": [{"chunk_id": "k1", "translated_text": "新冠。", "word_ids": ["w2"]}],
+    }
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, (("COVID-19.", 0, 1200, 1, 1),), {"k1": "新冠。"}, judge, revision, revision, revision,
+    )
+
+    assert_rejected_refinements(handler, command, provider, workspace, "revise_text", "invalid text revision fields")
+
+
+def assert_rejected_refinements(handler, command, provider, workspace, mode, error):
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == 4
+    requests = [call.request.to_dict() for call in provider.calls]
+    assert [request["task"] for request in requests] == [JUDGE, REFINER, REFINER, REFINER]
+    assert [request["mode"] for request in requests[1:]] == [mode] * 3
+    assert [request["previous_errors"] for request in requests[1:]] == [[], [error], [error, error]]
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    window, = report["windows"]
+    assert window["judge_attempt_count"] == 1 and window["refiner_attempt_count"] == 3
+    assert window["request_count"] == 4 and window["errors"] == [error] * 3
+    assert window["retained_initial_draft"] is True
+    assert report["editorial_generation"] == "partial_unresolved" and report["semantic_review"] == "not_run"
+    assert_initial_cues_preserved(workspace, read_json(workspace, "final_bilingual_draft.json"))
+
+
+def test_legal_boundary_revision_rebuilds_english_and_timing_from_source_words(tmp_path):
+    words = (("Keep", 0, 650, 1, 1), ("going.", 750, 2350, 1, 2))
+    judge = {
+        "decision": "adjust_boundary", "target_chunk_ids": ["k1", "k2"],
+        "guidance": "Join the phrase.", "reason": "The original sentence starts with a short fragment.",
+    }
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, words, {"k1": "继续", "k2": "走。"}, judge, boundary_response(("w1", "w2")),
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == 2 and outcome.cue_count == 1
+    judge_request, refiner_request = [call.request.to_dict() for call in provider.calls]
+    assert [cue["chunk_id"] for cue in judge_request["cues"]] == ["k1", "k2"]
+    assert [cue["chunk_id"] for cue in refiner_request["cues"]] == ["k1", "k2"]
+    assert refiner_request["mode"] == "adjust_boundary"
+    draft = read_json(workspace, "final_bilingual_draft.json")
+    cue, = draft["cues"]
+    assert cue["word_ids"] == ["w1", "w2"] and cue["initial_chunk_ids"] == ["k1", "k2"]
+    assert (cue["english_text"], cue["chinese_text"]) == ("Keep going.", "修订稿")
+    assert (cue["start_ms"], cue["base_end_ms"], cue["final_end_ms"]) == (0, 2350, 2350)
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    window, = report["windows"]
+    assert window["triggers"] == ["T3"] and window["retained_initial_draft"] is False
+    assert report["editorial_generation"] == "completed"
+
+
+def test_single_chunk_t3_target_recuts_source_sentence_and_exports_all_srts(tmp_path):
+    words = (
+        ("We", 0, 500, 1, 1), ("can", 600, 1100, 1, 2), ("wait", 1200, 2300, 1, 2),
+        ("until", 2400, 2800, 1, 3), ("tomorrow.", 2900, 3700, 1, 3),
+    )
+    judge = {
+        "decision": "adjust_boundary", "target_chunk_ids": ["k1"],
+        "guidance": "Move 'can' into the first cue.", "reason": "The sentence starts with a short fragment.",
+    }
+    recut = {
+        "status": "proposed",
+        "cues": [
+            {"first_word_id": "w1", "last_word_id": "w2", "translated_text": "我们可以"},
+            {"first_word_id": "w3", "last_word_id": "w3", "translated_text": "等"},
+            {"first_word_id": "w4", "last_word_id": "w5", "translated_text": "到明天。"},
+        ],
+        "omitted_word_ranges": [],
+    }
+    handler, command, provider, workspace = prepare_review(
+        tmp_path, words, {"k1": "我们", "k2": "可以等", "k3": "到明天。"}, judge, recut,
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded" and outcome.provider_calls == 2
+    judge_request, refiner_request = [call.request.to_dict() for call in provider.calls]
+    assert judge_request["triggers"] == [
+        {"code": "T3", "chunk_id": "k1", "base_duration_ms": 500, "split_sentence_ids": ["s1"]},
+    ]
+    assert refiner_request["judge_decision"]["target_chunk_ids"] == ["k1"]
+    assert refiner_request["boundary_chunk_ids"] == ["k1", "k2", "k3"]
+    report = read_json(workspace, "bilingual_postprocessing_report.json")
+    window, = report["windows"]
+    assert window["refiner_attempt_count"] == 1
+    assert window["retained_initial_draft"] is False and window["errors"] == []
+
+    draft = read_json(workspace, "final_bilingual_draft.json")
+    alignment = read_json(workspace, "source_alignment.json")
+    assert [wid for cue in draft["cues"] for wid in cue["word_ids"]] == [word["id"] for word in alignment["words"]]
+    assert [cue["word_ids"] for cue in draft["cues"]] == [["w1", "w2"], ["w3"], ["w4", "w5"]]
+    assert [cue["initial_chunk_ids"] for cue in draft["cues"]] == [["k1", "k2"], ["k2"], ["k3"]]
+    assert draft["omitted_cues"] == []
+    expected = [(0, 1100, "We can", "我们可以"), (1200, 2300, "wait", "等"), (2400, 3700, "until tomorrow.", "到明天。")]
+    assert [(cue["start_ms"], cue["final_end_ms"], cue["english_text"], cue["chinese_text"])
+            for cue in draft["cues"]] == expected
+
+    codec = Pysubs2SrtCodec()
+    exporter = build_srt_processing_handler(output_root=handler.workflow.output_root, codec=codec, clock=Clock())
+    export = exporter.handle(SrtProcessingCommand(command.asset_id, outcome.manifest_path))
+
+    assert export.status == "succeeded" and export.cue_count == 3
+    for path, expected_text in (
+        (export.english_srt_path, [en for _, _, en, _ in expected]),
+        (export.chinese_srt_path, [zh for _, _, _, zh in expected]),
+        (export.bilingual_srt_path, [f"{zh}\n{en}" for _, _, en, zh in expected]),
+    ):
+        cues = codec.decode(Path(path).read_bytes())
+        assert [cue.text for cue in cues] == expected_text
+        assert [(cue.start_ms, cue.end_ms) for cue in cues] == [(start, end) for start, end, _, _ in expected]
