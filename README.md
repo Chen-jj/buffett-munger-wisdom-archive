@@ -2,7 +2,7 @@
 
 Local media pipeline for collecting Buffett and Munger archive videos, generating bilingual subtitles, and rendering review videos.
 
-See [project progress](PROGRESS.md) for open quality findings and next steps, or [documentation](docs/README.md) for decisions and implementation records.
+See [project progress](PROGRESS.md) for open quality findings and next steps.
 
 ## Quick Start
 

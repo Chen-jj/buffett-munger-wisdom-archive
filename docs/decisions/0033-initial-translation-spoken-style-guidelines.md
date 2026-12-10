@@ -9,7 +9,7 @@
 - 忠实于当前块语义，不跨屏提前/滞后数字、否定范围、条件或结论；
 - 保留口语停顿、强调与真实自我修正，不把口误重起写成额外断言或重复主谓，不把口语写成书面文章。
 
-但在 [NB-10 逐 cue 反馈](../../docs/archive/tasks/NB-10-cue-feedback-diagnosis.md)、[NB-12 审读](../../docs/archive/tasks/NB-12-chunking-quality-iteration.md) 以及 CNBC 2020 两场全量产物（`output/cnbc-2020-coco-full-20261117/`）中，暴露出多类**只在中文表达层发生、不涉及增删英文块或改分块边界**的口语处理歧义。由于初译提示词对这些场景只给了原则性说法、缺乏统一操作口径，导致同类口语在不同块里前后不一，甚至在旧版后处理中被反复来回改写：
+但在 [NB-10 逐 cue 反馈](../archive/decisions/0011-contextual-chunk-translation.md#逐-cue-归因)、[NB-12 审读](../../PROGRESS.md#待复核) 以及 CNBC 2020 两场全量产物（`output/cnbc-2020-coco-full-20261117/`）中，暴露出多类**只在中文表达层发生、不涉及增删英文块或改分块边界**的口语处理歧义。由于初译提示词对这些场景只给了原则性说法、缺乏统一操作口径，导致同类口语在不同块里前后不一，甚至在旧版后处理中被反复来回改写：
 
 1. **纯填充词 / 犹豫音（`uh...`、`um`、`well`、`you know`、`the uh...`）**：是否逐字译成「呃……」「那个，呃……」，还是在不改变原意的前提下自然弱化/省略（仅限中文行，不删英文块）？
    - 现存样例：`cnbc_2020_part1 c8`（`Charlie 96 is in fine shape. the uh...`）在初译与旧后处理中分别产出「……呃……」「……那个，呃……」；`c1`（`Well, it's 345 in Omaha`）初译省略 `Well,`，旧后处理又补回「好，」。
@@ -70,7 +70,7 @@
   - `src/translation/AGENTS.md`（实施后同步口径）。
 - **明确不改动**：
   - 不修改 `transcription` 源词/词时间、不修改 `source_chunking` 分块算法与边界、不增删英文块；
-  - 不在初译中引入整条 cue 省略（整条省略归后处理，见 [PROGRESS.md TODO](../../PROGRESS.md#L60-L68)）；
+  - 不在初译中引入整条 cue 省略（整条省略归后处理，见 [ADR-0034](../archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md)）；
   - 不新增运行时自动语义评分或发布门禁。
 
 ## 复现与验收标准（草案，待讨论定稿后冻结具体样例清单）
