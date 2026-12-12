@@ -12,11 +12,12 @@
 
 - 全片 v6 初译待另行授权。 [ADR-0033](docs/archive/decisions/0033-initial-translation-spoken-style-guidelines.md)
 - P2「精致校对」仍待启用方案。全量审校和局部审校的产物身份需隔离。 [ADR-0034](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md)
-- 发布前只读质检模块与编排预检门禁已定案待实施（新建 `src/quality_inspection/`、复用 `subtitle_rendering` 切片接口、接入 `orchestration` 的 `srt_export -> quality_inspection -> subtitle_rendering` 两段式断点与 R1–R7 硬红线门禁，输出含可视化分布、同视频历史对比及 ≤13 段音画切片的本地 `qc_report.html`）。 [ADR-0036](docs/decisions/0036-tiered-qc-and-holdout-acceptance.md)
-- 轻量 CLI 薄壳（`src/cli/` 的 `prepare` / `render` / `verify` 两段式交接、`--dry-run` 预演、最小 `pyproject.toml` 与只读身份反查，依赖 ADR-0036）已定案待实施。 [ADR-0037](docs/decisions/0037-thin-cli-for-qc-and-render-handoff.md)
+- ADR-0036 与 ADR-0037 的受控真片端到端验收待另行授权，包括预览切片生成、浏览器音画复核、全片烧录、连播观看及原声核听。 [ADR-0036](docs/archive/decisions/0036-tiered-qc-and-holdout-acceptance.md) · [ADR-0037](docs/archive/decisions/0037-thin-cli-for-qc-and-render-handoff.md)
 - **V2 TODO**：面向任意领域视频的下一代语义断句（LLM/轻量模型边界亲和度 + 确定性 DP 全局求解），待 V1 闭环及跨语料留出集建立后评估启动。 [V2 TODO](docs/todos/v2-todo.md)
 
 ## 最近验证
+
+- **ADR-0036（`eeecad7`）与 ADR-0037（`25aca60`）已归档。** 只读质检、硬红线拦截、成片后 R7 刷新及 `prepare`／`render`／`verify` 两段式交接通过离线验收。离线 editable 安装和两种 CLI 帮助入口通过，仓库根非 live 测试 3,962 通过、1 跳过、6 排除，架构边界测试 33 通过。受控真片端到端验收及音画复核尚未执行，待另行授权。 [ADR-0036](docs/archive/decisions/0036-tiered-qc-and-holdout-acceptance.md) · [ADR-0037](docs/archive/decisions/0037-thin-cli-for-qc-and-render-handoff.md)
 
 - **ADR-0035 已归档（`0264a2b`）**：生产链路已原位启用双语烧录 v2。仓库根非 live 测试 3,499 通过、1 跳过、6 排除。受控实测覆盖字体自动下载与精确命中、2024 高清色彩范围转换及红标零碰撞、1994 亮白桌布及 AAC 无损拷贝、360p 升 720p、原生 4:3 和旧工件冲突零写入。已视觉复核 7 张实片抽帧，全片连播与原声核听未执行。 [ADR-0035](docs/archive/decisions/0035-subtitle-rendering-profile-v2-and-preview.md) · [验收回执](output/adr0035-impl-acceptance-20261212/acceptance_receipt.json) · [2024 4行抽帧](output/adr0035-impl-acceptance-20261212/frames/2024_hd_cue1_4line_whiteblazer.png) · [1994 亮底抽帧](output/adr0035-impl-acceptance-20261212/frames/1994_bright_cue1_tablecloth.png) · [360p升720p抽帧](output/adr0035-impl-acceptance-20261212/frames/2024_360p_upscale_cue1_720p_upscaled.png) · [4:3窄幅抽帧](output/adr0035-impl-acceptance-20261212/frames/2024_4x3_narrow_cue1_4x3_adapted.png)
 
