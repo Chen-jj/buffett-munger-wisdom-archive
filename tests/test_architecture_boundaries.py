@@ -8,6 +8,7 @@ import pytest
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 COMPOSITION = Path("orchestration/infrastructure/composition.py")
+CLI_ENTRYPOINT = Path("cli/interfaces/cli.py")
 SHARED_LAYERS = {
     "archive_core": {"domain", "application", "interfaces"},
     "infrastructure": {"infrastructure", "interfaces"},
@@ -54,6 +55,8 @@ def allows_import(path, target, packages):
         if package == "infrastructure" and source_layer in OUTER_LAYERS:
             return target_layer == "interfaces"
         return target_layer in SHARED_LAYERS[package]
+    if path == CLI_ENTRYPOINT and package == "orchestration":
+        return target_layer == "interfaces"
     return path == COMPOSITION and target_layer == "interfaces"
 
 
@@ -83,10 +86,33 @@ def test_production_imports_respect_architecture_boundaries():
         (COMPOSITION, "from translation.interfaces import build_translation_handler", True),
         (COMPOSITION, "from translation.interfaces import _private_handler", False),
         (COMPOSITION, "from translation.infrastructure import composition", False),
+        (CLI_ENTRYPOINT, "import orchestration.interfaces", True),
+        (CLI_ENTRYPOINT, "from orchestration import interfaces as orchestration_interfaces", True),
+        (CLI_ENTRYPOINT, "import orchestration.interfaces._private", False),
+        (CLI_ENTRYPOINT, "from orchestration.interfaces import *", False),
+        (CLI_ENTRYPOINT, "import orchestration.domain", False),
+        (CLI_ENTRYPOINT, "import orchestration.application", False),
+        (CLI_ENTRYPOINT, "import orchestration.infrastructure", False),
+        (CLI_ENTRYPOINT, "import acquisition.interfaces", False),
+        (CLI_ENTRYPOINT, "import media_download.interfaces", False),
+        (CLI_ENTRYPOINT, "import transcription.interfaces", False),
+        (CLI_ENTRYPOINT, "import srt_processing.interfaces", False),
+        (CLI_ENTRYPOINT, "import translation.interfaces", False),
+        (CLI_ENTRYPOINT, "import subtitle_rendering.interfaces", False),
+        (CLI_ENTRYPOINT, "import quality_inspection.interfaces", False),
+        ("cli/interfaces/formatting.py", "import orchestration.interfaces", False),
+        ("cli/interfaces/formatting.py", "import quality_inspection.interfaces", False),
+        ("cli/__main__.py", "import orchestration.interfaces", False),
+        ("cli/application/workflow.py", "import orchestration.interfaces", False),
+        ("quality_inspection/domain/redlines.py", "import subtitle_rendering.interfaces", False),
+        (COMPOSITION, "import quality_inspection.interfaces", True),
     ],
 )
 def test_static_import_forms_enforce_the_boundary(path, source, expected):
-    packages = {"archive_core", "infrastructure", "orchestration", "srt_processing", "translation"}
+    packages = {
+        "acquisition", "archive_core", "cli", "infrastructure", "media_download", "orchestration",
+        "quality_inspection", "srt_processing", "subtitle_rendering", "transcription", "translation",
+    }
     path = Path(path)
     [(_, target)] = imported_paths(path, source)
     assert allows_import(path, target, packages) is expected
