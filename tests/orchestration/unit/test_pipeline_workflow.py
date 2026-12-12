@@ -119,6 +119,17 @@ def test_full_reuse_has_zero_content_calls_and_output_writes():
     assert all(item["counts"] == {"content_calls": 0, "writes": 0} for item in second["stages"])
 
 
+def test_partial_pipeline_executes_only_the_requested_translation_stages():
+    workflow, stages, _, _ = service()
+    cmd = command(start_stage="translation", target_stage="bilingual_postprocessing",
+                  allowed_actions=("translation", "bilingual_postprocessing"), max_stage_executions=2)
+    result = workflow.run_asset(cmd)
+    assert result["status"] == "succeeded"
+    assert [stage["stage"] for stage in result["stages"]] == ["translation", "bilingual_postprocessing"]
+    assert {name for name, stage in stages.items() if stage.calls} == {"translation", "bilingual_postprocessing"}
+    assert result["input_identity"]["start_stage"] == "translation"
+
+
 def test_stale_plan_is_rejected_after_lock_revalidation():
     workflow, stages, store, lock = service()
     cmd = command(allowed_actions=STAGES, max_stage_executions=len(STAGES))

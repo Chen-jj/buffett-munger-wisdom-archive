@@ -35,8 +35,9 @@ _PARTIAL_OUTPUTS = {"acquisition": ("meta.json", "media_ref.json"), "media_downl
 
 
 class ProductionStage:
-    def __init__(self, name, *, runtime=None):
+    def __init__(self, name, *, runtime=None, translation_config_path=None):
         self.name, self.runtime = name, runtime
+        self.translation_config_path = translation_config_path
 
     def _workspace(self, command):
         asset = command.source_asset_id if self.name in {"acquisition", "media_download"} else command.asset_id
@@ -78,9 +79,9 @@ class ProductionStage:
         if self.name == "source_chunking":
             return build_source_chunking_handler(output_root=root, model_bundle_path=command.model_bundle_path)
         if self.name == "translation":
-            return build_translation_handler(output_root=root)
+            return build_translation_handler(output_root=root, config_path=self.translation_config_path)
         if self.name == "bilingual_postprocessing":
-            return build_bilingual_postprocessing_handler(output_root=root)
+            return build_bilingual_postprocessing_handler(output_root=root, config_path=self.translation_config_path)
         if self.name == "srt_export":
             return build_srt_processing_handler(output_root=root)
         return build_subtitle_rendering_handler(output_root=root, process_runner=process_runner or run_process)
@@ -196,6 +197,7 @@ def _stage_snapshot(workspace):
             and path.name != ".pipeline.lock"}
 
 
-def build_pipeline_handler(*, runtime=None):
-    return PipelineService(stages={name: ProductionStage(name, runtime=runtime) for name in STAGES},
+def build_pipeline_handler(*, runtime=None, translation_config_path=None):
+    return PipelineService(stages={name: ProductionStage(name, runtime=runtime,
+                                                         translation_config_path=translation_config_path) for name in STAGES},
                            store=LocalRunStore(), lock=LocalAssetLock())

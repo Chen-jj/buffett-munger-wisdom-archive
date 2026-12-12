@@ -38,6 +38,7 @@ class PipelineCommand:
     resume_run_id: str | None = None
     model_bundle_path: str | None = None
     download_height: int | None = None
+    start_stage: str | None = None
 
     def __post_init__(self):
         if not isinstance(self.asset_id, AssetId) or not isinstance(self.source_asset_id, AssetId):
@@ -51,22 +52,31 @@ class PipelineCommand:
             raise ValueError("download height must be an explicit positive integer")
         if self.target_stage not in STAGES or not set(self.allowed_actions) <= set(STAGES):
             raise ValueError("unknown pipeline stage or action")
+        if self.start_stage is not None and (
+            self.start_stage != "translation" or STAGES.index(self.target_stage) < STAGES.index("translation")
+        ):
+            raise ValueError("a partial pipeline can only start at translation with existing source evidence")
         if isinstance(self.max_stage_executions, bool) or not isinstance(self.max_stage_executions, int) or self.max_stage_executions < 0:
             raise ValueError("stage execution budget must be a nonnegative integer")
         if not self.locator.strip() or not self.output_root.strip():
             raise ValueError("pipeline requires source locator and output root")
 
     def to_dict(self):
-        return {"asset_id": self.asset_id.value, "source_asset_id": self.source_asset_id.value,
+        data = {"asset_id": self.asset_id.value, "source_asset_id": self.source_asset_id.value,
                 "locator": self.locator, "output_root": self.output_root, "selection": {
                     "start_ms": self.selection.start_ms, "end_ms": self.selection.end_ms,
                     "chapter_numbers": list(self.selection.chapter_numbers)} if self.selection else None, "target_stage": self.target_stage,
                 "allowed_actions": list(self.allowed_actions), "max_stage_executions": self.max_stage_executions,
                 "resume_run_id": self.resume_run_id, "model_bundle_path": self.model_bundle_path, "download_height": self.download_height}
+        if self.start_stage is not None:
+            data["start_stage"] = self.start_stage
+        return data
 
     def input_identity(self):
         fields = self.to_dict()
-        return {key: fields[key] for key in ("asset_id", "source_asset_id", "locator", "output_root", "selection", "model_bundle_path", "download_height")}
+        keys = ("asset_id", "source_asset_id", "locator", "output_root", "selection",
+                "model_bundle_path", "download_height", "start_stage")
+        return {key: fields[key] for key in keys if key in fields}
 
 
 @dataclass(frozen=True)

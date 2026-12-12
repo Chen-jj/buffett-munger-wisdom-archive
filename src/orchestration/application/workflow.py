@@ -30,7 +30,8 @@ class PipelineService:
         plans = []
         blocked = False
         execution_count = 0
-        for name in STAGES[:STAGES.index(command.target_stage) + 1]:
+        first = STAGES.index(command.start_stage) if command.start_stage is not None else 0
+        for name in STAGES[first:STAGES.index(command.target_stage) + 1]:
             if name == "media_derivation" and command.selection is None:
                 continue
             inspection = self.stages[name].inspect(command)

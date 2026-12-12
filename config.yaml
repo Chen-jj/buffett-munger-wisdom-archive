@@ -12,6 +12,20 @@ translation:
     reasoning_effort: "high"
     max_output_tokens: 128000
     timeout_seconds: 1800
+  # To opt in, set provider to "gemini-api-cli", uncomment this block,
+  # and supply GEMINI_API_KEY in the environment.
+  # gemini_cli:
+  #   executable: "gemini-api"
+  #   model: "gemini-4-hydrogen"
+  #   timeout_seconds: 1800
+
+  # To use the Gemini desktop client, set provider to "gemini-doorbell",
+  # uncomment this block and match the model and thinking level in the app.
+  # gemini_doorbell:
+  #   executable: "gemini-doorbell"
+  #   model: "hydrogen"
+  #   thinking: "medium"
+  #   timeout_seconds: 120
 
 # yt-dlp 视频下载选项
 download:

@@ -1,6 +1,6 @@
 # 当前交接
 
-最近核对 **2026-12-10（Asia/Shanghai）**。
+最近核对 **2026-12-12（Asia/Shanghai）**。
 
 ## 待复核
 
@@ -18,6 +18,10 @@
 
 ## 最近验证
 
+- **Gemini Doorbell 真实编排验收通过。** 新增显式 provider `gemini-doorbell`。正式 npm 包 0.1.3 通过本机 Gemini Hydrogen（medium）处理 CNBC 2020 Part 2 的两句既有问答（`03:59.543–04:04.225`）。编排从已冻结分块进入翻译，初译、Judge、Refiner 各调用一次，拆分 106 字符问句得到三条双语字幕。同进程及新进程复用均为零新增模型调用、零正式工件写入。保留五条字幕阅读诊断。仓库根非 live 测试 3,414 通过、1 跳过、6 排除。 [编排回执](output/gemini-doorbell-acceptance-20261212-tHMLXCGd/pipeline_receipt.json) · [验收与复用回执](output/gemini-doorbell-acceptance-20261212-tHMLXCGd/acceptance_receipt.json) · [后处理报告](output/gemini-doorbell-acceptance-20261212-tHMLXCGd/cnbc_2020_part2/bilingual_postprocessing_report.json) · [双语稿](output/gemini-doorbell-acceptance-20261212-tHMLXCGd/cnbc_2020_part2/final_bilingual_draft.json)
+- **Gemini API CLI 真实技术验收通过。** 官方 `gemini-api` 0.7.0，`gemini-api-cli` 显式选用 `gemini-4-hydrogen`。通过本机 `agy` 既有代理的 IPv4 地址复用 CNBC 2020 Part 2 既有问答 s39–s40（`03:59.543–04:04.225`），合并原 `k64`、`k65` 构成 106 字符的 T1 验收块。真实调用为 1 次初译、1 次 Judge、1 次 Refiner。Refiner 拆分问句，得到 3 条双语字幕，无回退。同进程及新进程复用核实零新增模型调用、零正式工件写入。保留 6 条字幕阅读诊断。代理配置和 AI Studio key 由本机提供。 [验收回执](output/gemini-cli-acceptance-20261211-short-VNpLQMt0/acceptance_receipt.json) · [双语稿](output/gemini-cli-acceptance-20261211-short-VNpLQMt0/cnbc_2020_part2/final_bilingual_draft.json)
+- Gemini 前两次验收分别遇到 `503` 和地区拒绝，原尝试账本已保留。 [首轮未完成报告](output/gemini-cli-acceptance-20261211-17OmAVtX/partial_acceptance_receipt.json) · [第二轮调用记录](output/gemini-cli-acceptance-20261211-followup-dUVGJjhg/provider_calls.jsonl)
+- Gemini 初译、Judge 和 Refiner 的结构化请求均通过官方 CLI 离线预演，现有初译和后处理入口通过本地模拟 HTTP 走通。仓库根非 live 测试 3,409 通过、1 跳过、6 排除。 [离线预演](output/gemini-cli-acceptance-20261211-17OmAVtX/cli_dry_run_receipt.json)
 - **ADR-0033 已归档（`6ff22fb`）**：`PROMPT_VERSION` 升至 `translation.contextual-chunks.zh-hans.v6`，`translation_glossary_v1.json` 收敛至 15 条高信噪比词条（`Standard Poor's` 译为 `标普`），条件式局部后处理的 Judge / Refiner 提示词已同步对齐 v6 风格，并记录“初译改风格须同步对齐后处理提示词”的跨阶段约束。 [ADR-0033](docs/archive/decisions/0033-initial-translation-spoken-style-guidelines.md)
 - 受控纯初译 v5 vs v6 对照（CNBC 2020 v15 代表片段、未见对照片段及红线探针共 11 批 376 块）与弱模型无术语表筛词（100 候选词）均通过；离线测试 `354` 条翻译测试通过、完整非 live 套件 `3,401` 通过、`1` 跳过、`6` 排除，且已确认 v5 清单与旧术语表在 `overwrite=False` 时触发 `artifact_conflict`。
 - 13 份归档专题的证据可在仓库内直接查阅。链接检查通过，完整离线套件 3,393 通过、1 跳过、6 排除。
