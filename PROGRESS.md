@@ -12,7 +12,8 @@
 
 - 全片 v6 初译待另行授权。 [ADR-0033](docs/archive/decisions/0033-initial-translation-spoken-style-guidelines.md)
 - P2「精致校对」仍待启用方案。全量审校和局部审校的产物身份需隔离。 [ADR-0034](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md)
-- 分层质量验收体系（三层 QC、分布指标、跨语料黄金留出集及渲染静态抽帧视觉护栏）处于讨论中。 [ADR-0036](docs/decisions/0036-tiered-qc-and-holdout-acceptance.md)
+- 发布前只读质检模块与编排预检门禁已定案待实施（新建 `src/quality_inspection/`、复用 `subtitle_rendering` 切片接口、接入 `orchestration` 的 `srt_export -> quality_inspection -> subtitle_rendering` 两段式断点与 R1–R7 硬红线门禁，输出含可视化分布、同视频历史对比及 ≤13 段音画切片的本地 `qc_report.html`）。 [ADR-0036](docs/decisions/0036-tiered-qc-and-holdout-acceptance.md)
+- 轻量 CLI 薄壳（`src/cli/` 的 `prepare` / `render` / `verify` 两段式交接、`--dry-run` 预演、最小 `pyproject.toml` 与只读身份反查，依赖 ADR-0036）已定案待实施。 [ADR-0037](docs/decisions/0037-thin-cli-for-qc-and-render-handoff.md)
 - **V2 TODO**：面向任意领域视频的下一代语义断句（LLM/轻量模型边界亲和度 + 确定性 DP 全局求解），待 V1 闭环及跨语料留出集建立后评估启动。 [V2 TODO](docs/todos/v2-todo.md)
 
 ## 最近验证
