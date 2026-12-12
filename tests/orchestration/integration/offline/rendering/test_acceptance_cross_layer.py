@@ -177,11 +177,11 @@ def test_resigned_plan_ass_report_manifest_still_need_deterministic_domain_recom
     cue = saved.cues[0]
     if damage == "valid_losing_break":
         text = source.cues[0].english_text
-        english = tuple(case.font.measure(line, 20, 2, 1) for line in (text[:3], text[3:]))
+        english = tuple(case.font.measure(line, 36, 2.0, 2.2) for line in (text[:3], text[3:]))
         width = max(line.width for line in (*cue.chinese_lines, *english))
-        height = sum(line.height for line in (*cue.chinese_lines, *english))
+        height = sum(line.height for line in (*cue.chinese_lines, *english)) + saved.scaled_style.zh_en_gap
         cue = replace(cue, english_break_offsets=(3,), english_lines=english,
-                      expected_bounds=RenderBoundsDTO((640 - width) / 2, 318 - height, (640 + width) / 2, 318))
+                      expected_bounds=RenderBoundsDTO((1920 - width) / 2, 956 - height, (1920 + width) / 2, 956))
     elif damage == "safe_false_metrics":
         cue = replace(cue, english_lines=(replace(cue.english_lines[0], width=cue.english_lines[0].width + 1),))
     else:
@@ -240,7 +240,7 @@ def test_report_and_manifest_resigning_cannot_hide_invalid_pixel_or_summary_cros
 
 
 @pytest.mark.parametrize("change", [lambda raw: raw.replace(b"WrapStyle: 2", b"WrapStyle: 0"),
-    lambda raw: raw.replace(b"\\fs20", b"\\fs19"), lambda raw: raw.replace(b"c1,", b"speaker,"),
+    lambda raw: raw.replace(b"Style: EN", b"Style: XX"), lambda raw: raw.replace(b"c1,", b"speaker,"),
     lambda raw: raw.replace(b"We agree.", br"{\pos(1,2)}We agree."), lambda raw: raw + b"; extra\n"])
 def test_resigned_ass_must_still_be_canonical_and_source_preserving(tmp_path, change):
     case = LocalCase(tmp_path)
@@ -299,4 +299,18 @@ def test_invalid_upstream_is_not_reclassified_as_conflict_and_preserves_old_succ
     case.put("source_alignment.json", b"corrupt source")
     before, writes = snapshot(tmp_path), case.store.writes
     assert_failure(case.run(), "input_invalid")
+    assert snapshot(tmp_path) == before and case.store.writes == writes
+
+
+def test_legacy_v1_manifest_on_disk_conflicts_without_writes(tmp_path):
+    case = LocalCase(tmp_path)
+    assert case.run().status == "succeeded"
+    manifest = case.read(OUTPUT_NAMES["manifest"])
+    manifest["profile"]["name"] = "bilingual-burnin.hiragino-640x360.v1"
+    manifest["profile"]["version"] = "v1"
+    manifest["input_media"]["video"]["width"] = 640
+    manifest["input_media"]["video"]["height"] = 360
+    case.put(OUTPUT_NAMES["manifest"], manifest)
+    before, writes = snapshot(tmp_path), case.store.writes
+    assert_failure(case.run(overwrite=False), "artifact_conflict")
     assert snapshot(tmp_path) == before and case.store.writes == writes

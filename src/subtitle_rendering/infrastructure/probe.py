@@ -222,7 +222,8 @@ def _preserved_tags(source: tuple[RenderTagDTO, ...], output: tuple[RenderTagDTO
     return all(item.key in _MUX_TAGS or present.get(item.key) == item.value for item in source)
 
 
-def validate_rendered_media(source: RenderMediaDTO, output: RenderMediaDTO, last_cue_end_ms: int) -> None:
+def validate_rendered_media(source: RenderMediaDTO, output: RenderMediaDTO, last_cue_end_ms: int,
+                            *, expected_dimensions: tuple[int, int] | None = None) -> None:
     """Validate staged MP4 independently of an FFmpeg exit status."""
     video, rendered = source.video, output.video
     frame_us = Fraction(1_000_000 * video.fps_denominator, video.fps_numerator)
@@ -232,8 +233,20 @@ def validate_rendered_media(source: RenderMediaDTO, output: RenderMediaDTO, last
         raise MediaProbeError("unexpected rendered stream mapping")
     if rendered.codec_name != "h264" or rendered.pixel_format != "yuv420p":
         raise MediaProbeError("rendered codec or pixel format differs from profile")
-    for name in ("width", "height", "sar_numerator", "sar_denominator", "dar_numerator", "dar_denominator",
-                 "rotation_degrees", "fps_numerator", "fps_denominator", "r_fps_numerator", "r_fps_denominator"):
+    if expected_dimensions is None:
+        for name in ("width", "height", "sar_numerator", "sar_denominator", "dar_numerator", "dar_denominator"):
+            if getattr(video, name) != getattr(rendered, name):
+                raise MediaProbeError(f"rendered {name} differs from input")
+    else:
+        if (not isinstance(expected_dimensions, tuple) or len(expected_dimensions) != 2
+                or any(type(value) is not int or value < 1 for value in expected_dimensions)):
+            raise MediaProbeError("expected dimensions must be a pair of positive integers")
+        expected_width, expected_height = expected_dimensions
+        if ((rendered.width, rendered.height) != expected_dimensions
+                or (rendered.sar_numerator, rendered.sar_denominator) != (1, 1)
+                or Fraction(rendered.dar_numerator, rendered.dar_denominator) != Fraction(expected_width, expected_height)):
+            raise MediaProbeError("rendered dimensions or aspect ratio differ from expected")
+    for name in ("rotation_degrees", "fps_numerator", "fps_denominator", "r_fps_numerator", "r_fps_denominator"):
         if getattr(video, name) != getattr(rendered, name):
             raise MediaProbeError(f"rendered {name} differs from input")
     if abs(video.duration_us - rendered.duration_us) > frame_us or abs(video.start_time_us - rendered.start_time_us) > frame_us:

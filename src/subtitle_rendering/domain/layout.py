@@ -12,7 +12,7 @@ from archive_core.interfaces import (
     RenderArtifactEvidenceDTO, RenderBoundsDTO, RenderCueDTO, RenderFontIdentityDTO,
     RenderLineMetricsDTO, RenderMediaDTO, RenderProfileDTO, RenderScaledStyleDTO,
     RenderToolsDTO, FinalCueDTO, FinalBilingualDraftDTO, SubtitleRenderPlanDTO,
-    project_ass_time_ms,
+    project_ass_time_ms, round_half_up_scaled, scale_render_style,
 )
 
 from archive_core.interfaces.rendering import has_forbidden_leading_ellipsis
@@ -43,27 +43,14 @@ _UNIT_RE = re.compile(r"(?:" + _UNIT_NAMES + r"|[十百千万亿兆]+(?:" + _UNI
 _LATIN_UNIT_RE = re.compile(r"[A-Za-zµμΩ]+(?:[/*·^²³0-9°][A-Za-zµμΩ0-9²³]*)*")
 
 
-def round_half_up_scaled(base: int, pixels: int, reference: int) -> int:
-    for value, name, minimum in ((base, "base", 0), (pixels, "pixels", 1), (reference, "reference", 1)):
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{name} must be an integer >= {minimum}")
-    return (2 * base * pixels + reference) // (2 * reference)
-
-
 def scale_profile(profile: RenderProfileDTO, width: int, height: int) -> tuple[RenderScaledStyleDTO, RenderBoundsDTO]:
     if not isinstance(profile, RenderProfileDTO):
         raise ValueError("profile must be a RenderProfileDTO")
-    horizontal = lambda value: round_half_up_scaled(value, width, profile.reference_width)
-    vertical = lambda value: round_half_up_scaled(value, height, profile.reference_height)
     try:
-        style = RenderScaledStyleDTO(
-            width, height, horizontal(profile.horizontal_margin), vertical(profile.vertical_margin),
-            vertical(profile.maximum_subtitle_height), vertical(profile.chinese.font_size),
-            vertical(profile.english.font_size), vertical(profile.outline_width), vertical(profile.shadow),
-        )
-        bottom = height - style.vertical_margin
+        style = scale_render_style(profile, width, height)
+        bottom = style.play_res_y - style.vertical_margin
         safe_area = RenderBoundsDTO(style.horizontal_margin, bottom - style.maximum_subtitle_height,
-                                    width - style.horizontal_margin, bottom)
+                                    style.play_res_x - style.horizontal_margin, bottom)
     except ValueError as error:
         raise LayoutError("The fixed rendering profile has no valid safe area at this resolution.") from error
     return style, safe_area
@@ -157,16 +144,18 @@ def _boundary_penalty(text: str, offsets: tuple[int, ...]) -> int:
 
 
 def choose_visual_layout(
-    text: str, language: str, font_size: int, outline_width: int, shadow: int,
+    text: str, language: str, font_size: int, outline_width: float, shadow: float,
     safe_width: float, measurer: FontMeasurer, segmenter: GraphemeSegmenter,
 ) -> VisualLayout:
     if not isinstance(text, str) or not text.strip():
         raise LayoutError("Visual layout requires non-empty authoritative logical text.")
     if type(safe_width) not in (int, float) or (type(safe_width) is float and not math.isfinite(safe_width)) or safe_width <= 0:
         raise ValueError("safe_width must be a finite positive number")
-    for value, name, minimum in ((font_size, "font_size", 1), (outline_width, "outline_width", 0), (shadow, "shadow", 0)):
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{name} must be an integer >= {minimum}")
+    if type(font_size) is not int or font_size < 1:
+        raise ValueError("font_size must be an integer >= 1")
+    for value, name in ((outline_width, "outline_width"), (shadow, "shadow")):
+        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be a finite non-negative number")
     paths = ((), *((offset,) for offset in candidate_break_offsets(text, language, segmenter)))
     lexical = ()
     if language == "chinese":
@@ -207,11 +196,11 @@ def layout_cue(
         raise ValueError("layout_cue requires typed source cue, scaled style and safe area")
     width = safe_area.right - safe_area.left
     chinese = choose_visual_layout(source_cue.chinese_text, "chinese", scaled_style.chinese_font_size,
-                                   scaled_style.outline_width, scaled_style.shadow, width, measurer, segmenter)
+                                   scaled_style.chinese_outline_width, scaled_style.shadow, width, measurer, segmenter)
     english = choose_visual_layout(source_cue.english_text, "english", scaled_style.english_font_size,
-                                   scaled_style.outline_width, scaled_style.shadow, width, measurer, segmenter)
+                                   scaled_style.english_outline_width, scaled_style.shadow, width, measurer, segmenter)
     metrics = (*chinese.metrics, *english.metrics)
-    block_width, block_height = max(metric.width for metric in metrics), sum(metric.height for metric in metrics)
+    block_width, block_height = max(metric.width for metric in metrics), sum(metric.height for metric in metrics) + scaled_style.zh_en_gap
     if len(metrics) > scaled_style.maximum_total_lines or block_height > safe_area.bottom - safe_area.top:
         raise LayoutError("The selected bilingual visual lines exceed the fixed safe height.")
     left = (scaled_style.play_res_x - block_width) / 2

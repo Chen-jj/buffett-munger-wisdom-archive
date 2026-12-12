@@ -5,9 +5,14 @@ from __future__ import annotations
 from io import BytesIO
 from functools import lru_cache
 import hashlib
+from http.client import HTTPException
+import math
+import os
 from pathlib import Path
 import re
-from typing import Iterable
+import tempfile
+from typing import BinaryIO, Callable, Iterable
+import urllib.request
 
 import fontTools
 from fontTools.ttLib import TTCollection, TTFont, TTLibError
@@ -16,7 +21,7 @@ from PIL import ImageFont, features
 import regex
 import jieba
 
-from archive_core.interfaces import RenderFontIdentityDTO, RenderFontSpecDTO, RenderLineMetricsDTO
+from archive_core.interfaces import RenderFontIdentityDTO, RenderFontSpecDTO, RenderLineMetricsDTO, resolve_font_path
 from subtitle_rendering.domain.layout import UNICODE_CLASSIFICATION_VERSION
 
 
@@ -26,6 +31,52 @@ class FontValidationError(ValueError):
 
 JIEBA_VERSION = "0.42.1"
 JIEBA_DICTIONARY_SHA256 = "7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8"
+DISABLE_FONT_DOWNLOAD_ENV = "SUBTITLE_RENDERING_DISABLE_FONT_DOWNLOAD"
+MAX_FONT_DOWNLOAD_BYTES = 64 * 1024 * 1024
+
+
+def ensure_font_file(spec: RenderFontSpecDTO, *, allow_download: bool = True, base_dir: Path | None = None,
+                     downloader: Callable[[str], bytes | BinaryIO] | None = None, timeout: float = 60.0) -> Path:
+    target = resolve_font_path(spec.path, base_dir=base_dir)
+    if target.is_file():
+        return target
+    if target.exists() or target.is_symlink():
+        raise FontValidationError("The configured font path is not a regular file.")
+    if not allow_download or os.environ.get(DISABLE_FONT_DOWNLOAD_ENV) == "1" or not spec.download_urls:
+        raise FontValidationError("The exact local font is missing and automatic download is disabled.")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise FontValidationError("Failed to download and verify the exact configured font.") from error
+    for url in spec.download_urls:
+        try:
+            with tempfile.TemporaryDirectory(dir=target.parent, prefix=".font-download-") as tmp_dir:
+                tmp_file = Path(tmp_dir) / target.name
+                response = downloader(url) if downloader is not None else urllib.request.urlopen(
+                    urllib.request.Request(url, headers={"User-Agent": "buffett-munger-wisdom-archive/font-fetch"}), timeout=timeout)
+                source = BytesIO(response) if isinstance(response, bytes) else response
+                digest = hashlib.sha256()
+                total_bytes = 0
+                try:
+                    with tmp_file.open("wb") as stream:
+                        while chunk := source.read(1024 * 1024):
+                            total_bytes += len(chunk)
+                            if total_bytes > MAX_FONT_DOWNLOAD_BYTES:
+                                raise ValueError("Font download exceeds the size limit.")
+                            digest.update(chunk)
+                            stream.write(chunk)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                finally:
+                    close = getattr(source, "close", None)
+                    if close is not None:
+                        close()
+                if total_bytes and digest.hexdigest() == spec.sha256:
+                    os.replace(tmp_file, target)
+                    return target
+        except (OSError, HTTPException, ValueError, TypeError):
+            continue
+    raise FontValidationError("Failed to download and verify the exact configured font.")
 
 
 @lru_cache(maxsize=1)
@@ -74,12 +125,14 @@ def _measurement_version() -> str:
 
 
 class ExactFontAdapter:
-    def __init__(self, spec: RenderFontSpecDTO, texts: Iterable[str]) -> None:
+    def __init__(self, spec: RenderFontSpecDTO, texts: Iterable[str], *, allow_download: bool = True,
+                 base_dir: Path | None = None, downloader=None) -> None:
         if not isinstance(spec, RenderFontSpecDTO):
             raise FontValidationError("An exact font specification is required.")
         self._fonts: dict[int, ImageFont.FreeTypeFont] = {}
         try:
-            self._data = Path(spec.path).read_bytes()
+            self.resolved_path = ensure_font_file(spec, allow_download=allow_download, base_dir=base_dir, downloader=downloader)
+            self._data = self.resolved_path.read_bytes()
             if not self._data or hashlib.sha256(self._data).hexdigest() != spec.sha256:
                 raise FontValidationError("The exact font file fingerprint does not match.")
             if self._data[:4] == b"ttcf":
@@ -96,6 +149,10 @@ class ExactFontAdapter:
                 styles = _names(face, 17) or _names(face, 2)
                 if spec.family not in families or spec.style not in styles:
                     raise FontValidationError("The exact font face family or style does not match.")
+                if spec.ass_fontname not in (_names(face, 1) | _names(face, 4) | _names(face, 16)):
+                    raise FontValidationError("The exact font ASS name does not match.")
+                if "OS/2" not in face or face["OS/2"].usWeightClass != spec.weight:
+                    raise FontValidationError("The exact font weight does not match.")
                 postscript_names = _names(face, 6)
                 if len(postscript_names) != 1:
                     raise FontValidationError("The exact font face has no unique PostScript identity.")
@@ -134,9 +191,11 @@ class ExactFontAdapter:
             self._fonts[size] = font
         return self._fonts[size]
 
-    def measure(self, text: str, font_size: int, outline_width: int, shadow: int) -> RenderLineMetricsDTO:
-        for value, minimum in ((font_size, 1), (outline_width, 0), (shadow, 0)):
-            if type(value) is not int or value < minimum:
+    def measure(self, text: str, font_size: int, outline_width: int | float, shadow: int | float) -> RenderLineMetricsDTO:
+        if type(font_size) is not int or font_size < 1:
+            raise FontValidationError("Invalid fixed font measurement parameters.")
+        for value in (outline_width, shadow):
+            if type(value) not in (int, float) or (type(value) is float and not math.isfinite(value)) or value < 0:
                 raise FontValidationError("Invalid fixed font measurement parameters.")
         if not isinstance(text, str) or not text.strip():
             raise FontValidationError("Font measurement requires a non-empty logical line.")
@@ -155,20 +214,23 @@ class ExactFontAdapter:
 _FONT_SELECTION = re.compile(r"fontselect: \((.+), (-?\d+), (-?\d+)\) -> (.+), (-?\d+), ([^\r\n]+)$")
 
 
-def validate_libass_font_selection(stderr: str, identity: RenderFontIdentityDTO) -> None:
+def validate_libass_font_selection(stderr: str, identity: RenderFontIdentityDTO, *, base_dir: Path | None = None) -> None:
     """CoreText's -1 face is accepted only with the independently unique PS mapping."""
     selections = [line for line in stderr.splitlines() if "fontselect:" in line]
     if not selections:
         raise FontValidationError("The actual renderer supplied no exact font selection evidence.")
     if re.search(r"failed to find.*fallback|selecting.*fallback|glyph .* not found", stderr, re.IGNORECASE):
         raise FontValidationError("The actual renderer reported font fallback or a missing glyph.")
+    expected_path = resolve_font_path(identity.spec.path, base_dir=base_dir).resolve()
+    loaded_paths = {Path(path).resolve() for path in re.findall(r"Loading font file '(.+)'", stderr)}
     for line in selections:
         match = _FONT_SELECTION.search(line)
         if match is None:
             raise FontValidationError("The actual font selection evidence is not recognized.")
-        family, weight, italic, path, index, postscript_name = match.groups()
-        if (family != identity.spec.family or weight != "400" or italic != "0"
-                or Path(path).resolve() != Path(identity.spec.path).resolve()
+        family, weight, italic, target, index, postscript_name = match.groups()
+        if (family != identity.spec.ass_fontname or int(weight) not in (400, identity.spec.weight) or italic != "0"
+                or not (Path(target).resolve() == expected_path
+                        or (target == identity.postscript_name and expected_path in loaded_paths))
                 or int(index) not in (-1, identity.spec.face_index)
                 or postscript_name != identity.postscript_name):
             raise FontValidationError("The actual renderer selected a different exact font face.")

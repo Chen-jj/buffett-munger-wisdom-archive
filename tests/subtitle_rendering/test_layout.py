@@ -54,23 +54,26 @@ def test_scaling_rejects_invalid_or_bool_values(args):
         round_half_up_scaled(*args)
 
 
-@pytest.mark.parametrize(("width", "height", "values", "bounds"), (
-    (640, 360, (32, 42, 160, 30, 20, 2, 1), (32, 158, 608, 318)),
-    (1280, 720, (64, 84, 320, 60, 40, 4, 2), (64, 316, 1216, 636)),
-    (1920, 1080, (96, 126, 480, 90, 60, 6, 3), (96, 474, 1824, 954)),
-    (320, 180, (16, 21, 80, 15, 10, 1, 1), (16, 79, 304, 159)),
+@pytest.mark.parametrize(("width", "height", "values", "bounds", "resolution"), (
+    (1920, 1080, (144, 124, 290, 60, 36, 2.5, 2.0, 2.2, 6, False), (144, 666, 1776, 956), (1920, 1080)),
+    (1280, 720, (96, 83, 193, 40, 24, 1.67, 1.33, 1.47, 4, False), (96, 444, 1184, 637), (1280, 720)),
+    (640, 360, (96, 83, 193, 40, 24, 1.67, 1.33, 1.47, 4, False), (96, 444, 1184, 637), (1280, 720)),
+    (320, 180, (96, 83, 193, 40, 24, 1.67, 1.33, 1.47, 4, False), (96, 444, 1184, 637), (1280, 720)),
+    (1440, 1080, (79, 124, 290, 54, 32, 2.5, 2.0, 2.2, 6, True), (79, 666, 1361, 956), (1440, 1080)),
+    (480, 360, (53, 83, 193, 36, 22, 1.67, 1.33, 1.47, 4, True), (53, 444, 907, 637), (960, 720)),
 ))
-def test_scaled_profile_uses_real_resolution_and_safe_rectangle(width, height, values, bounds):
+def test_scaled_profile_uses_real_resolution_and_safe_rectangle(width, height, values, bounds, resolution):
     style, safe = scale_profile(RenderProfileDTO(), width, height)
     assert (style.horizontal_margin, style.vertical_margin, style.maximum_subtitle_height,
-            style.chinese_font_size, style.english_font_size, style.outline_width, style.shadow) == values
+            style.chinese_font_size, style.english_font_size, style.chinese_outline_width,
+            style.english_outline_width, style.shadow, style.zh_en_gap, style.narrow_aspect_applied) == values
     assert safe == RenderBoundsDTO(*bounds)
-    assert style.play_res_x == width and style.play_res_y == height
+    assert (style.play_res_x, style.play_res_y) == resolution
 
 
 def test_tiny_resolution_fails_without_shrinking_fonts_to_zero():
     with pytest.raises(LayoutError, match="safe area"):
-        scale_profile(RenderProfileDTO(), 2, 1)
+        scale_profile(RenderProfileDTO(), 1, 720)
 
 
 @pytest.mark.parametrize("token", (
@@ -108,7 +111,7 @@ def test_numeric_separators_and_tight_recognized_units_are_not_split(token):
 def test_numeric_units_table_has_frozen_version_and_common_multi_character_units():
     assert NUMERIC_UNIT_RULES_VERSION == "numeric-units.v2"
     assert {"美元", "人民币", "平方公里", "平方米", "千克", "毫秒", "百分点", "摄氏度", "盎司", "份"} <= set(NUMERIC_UNITS)
-    assert RenderProfileDTO().layout_version == "pixel-wrap.v4"
+    assert RenderProfileDTO().layout_version == "pixel-wrap.v5"
 
 
 def test_adjacent_serving_count_and_ounce_amount_each_keep_their_tight_unit():
@@ -194,7 +197,8 @@ def test_impossible_original_edge_punctuation_is_controlled_failure(text):
     ("短句", "one two", 1, 2), ("甲乙丙丁戊己庚辛", "one two", 2, 2),
 ))
 def test_one_or_two_per_language_produces_two_to_four_bilingual_lines(chinese, english, chinese_lines, english_lines):
-    style, safe = scale_profile(replace(RenderProfileDTO(), horizontal_margin=285), 640, 360)
+    style, _ = scale_profile(RenderProfileDTO(), 1920, 1080)
+    safe = RenderBoundsDTO(925, 666, 995, 956)
     source = replace(source_plan().cues[0], chinese_text=chinese, english_text=english)
     measurer = Measurer()
     cue = layout_cue(source, style, safe, measurer, Segments())
@@ -205,8 +209,8 @@ def test_one_or_two_per_language_produces_two_to_four_bilingual_lines(chinese, e
     actual_chinese, actual_english = cue.visual_lines(source)
     assert "".join(actual_chinese) == chinese and "".join(actual_english) == english
     assert cue.start_ms == source.start_ms and cue.end_ms == source.end_ms
-    assert {call[1] for call in measurer.calls} == {20, 30}
-    assert {call[2:] for call in measurer.calls} == {(2, 1)}
+    assert {call[1] for call in measurer.calls} == {36, 60}
+    assert {call[2:] for call in measurer.calls} == {(2.5, 2.2), (2.0, 2.2)}
 
 
 def test_cannot_fit_two_chinese_lines_without_changing_text_or_font():
@@ -218,8 +222,8 @@ def test_eighty_character_english_cue_uses_visual_wrap_without_recutting():
     english = "That doesn't mean we don't do it inadvertently and make mistakes, because we do."
     assert len(english) == 80
     source = replace(source_plan().cues[0], english_text=english)
-    style, safe = scale_profile(RenderProfileDTO(), 640, 360)
-    cue = layout_cue(source, style, safe, Measurer(), Segments())
+    style, safe = scale_profile(RenderProfileDTO(), 1920, 1080)
+    cue = layout_cue(source, style, safe, Measurer(unit=25), Segments())
     _, lines = cue.visual_lines(source)
     assert len(lines) == 2
     assert "".join(lines) == english
@@ -227,14 +231,17 @@ def test_eighty_character_english_cue_uses_visual_wrap_without_recutting():
     assert safe.contains(cue.expected_bounds)
 
     with pytest.raises(LayoutError, match="two visual lines"):
-        layout_cue(source, style, safe, Measurer(unit=20), Segments())
+        layout_cue(source, style, safe, Measurer(unit=50), Segments())
 
 
 def test_independently_selected_language_lines_must_fit_total_height():
-    style, safe = scale_profile(replace(RenderProfileDTO(), horizontal_margin=285), 640, 360)
+    style, _ = scale_profile(RenderProfileDTO(), 1920, 1080)
+    safe = RenderBoundsDTO(925, 666, 995, 956)
     source = replace(source_plan().cues[0], chinese_text="甲乙丙丁戊己庚辛", english_text="one two")
+    cue = layout_cue(source, style, safe, Measurer(line_height=71), Segments())
+    assert cue.expected_bounds.bottom - cue.expected_bounds.top == 4 * 71 + style.zh_en_gap
     with pytest.raises(LayoutError, match="safe height"):
-        layout_cue(source, style, safe, Measurer(line_height=50), Segments())
+        layout_cue(source, style, safe, Measurer(line_height=72), Segments())
 
 
 def test_candidate_enumeration_order_cannot_change_chosen_result(monkeypatch):
@@ -359,18 +366,32 @@ def test_config_replaces_only_old_unconsumed_rendering_blocks_and_matches_defaul
 
 
 @pytest.mark.parametrize("change", (
-    lambda d: d.pop("font"), lambda d: d.update(name="hidden"), lambda d: d.update(version="v2"),
-    lambda d: d.update(unknown=True), lambda d: d["font"].update(unknown=True),
-    lambda d: d.update(horizontal_margin=True),
+    lambda d: d.pop("font"), lambda d: d.pop("preset"), lambda d: d.pop("presets"),
+    lambda d: d.update(name="hidden"), lambda d: d.update(version="v1"),
+    lambda d: d.update(layout_version="pixel-wrap.v4"), lambda d: d.update(unknown=True),
+    lambda d: d["font"].update(unknown=True), lambda d: d["chinese"].update(font_size=True),
+    lambda d: d.update(horizontal_margin=144), lambda d: d.update(vertical_margin=124),
+    lambda d: d.update(preset="unknown"),
+    lambda d: d["presets"]["clean-16x9"].update(vertical_margin=69),
+    lambda d: d["presets"]["clean-16x9"].update(vertical_margin=True),
 ))
 def test_profile_config_rejects_legacy_unknown_missing_and_untyped_fields(change):
-    data = RenderProfileDTO().to_dict()
-    data["profile"] = data.pop("name")
-    data.pop("version")
-    data.pop("layout_version")
+    root = Path(__file__).resolve().parents[2]
+    data = yaml.safe_load((root / "config.yaml").read_text())["subtitle_rendering"]
+    assert profile_from_config(data) == RenderProfileDTO()
     change(data)
     with pytest.raises(ValueError):
         profile_from_config(data)
+
+
+def test_clean_preset_loads_with_distinct_profile_identity():
+    root = Path(__file__).resolve().parents[2]
+    data = yaml.safe_load((root / "config.yaml").read_text())["subtitle_rendering"]
+    default = profile_from_config(data)
+    data["preset"] = "clean-16x9"
+    clean = profile_from_config(data)
+    assert clean.vertical_margin == 68
+    assert clean.sha256 != default.sha256
 
 
 @pytest.mark.parametrize(("width", "line_count"), [(100, 1), (45, 2)])

@@ -33,39 +33,58 @@ download:
   rate_limit: null            # 限速，如 "5M"
   retries: 3
 
-# 固定双语烧录配置（ADR-0006）
+# 固定双语烧录配置（ADR-0035）
 subtitle_rendering:
-  profile: "bilingual-burnin.hiragino-640x360.v1"
+  profile: "bilingual-burnin.harmonyos-1920x1080.v2"
   output_mode: "bilingual"
-  reference_width: 640
-  reference_height: 360
-  horizontal_margin: 32
-  vertical_margin: 42
-  maximum_subtitle_height: 160
+  preset: "cnbc-archive-16x9"
+  presets:
+    cnbc-archive-16x9:
+      horizontal_margin: 144
+      vertical_margin: 124
+    clean-16x9:
+      horizontal_margin: 144
+      vertical_margin: 68
+  reference_width: 1920
+  reference_height: 1080
+  minimum_output_height: 720
+  narrow_aspect_threshold: 1.5
+  narrow_font_scale: 0.9
+  narrow_horizontal_margin_ratio: 0.055
+  maximum_subtitle_height: 290
   maximum_chinese_lines: 2
   maximum_english_lines: 2
   maximum_total_lines: 4
   alignment: 2
+  zh_en_gap: 6
   font:
-    path: "/System/Library/Fonts/Hiragino Sans GB.ttc"
-    sha256: "f887295caf2881cab9554b14c5ab4c9ee624c3895599da152ec37416b5aefae0"
-    family: "Hiragino Sans GB"
-    style: "W3"
+    path: "fonts/HarmonyOS_Sans_SC_Medium.ttf"
+    sha256: "6ed1553edccddc48eb27ff25d134a4a715cf54211238d4840b3038576cba1944"
+    family: "HarmonyOS Sans SC"
+    style: "Medium"
     face_index: 0
+    ass_fontname: "HarmonyOS Sans SC Medium"
+    weight: 500
+    download_urls:
+      - "https://cdn.jsdelivr.net/gh/IKKI2000/harmonyos-fonts@main/fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium.ttf"
+      - "https://raw.githubusercontent.com/IKKI2000/harmonyos-fonts@main/fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium.ttf"
   chinese:
-    font_size: 30
+    font_size: 60
     primary_color: "&H00FFFFFF"
+    outline_width: 2.5
   english:
-    font_size: 20
-    primary_color: "&H0060E6FF"
+    font_size: 36
+    primary_color: "&H00B7E2EA"
+    outline_width: 2.0
   outline_color: "&H00000000"
-  outline_width: 2
-  shadow: 1
+  shadow_color: "&H70000000"
+  shadow: 2.2
   encoder:
     video_codec: "libx264"
     crf: 18
     preset: "medium"
     pixel_format: "yuv420p"
+    color_range: "tv"
     audio_mode: "copy-all"
     movflags: "+faststart"
 

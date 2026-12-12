@@ -18,7 +18,7 @@ def test_default_composition_does_not_touch_fonts_media_or_external_processes(tm
     monkeypatch.setattr(module.FfprobeMediaProbe, "probe", forbidden)
     monkeypatch.setattr(module.FfmpegRenderer, "tool_identity", forbidden)
     handler = build_subtitle_rendering_handler(output_root=str(tmp_path))
-    assert handler.workflow.profile.name == "bilingual-burnin.hiragino-640x360.v1"
+    assert handler.workflow.profile.name == "bilingual-burnin.harmonyos-1920x1080.v2"
     assert not tuple(tmp_path.iterdir())
 
 
@@ -40,6 +40,28 @@ def test_explicit_fake_composition_uses_same_production_workflow(tmp_path):
 def test_configuration_has_no_legacy_or_partial_fallback(tmp_path, change):
     config = yaml.safe_load(Path("config.yaml").read_text())
     change(config)
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    with pytest.raises(ValueError):
+        build_subtitle_rendering_handler(config_path=path)
+
+
+def test_clean_preset_is_selected_at_composition(tmp_path):
+    config = yaml.safe_load(Path("config.yaml").read_text())
+    config["subtitle_rendering"]["preset"] = "clean-16x9"
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config))
+    handler = build_subtitle_rendering_handler(config_path=path)
+    assert handler.workflow.profile.vertical_margin == 68
+
+
+@pytest.mark.parametrize("change", [
+    lambda c: c.update(preset="unknown"),
+    lambda c: c["presets"]["clean-16x9"].update(vertical_margin=69),
+])
+def test_invalid_preset_configuration_blocks_composition(tmp_path, change):
+    config = yaml.safe_load(Path("config.yaml").read_text())
+    change(config["subtitle_rendering"])
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(ValueError):

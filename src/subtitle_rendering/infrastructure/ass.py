@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import math
+
 import pysubs2
 
-from archive_core.interfaces import ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, SubtitleRenderPlanDTO
+from archive_core.interfaces import ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, RenderScaledStyleDTO, SubtitleRenderPlanDTO
 
 
 WORD_JOINER = "\u2060"
-STYLE_NAME = "Bilingual"
+CHINESE_STYLE_NAME = "ZH"
+ENGLISH_STYLE_NAME = "EN"
 
 
 class AssGenerationError(ValueError):
@@ -45,8 +48,16 @@ def _color(value: str) -> pysubs2.Color:
     return pysubs2.Color(number & 255, (number >> 8) & 255, (number >> 16) & 255, (number >> 24) & 255)
 
 
-def _english_override(plan: SubtitleRenderPlanDTO) -> str:
-    return "{\\fs" + str(plan.scaled_style.english_font_size) + "\\1c" + plan.profile.english.primary_color + "&}"
+def english_margin_v(style: RenderScaledStyleDTO) -> int:
+    return style.vertical_margin + math.ceil(style.english_outline_width + style.shadow) + 1
+
+
+def english_line_pitch(style: RenderScaledStyleDTO) -> int:
+    return (2 * style.english_font_size * 115 + 100) // 200
+
+
+def chinese_margin_v(style: RenderScaledStyleDTO, english_line_count: int) -> int:
+    return english_margin_v(style) + english_line_count * english_line_pitch(style) + style.zh_en_gap
 
 
 def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> pysubs2.SSAFile:
@@ -57,25 +68,35 @@ def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> pysubs
     file = pysubs2.SSAFile()
     file.info = {"ScriptType": "v4.00+", "PlayResX": str(style.play_res_x), "PlayResY": str(style.play_res_y),
                  "WrapStyle": "2", "ScaledBorderAndShadow": "yes", "Collisions": "Normal", "YCbCr Matrix": "None"}
-    file.styles = {STYLE_NAME: pysubs2.SSAStyle(
-        fontname=plan.font.spec.family, fontsize=style.chinese_font_size,
-        primarycolor=_color(plan.profile.chinese.primary_color),
-        secondarycolor=_color(plan.profile.chinese.primary_color),
-        outlinecolor=_color(plan.profile.outline_color), backcolor=_color(plan.profile.outline_color),
-        alignment=pysubs2.Alignment.BOTTOM_CENTER, outline=style.outline_width, shadow=style.shadow,
-        marginl=style.horizontal_margin, marginr=style.horizontal_margin,
-        # Fixed half-open alpha safety inset; the last pixel may rasterize past the line box.
-        marginv=style.vertical_margin + style.outline_width + style.shadow + 1,
-    )}
-    override = _english_override(plan)
+    file.styles = {
+        CHINESE_STYLE_NAME: pysubs2.SSAStyle(
+            fontname=plan.font.spec.ass_fontname, fontsize=style.chinese_font_size,
+            primarycolor=_color(plan.profile.chinese.primary_color),
+            secondarycolor=_color(plan.profile.chinese.primary_color),
+            outlinecolor=_color(plan.profile.outline_color), backcolor=_color(plan.profile.shadow_color),
+            alignment=pysubs2.Alignment.BOTTOM_CENTER, outline=style.chinese_outline_width, shadow=style.shadow,
+            marginl=style.horizontal_margin, marginr=style.horizontal_margin, marginv=chinese_margin_v(style, 1),
+        ),
+        ENGLISH_STYLE_NAME: pysubs2.SSAStyle(
+            fontname=plan.font.spec.ass_fontname, fontsize=style.english_font_size,
+            primarycolor=_color(plan.profile.english.primary_color),
+            secondarycolor=_color(plan.profile.english.primary_color),
+            outlinecolor=_color(plan.profile.outline_color), backcolor=_color(plan.profile.shadow_color),
+            alignment=pysubs2.Alignment.BOTTOM_CENTER, outline=style.english_outline_width, shadow=style.shadow,
+            marginl=style.horizontal_margin, marginr=style.horizontal_margin, marginv=english_margin_v(style),
+        ),
+    }
     for cue, source_cue in zip(plan.cues, source.cues):
         if cue.ass_end_ms > 35999990:
             raise AssGenerationError("The ASS timeline exceeds the supported serializer range.")
         chinese, english = cue.visual_lines(source_cue)
-        text = r"\N".join(escape_literal(line) for line in chinese) + r"\N" + override
-        text += r"\N".join(escape_literal(line) for line in english)
         file.events.append(pysubs2.SSAEvent(start=cue.ass_start_ms, end=cue.ass_end_ms,
-                                           text=text, style=STYLE_NAME, name=cue.id))
+                                           text=r"\N".join(escape_literal(line) for line in chinese),
+                                           style=CHINESE_STYLE_NAME, name=cue.id,
+                                           marginv=chinese_margin_v(style, len(english))))
+        file.events.append(pysubs2.SSAEvent(start=cue.ass_start_ms, end=cue.ass_end_ms,
+                                           text=r"\N".join(escape_literal(line) for line in english),
+                                           style=ENGLISH_STYLE_NAME, name=cue.id, marginv=0))
     return file
 
 
@@ -103,17 +124,16 @@ class Pysubs2AssCodec:
                     or text != expected.to_string("ass")):
                 raise AssGenerationError("ASS bytes do not match the canonical serialization.")
             actual = pysubs2.SSAFile.from_string(text, "ass")
-            if actual.info != expected.info or actual.styles != expected.styles or len(actual.events) != len(plan.cues):
+            if actual.info != expected.info or actual.styles != expected.styles or len(actual.events) != 2 * len(plan.cues):
                 raise AssGenerationError("ASS header, style or event count did not survive round-trip.")
-            override = _english_override(plan)
-            for event, planned, original, expected_event in zip(actual.events, plan.cues, source.cues, expected.events):
-                if event != expected_event:
+            for index, (planned, original) in enumerate(zip(plan.cues, source.cues)):
+                zh_event, en_event = actual.events[2 * index], actual.events[2 * index + 1]
+                expected_zh, expected_en = expected.events[2 * index], expected.events[2 * index + 1]
+                if (zh_event != expected_zh or en_event != expected_en
+                        or zh_event.style != CHINESE_STYLE_NAME or en_event.style != ENGLISH_STYLE_NAME):
                     raise AssGenerationError("ASS event identity, projected time or controls changed.")
-                parts = event.text.split(override)
-                if len(parts) != 2 or not parts[0].endswith(r"\N"):
-                    raise AssGenerationError("ASS language style boundary did not survive round-trip.")
-                chinese = tuple(unescape_literal(line) for line in parts[0][:-2].split(r"\N"))
-                english = tuple(unescape_literal(line) for line in parts[1].split(r"\N"))
+                chinese = tuple(unescape_literal(line) for line in zh_event.text.split(r"\N"))
+                english = tuple(unescape_literal(line) for line in en_event.text.split(r"\N"))
                 if (chinese, english) != planned.visual_lines(original):
                     raise AssGenerationError("ASS logical text or visual offsets changed during round-trip.")
         except AssGenerationError:

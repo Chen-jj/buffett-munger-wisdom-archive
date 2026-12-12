@@ -13,7 +13,7 @@ from archive_core.interfaces import (
     RenderMediaDTO, RenderPixelResultDTO, RenderProfileDTO, RenderScaledStyleDTO,
     RenderStreamMappingDTO, RenderSummaryDTO, RenderTagDTO, RenderTextStyleDTO, RenderToolsDTO,
     RenderVideoStreamDTO, SubtitleRenderManifestDTO, SubtitleRenderPlanDTO,
-    SubtitleRenderReportDTO, project_ass_time_ms,
+    SubtitleRenderReportDTO, project_ass_time_ms, scale_render_style,
 )
 from tests.support.current_bilingual import source_plan
 
@@ -23,7 +23,7 @@ def evidence(path="final_bilingual_draft.json", sha="a" * 64):
 
 
 def font_identity():
-    return RenderFontIdentityDTO(RenderFontSpecDTO(), 120000, "pillow-font.v1:Pillow=12.0;FreeType=2.14", "HiraginoSansGB-W3")
+    return RenderFontIdentityDTO(RenderFontSpecDTO(), 8227312, "pillow-font.v1:Pillow=12.0;FreeType=2.14", "HarmonyOS_Sans_SC_Medium")
 
 
 def tools():
@@ -31,7 +31,7 @@ def tools():
 
 
 def video():
-    return RenderVideoStreamDTO(0, "h264", 640, 360, 1, 1, 16, 9, 24, 1, 24, 1,
+    return RenderVideoStreamDTO(0, "h264", 1920, 1080, 1, 1, 16, 9, 24, 1, 24, 1,
                                 0, 3500123, 84, "yuv420p", 0, ())
 
 
@@ -47,7 +47,7 @@ def media():
 
 
 def scaled_style():
-    return RenderScaledStyleDTO(640, 360, 32, 42, 160, 30, 20, 2, 1)
+    return scale_render_style(RenderProfileDTO(), 1920, 1080)
 
 
 def render_cues():
@@ -61,7 +61,7 @@ def render_cues():
             (3,) if count == 2 else (), (3,) if count == 2 else (),
             tuple(RenderLineMetricsDTO(120, 30) for _ in range(count)),
             tuple(RenderLineMetricsDTO(80, 20) for _ in range(count)),
-            RenderBoundsDTO(260, 190 if count == 2 else 230, 380, 310),
+            RenderBoundsDTO(900, 800 if count == 2 else 840, 1020, 920),
         ))
     return tuple(result)
 
@@ -73,7 +73,7 @@ def render_plan():
         {"srt_processing_manifest": evidence("srt_processing_manifest.json"),
          "subtitle_plan": evidence(), "video": evidence("video.mp4", source_plan().media.video_sha256)},
         media(), profile, profile.sha256, font_identity(), tools(), scaled_style(),
-        RenderBoundsDTO(32, 158, 608, 318), render_cues(),
+        RenderBoundsDTO(144, 666, 1776, 956), render_cues(),
     )
 
 

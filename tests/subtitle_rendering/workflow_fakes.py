@@ -120,11 +120,13 @@ class Codec:
 class Renderer:
     def __init__(self, store):
         self.store, self.calls, self.tools, self.on_render = store, [], tools(), None
+        self.command_kwargs = []
 
     def tool_identity(self, **kwargs):
         return self.tools
 
-    def build_command(self, **kwargs):
+    def build_command(self, *, source_height, **kwargs):
+        self.command_kwargs.append({**kwargs, "source_height": source_height})
         return ("fake-ffmpeg", "-i", kwargs["video_path"], "-vf", kwargs["ass_path"], "-n", kwargs["output_path"])
 
     def render(self, command, *, cwd):
@@ -153,6 +155,7 @@ class WorkflowCase:
     def __init__(self, *, chapters=False, download=False):
         self.store, self.probe, self.fonts, self.codec, self.clock = Store(), Probe(), Fonts(), Codec(), Clock()
         self.renderer, self.segmenter, self.pixel_calls = Renderer(self.store), Segments(), []
+        self.validation_calls = []
         self.prepare(chapters=chapters, download=download)
         self.workflow = SubtitleRenderingWorkflow(artifacts=self.store, probe=self.probe, codec=self.codec,
             renderer=self.renderer, font_factory=self.fonts, segmenter=self.segmenter, pixel_preflight=self.pixels,
@@ -250,8 +253,14 @@ class WorkflowCase:
         return tuple(RenderPixelResultDTO(cue.id, (cue.ass_start_ms + cue.ass_end_ms) // 2,
                                          cue.expected_bounds, len(cue.chinese_lines) + len(cue.english_lines), True, True) for cue in plan.cues)
 
-    def validate_media(self, source, output, last):
-        assert source == output and last * 1000 <= output.video.duration_us
+    def validate_media(self, source, output, last, *, expected_dimensions=None):
+        self.validation_calls.append((source, output, last, expected_dimensions))
+        if expected_dimensions is None:
+            assert source == output
+        else:
+            assert (output.video.width, output.video.height) == expected_dimensions
+            assert source.audio_streams == output.audio_streams
+        assert last * 1000 <= output.video.duration_us
 
     def run(self, **kwargs):
         return self.workflow.execute(asset_id=self.asset_id, srt_processing_manifest_path=self.path("srt_processing_manifest.json"), **kwargs)

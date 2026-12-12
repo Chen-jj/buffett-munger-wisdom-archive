@@ -130,7 +130,7 @@ class FakeFont:
         self.identity = RenderFontIdentityDTO(
             RenderProfileDTO().font, 123456,
             ";".join(("independent-test-font.v1", RegexGraphemeSegmenter.version, UNICODE_CLASSIFICATION_VERSION)),
-            "HiraginoSansGB-W3",
+            "HarmonyOS_Sans_SC_Medium",
         )
 
     def __call__(self, spec, texts):

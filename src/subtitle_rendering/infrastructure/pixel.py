@@ -7,7 +7,7 @@ from PIL import Image, ImageChops
 
 from archive_core.interfaces import (
     RenderBoundsDTO, RenderCueDTO, RenderFontIdentityDTO, RenderPixelResultDTO,
-    FinalBilingualDraftDTO, SubtitleRenderPlanDTO,
+    FinalBilingualDraftDTO, SubtitleRenderPlanDTO, resolve_font_path,
 )
 
 from .ass import AssGenerationError, Pysubs2AssCodec
@@ -74,7 +74,7 @@ def validate_frame(frame, plan: SubtitleRenderPlanDTO, cue: RenderCueDTO,
     validate_libass_font_selection(frame.stderr, font_identity)
     breaks = re.findall(r"\b(forced )?line break at ([0-9]+)\b", frame.stderr)
     expected_count = len(cue.chinese_lines) + len(cue.english_lines)
-    if (len(breaks) != expected_count - 1 or any(kind != "forced " for kind, _ in breaks)
+    if (len(breaks) != expected_count - 2 or any(kind != "forced " for kind, _ in breaks)
             or frame.stderr.count("line break at") != len(breaks)):
         raise PixelValidationError("Actual libass line-break evidence does not match the explicit visual lines.")
     image = Image.frombytes("RGBA", (frame.width, frame.height), frame.rgba)
@@ -82,17 +82,23 @@ def validate_frame(frame, plan: SubtitleRenderPlanDTO, cue: RenderCueDTO,
     if not plan.safe_area.contains(bounds):
         raise PixelValidationError("Actual subtitle pixels exceed the fixed safe area.")
     outline_color = _rgb(plan.profile.outline_color)
-    chinese_mask = _color_mask(image, _rgb(plan.profile.chinese.primary_color), outline_color)
-    english_mask = _color_mask(image, _rgb(plan.profile.english.primary_color), outline_color)
+    shadow_color = _rgb(plan.profile.shadow_color)
+    chinese_color = _rgb(plan.profile.chinese.primary_color)
+    english_color = _rgb(plan.profile.english.primary_color)
+    chinese_mask = _color_mask(image, chinese_color, outline_color)
+    english_mask = _color_mask(image, english_color, outline_color)
+    if ImageChops.multiply(chinese_mask, english_mask).getbbox() is not None:
+        raise PixelValidationError("Actual Chinese and English fill masks overlap.")
     chinese = _bounds(chinese_mask.getbbox())
     english = _bounds(english_mask.getbbox())
     if chinese.bottom > english.top:
         raise PixelValidationError("Actual Chinese and English style pixels are not in the required order.")
-    chinese_color, english_color = _rgb(plan.profile.chinese.primary_color), _rgb(plan.profile.english.primary_color)
     allowed = _blend_mask(image, (0, 0, 0), outline_color)
+    for start, end in (((0, 0, 0), shadow_color), (outline_color, shadow_color)):
+        allowed = ImageChops.lighter(allowed, _blend_mask(image, start, end))
     for primary in (chinese_color, english_color):
-        allowed = ImageChops.lighter(allowed, _blend_mask(image, outline_color, primary))
-        allowed = ImageChops.lighter(allowed, _blend_mask(image, (0, 0, 0), primary))
+        for start in (outline_color, shadow_color, (0, 0, 0)):
+            allowed = ImageChops.lighter(allowed, _blend_mask(image, start, primary))
     opaque = image.getchannel("A").point(lambda value: 255 if value >= 16 else 0)
     if ImageChops.subtract(opaque, allowed).getbbox() is not None:
         raise PixelValidationError("Actual subtitle interior pixels contain an unexpected style color.")
@@ -118,7 +124,7 @@ def preflight(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO, ass_p
     for cue in plan.cues:
         midpoint = (cue.ass_start_ms + cue.ass_end_ms) // 2
         frame = renderer.render_transparent_frame(
-            ass_path, str(Path(plan.font.spec.path).parent),
+            ass_path, str(resolve_font_path(plan.font.spec.path).parent),
             plan.scaled_style.play_res_x, plan.scaled_style.play_res_y, midpoint,
         )
         results.append(validate_frame(frame, plan, cue, plan.font))

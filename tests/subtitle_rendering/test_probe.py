@@ -222,3 +222,48 @@ def test_packet_pts_must_agree_with_video_start():
     process = FakeProbeProcess(packets=[{"pts": x, "duration": 512} for x in (512, 1024, 1536)])
     with pytest.raises(MediaProbeError):
         FfprobeMediaProbe(process=process).probe("video.mp4")
+
+
+@pytest.mark.parametrize("source_width,rendered_width,dar", [
+    (640, 1280, "16:9"),
+    (480, 960, "4:3"),
+])
+def test_expected_upscaled_dimensions_preserve_square_pixel_aspect(source_width, rendered_width, dar):
+    data = media_json()
+    data["streams"][0].update(width=source_width, display_aspect_ratio=dar)
+    source = parse_media(data)
+    output_data = deepcopy(data)
+    output_data["streams"][0].update(width=rendered_width, height=720)
+    output = parse_media(output_data)
+    validate_rendered_media(source, output, 100, expected_dimensions=(rendered_width, 720))
+
+
+@pytest.mark.parametrize("changes", [
+    {"width": 960, "height": 720, "dar_numerator": 4, "dar_denominator": 3},
+    {"sar_numerator": 2, "dar_numerator": 32},
+    {"pixel_format": "yuvj420p"},
+])
+def test_expected_upscaled_dimensions_reject_wrong_output(changes):
+    source = parse_media(media_json())
+    video_changes = {"width": 1280, "height": 720, **changes}
+    output = replace(source, video=replace(source.video, **video_changes))
+    with pytest.raises(MediaProbeError):
+        validate_rendered_media(source, output, 100, expected_dimensions=(1280, 720))
+
+
+def test_expected_upscaled_dimensions_reject_wrong_dar():
+    source = parse_media(media_json())
+    output_video = replace(source.video, width=1280, height=720)
+    # A forged probe result can violate the DTO's normal aspect-ratio invariant.
+    object.__setattr__(output_video, "dar_numerator", 4)
+    object.__setattr__(output_video, "dar_denominator", 3)
+    with pytest.raises(MediaProbeError):
+        validate_rendered_media(source, replace(source, video=output_video), 100, expected_dimensions=(1280, 720))
+
+
+@pytest.mark.parametrize("dimensions", [(), (1280,), (1280, 720, 1), [1280, 720], (0, 720),
+                                         (1280, -1), (True, 720), (1280, 720.0)])
+def test_expected_upscaled_dimensions_must_be_positive_integer_pair(dimensions):
+    source = parse_media(media_json())
+    with pytest.raises(MediaProbeError):
+        validate_rendered_media(source, source, 100, expected_dimensions=dimensions)

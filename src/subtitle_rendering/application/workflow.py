@@ -13,7 +13,7 @@ from archive_core.domain import ArtifactType, canonical_filename
 from archive_core.interfaces import (
     RENDER_ERROR_CATEGORIES, RenderArtifactEvidenceDTO, RenderFindingDTO, RenderMediaDTO,
     RenderPixelResultDTO, RenderProfileDTO, RenderSummaryDTO, RenderToolsDTO,
-    SubtitleRenderManifestDTO, SubtitleRenderPlanDTO, SubtitleRenderReportDTO,
+    SubtitleRenderManifestDTO, SubtitleRenderPlanDTO, SubtitleRenderReportDTO, resolve_font_path,
 )
 from subtitle_rendering.domain.layout import build_render_plan
 from subtitle_rendering.domain.models import GraphemeSegmenter
@@ -160,8 +160,8 @@ class SubtitleRenderingWorkflow:
             staged = {key: str(Path(staging) / canonical_filename(kind)) for key, kind in OUTPUT_TYPES.items()}
             command = self.renderer.build_command(video_path=str(inputs.workspace / canonical_filename(ArtifactType.SOURCE_VIDEO)),
                                                   ass_path=canonical_filename(ArtifactType.BILINGUAL_ASS),
-                                                  fonts_dir=str(Path(self.profile.font.path).parent), output_path=staged["video"],
-                                                  profile=self.profile, mapping=plan.stream_mapping)
+                                                  fonts_dir=str(resolve_font_path(self.profile.font.path).parent), output_path=staged["video"],
+                                                  profile=self.profile, mapping=plan.stream_mapping, source_height=inputs.media.video.height)
             if dry_run:
                 return SubtitleRenderingRunResult("planned", "render", **{key + "_path": value for key, value in paths.items()},
                                                   cue_count=len(plan.cues), warning_count=sum(item["severity"] == "warning" for item in inputs.srt_report["findings"]), command=command)
@@ -187,7 +187,8 @@ class SubtitleRenderingWorkflow:
             if not isinstance(output_media, RenderMediaDTO):
                 raise ValueError("output probe did not return public media DTO")
             last_end = max(max(cue.end_ms, cue.ass_end_ms) for cue in plan.cues)
-            self.media_validator(inputs.media, output_media, last_end)
+            self.media_validator(inputs.media, output_media, last_end,
+                                 expected_dimensions=(plan.scaled_style.play_res_x, plan.scaled_style.play_res_y))
             # A success report is only staged after real output media QA.
             report = _successful_report(inputs, plan, pixels)
             stage_category = "publication_failed"
@@ -261,7 +262,8 @@ class SubtitleRenderingWorkflow:
             output_media = self.probe.probe(paths["video"])
             if output_media != manifest.output_media:
                 raise ValueError("saved output media changed")
-            self.media_validator(inputs.media, output_media, max(max(cue.end_ms, cue.ass_end_ms) for cue in plan.cues))
+            self.media_validator(inputs.media, output_media, max(max(cue.end_ms, cue.ass_end_ms) for cue in plan.cues),
+                                 expected_dimensions=(plan.scaled_style.play_res_x, plan.scaled_style.play_res_y))
             inputs.verify_unchanged(self.artifacts)
             return report
         except Exception as error:

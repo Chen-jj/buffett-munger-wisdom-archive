@@ -170,7 +170,8 @@ def test_success_report_is_never_constructed_or_staged_before_output_media_qa(ca
     def report_after_qa(*args):
         assert checked
         return original(*args)
-    def validated(*args):
+    def validated(*args, **kwargs):
+        case.validate_media(*args, **kwargs)
         checked.append(True)
     case.workflow.media_validator = validated
     monkeypatch.setattr(module, "_successful_report", report_after_qa)
@@ -314,3 +315,33 @@ def test_ass_projected_gap_warning_reports_original_cue_interval(timestamps, exp
     assert "[1220, 1300)" in finding.diagnostic
     assert finding.diagnostic.endswith(expected_count)
     SubtitleRenderReportDTO.from_dict(report.to_dict()).validate_against_plan(plan)
+
+
+def test_legacy_manifest_conflicts_without_any_writes(case):
+    case.run()
+    manifest = json.loads(outputs(case)["manifest"])
+    manifest["profile"]["name"] = "bilingual-burnin.hiragino-640x360.v1"
+    manifest["profile"]["version"] = "v1"
+    manifest["input_media"]["video"]["width"] = 640
+    manifest["input_media"]["video"]["height"] = 360
+    case.store.files[case.output_paths["manifest"]] = encoded(manifest)
+    before, writes = dict(case.store.files), list(case.store.writes)
+    assert_error(case, "artifact_conflict", overwrite=False)
+    assert case.store.files == before and case.store.writes == writes
+
+
+def test_low_resolution_source_upscales_and_reuses(case):
+    source = case.probe.source
+    case.probe.source = replace(source, video=replace(source.video, width=640, height=360))
+    case.probe.output = replace(source, video=replace(source.video, width=1280, height=720))
+    result = case.run()
+    assert (result.status, result.action) == ("succeeded", "render")
+    plan = json.loads(outputs(case)["plan"])
+    assert (plan["scaled_style"]["play_res_x"], plan["scaled_style"]["play_res_y"]) == (1280, 720)
+    assert case.renderer.command_kwargs[0]["source_height"] == 360
+    assert case.validation_calls[0][3] == (1280, 720)
+    before, writes = dict(case.store.files), list(case.store.writes)
+    assert case.run().status == "reused"
+    assert case.validation_calls[-1][3] == (1280, 720)
+    assert case.store.files == before and case.store.writes == writes
+    assert len(case.renderer.calls) == 1

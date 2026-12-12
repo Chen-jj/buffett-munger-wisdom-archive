@@ -46,14 +46,37 @@ def test_canonical_argv_preserves_all_audio_metadata_and_software_profile():
     renderer = process.renderer(executable="/exact/ffmpeg")
     command = renderer.build_command(video_path="/source/video.mp4", ass_path="bilingual.ass", fonts_dir="/font",
                                      output_path="/staging/video.mp4", profile=RenderProfileDTO(), mapping=RenderStreamMappingDTO())
-    assert command == ("/exact/ffmpeg", "-nostdin", "-i", "/source/video.mp4", "-vf", "ass=filename=bilingual.ass:fontsdir=/font",
+    assert command == ("/exact/ffmpeg", "-nostdin", "-i", "/source/video.mp4", "-vf", "scale=in_range=auto:out_range=tv,ass=filename=bilingual.ass:fontsdir=/font",
                        "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-c:v", "libx264", "-crf", "18", "-preset", "medium",
-                       "-pix_fmt", "yuv420p", "-c:a", "copy", "-fps_mode:v", "passthrough", "-map_metadata", "0",
+                       "-pix_fmt", "yuv420p", "-color_range", "tv", "-c:a", "copy", "-fps_mode:v", "passthrough", "-map_metadata", "0",
                        "-map_chapters", "0", "-movflags", "+faststart", "-n", "/staging/video.mp4")
     assert not process.calls
     assert not any(option in command for option in ("-y", "-shortest", "-ss", "-t", "h264_videotoolbox"))
     renderer.render(command, cwd="/staging")
     assert process.calls[-1][2] == {"cwd": "/staging", "timeout": 3600}
+
+
+@pytest.mark.parametrize("source_height", (360, 480, 720, 1080))
+def test_source_height_selects_expected_scale_and_tv_pixel_format(source_height):
+    command = FakeProcesses().renderer().build_command(
+        video_path="/source/video.mp4", ass_path="bilingual.ass", fonts_dir="/font",
+        output_path="/stage/video.mp4", profile=RenderProfileDTO(), source_height=source_height,
+    )
+    vf = command[command.index("-vf") + 1]
+    scale = "scale=-2:720:flags=lanczos:in_range=auto:out_range=tv" if source_height < 720 else "scale=in_range=auto:out_range=tv"
+    assert vf == scale + ",ass=filename=bilingual.ass:fontsdir=/font"
+    if source_height >= 720:
+        assert "scale=-2:720" not in vf
+    assert command[command.index("-pix_fmt"):command.index("-pix_fmt") + 4] == ("-pix_fmt", "yuv420p", "-color_range", "tv")
+
+
+@pytest.mark.parametrize("source_height", (0, -1, True))
+def test_invalid_source_height_is_rejected(source_height):
+    with pytest.raises(ValueError):
+        FakeProcesses().renderer().build_command(
+            video_path="/source/video.mp4", ass_path="bilingual.ass", fonts_dir="/font",
+            output_path="/stage/video.mp4", profile=RenderProfileDTO(), source_height=source_height,
+        )
 
 
 def test_filter_path_escapes_both_ffmpeg_parsers():

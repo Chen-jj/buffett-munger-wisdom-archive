@@ -14,7 +14,7 @@ from archive_core.interfaces import (
     RenderMediaDTO, RenderPixelResultDTO, RenderProfileDTO, RenderScaledStyleDTO,
     RenderStreamMappingDTO, RenderSummaryDTO, RenderTagDTO, RenderTextStyleDTO, RenderToolsDTO,
     RenderVideoStreamDTO, SubtitleRenderManifestDTO, SubtitleRenderPlanDTO,
-    SubtitleRenderReportDTO, project_ass_time_ms,
+    SubtitleRenderReportDTO, project_ass_time_ms, RENDER_LAYOUT_VERSION, scale_render_style, target_canvas_dimensions, round_half_up_scaled, round_half_up_scaled_float,
 )
 from tests.support.current_bilingual import source_plan
 
@@ -23,7 +23,7 @@ from tests.support.render_contracts import evidence, font_identity, tools, video
 
 
 FACTORIES = (
-    evidence, RenderFontSpecDTO, font_identity, lambda: RenderTextStyleDTO(30, "&H00FFFFFF"),
+    evidence, RenderFontSpecDTO, font_identity, lambda: RenderTextStyleDTO(60, "&H00FFFFFF", 2.5),
     RenderEncoderDTO, RenderStreamMappingDTO, RenderProfileDTO, tools, lambda: RenderTagDTO("title", "A"),
     lambda: RenderChapterDTO(0, 0, 1000), video, audio, media,
     lambda: RenderBoundsDTO(0, 0, 1, 1), lambda: RenderLineMetricsDTO(10, 20),
@@ -88,7 +88,7 @@ def test_ass_projection_is_half_up_not_bankers_rounding(source, projected):
     assert project_ass_time_ms(source) == projected
     assert abs(source - projected) <= 5
     assert ASS_TIMING_POLICY == "nearest-centisecond-half-up.v1"
-    assert ASS_SERIALIZATION_VERSION == "bilingual-ass.word-joiner.v1"
+    assert ASS_SERIALIZATION_VERSION == "bilingual-ass.dual-style.v2"
 
 
 @pytest.mark.parametrize("value", (True, False, -1, 1.5, "5", None))
@@ -166,7 +166,7 @@ def test_source_normalization_prevents_blank_edge_lines_and_legal_word_gap_is_pr
     lambda d: d["font"]["spec"].update(face_index=1),
     lambda d: d["scaled_style"].update(chinese_font_size=29),
     lambda d: d["safe_area"].update(top=157), lambda d: d["cues"][0]["expected_bounds"].update(left=0),
-    lambda d: d["cues"][0]["chinese_lines"][0].update(width=600),
+    lambda d: d["cues"][0]["chinese_lines"][0].update(width=2000),
     lambda d: d["cues"][1].update(id="c3"), lambda d: d.update(cues=[]),
     lambda d: d.update(ass_timing_policy="floor"), lambda d: d.update(ass_serialization_version="unknown"),
     lambda d: d["stream_mapping"].update(include_subtitles=True),
@@ -213,7 +213,7 @@ def test_profile_fingerprint_is_full_content_deterministic_and_immutable():
     reordered = dict(reversed(tuple(profile.to_dict().items())))
     assert RenderProfileDTO.from_dict(reordered).sha256 == profile.sha256
     assert replace(profile, horizontal_margin=33).sha256 != profile.sha256
-    assert replace(profile, chinese=RenderTextStyleDTO(31, "&H00FFFFFF")).sha256 != profile.sha256
+    assert replace(profile, chinese=RenderTextStyleDTO(61, "&H00FFFFFF", 2.5)).sha256 != profile.sha256
     assert profile.sha256 == hashlib.sha256(json.dumps(profile.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     plan = render_plan()
     with pytest.raises(TypeError):
@@ -221,8 +221,8 @@ def test_profile_fingerprint_is_full_content_deterministic_and_immutable():
 
 
 @pytest.mark.parametrize("change", (
-    {"outline_width": True}, {"horizontal_margin": 320}, {"vertical_margin": 300},
-    {"reference_width": 1280}, {"maximum_chinese_lines": 3}, {"version": "v2"},
+    {"shadow": True}, {"horizontal_margin": 960}, {"vertical_margin": 900},
+    {"reference_width": 640}, {"maximum_chinese_lines": 3}, {"version": "v1"},
     {"alignment": 8}, {"outline_color": "#000"},
 ))
 def test_profile_rejects_unsupported_or_impossible_parameters(change):
@@ -357,7 +357,97 @@ def test_public_plan_only_permits_ellipsis_at_authoritative_chinese_cue_start(la
 
 def test_new_ellipsis_policy_rejects_previous_layout_identity():
     profile = RenderProfileDTO().to_dict()
-    assert profile["layout_version"] == "pixel-wrap.v4"
-    profile["layout_version"] = "pixel-wrap.v1"
+    assert profile["layout_version"] == RENDER_LAYOUT_VERSION == "pixel-wrap.v5"
+    profile["layout_version"] = "pixel-wrap.v4"
     with pytest.raises(ValueError, match="rendering profile identity"):
         RenderProfileDTO.from_dict(profile)
+
+
+@pytest.mark.parametrize(("width", "height", "expected"), [
+    (1920, 1080, (1920, 1080)), (1280, 720, (1280, 720)),
+    (640, 360, (1280, 720)), (480, 360, (960, 720)),
+    (854, 480, (1282, 720)), (426, 240, (1278, 720)),
+])
+def test_target_canvas(width, height, expected):
+    assert target_canvas_dimensions(width, height, 720) == expected
+
+
+@pytest.mark.parametrize("args", [(True, 360, 720), (640, 0, 720), (640, 360, False)])
+def test_target_canvas_rejects_invalid_dimensions(args):
+    with pytest.raises(ValueError):
+        target_canvas_dimensions(*args)
+
+
+def test_profile_scaling_at_multiple_canvases():
+    profile = RenderProfileDTO()
+    standard = scale_render_style(profile, 1920, 1080)
+    assert (standard.horizontal_margin, standard.vertical_margin, standard.maximum_subtitle_height) == (144, 124, 290)
+    assert (standard.chinese_font_size, standard.english_font_size, standard.chinese_outline_width, standard.english_outline_width, standard.shadow, standard.zh_en_gap) == (60, 36, 2.5, 2.0, 2.2, 6)
+    hd = scale_render_style(profile, 1280, 720)
+    assert (hd.chinese_font_size, hd.english_font_size, hd.vertical_margin, hd.zh_en_gap) == (40, 24, 83, 4)
+    assert scale_render_style(profile, 640, 360) == hd
+    narrow = scale_render_style(profile, 1440, 1080)
+    assert (narrow.chinese_font_size, narrow.english_font_size, narrow.horizontal_margin, narrow.narrow_aspect_applied) == (54, 32, 79, True)
+    narrow_small = scale_render_style(profile, 480, 360)
+    assert (narrow_small.play_res_x, narrow_small.play_res_y, narrow_small.narrow_aspect_applied) == (960, 720, True)
+    clean = scale_render_style(replace(profile, preset="clean-16x9", vertical_margin=68), 1920, 1080)
+    assert clean.vertical_margin == 68
+
+
+@pytest.mark.parametrize("width,height", [(1, 720), (2, 1080)])
+def test_profile_scaling_rejects_absurdly_narrow_canvases(width, height):
+    with pytest.raises(ValueError, match="scaled safe area must fit the video resolution"):
+        scale_render_style(RenderProfileDTO(), width, height)
+
+
+def test_rounding_helpers_validate_and_round_half_up():
+    assert round_half_up_scaled(1, 1, 2) == 1
+    assert round_half_up_scaled_float(2.5, 1, 2) == 1.25
+    assert round_half_up_scaled_float(2.5, 1, 2, decimals=1) == 1.3
+    for args in ((True, 1, 1), (1, True, 1), (1, 1, 0)):
+        with pytest.raises(ValueError):
+            round_half_up_scaled(*args)
+        with pytest.raises(ValueError):
+            round_half_up_scaled_float(*args)
+    with pytest.raises(ValueError):
+        round_half_up_scaled_float(float('nan'), 1, 1)
+
+
+@pytest.mark.parametrize("change", [
+    {"preset": "clean-16x9"}, {"shadow_color": "&H60000000"}, {"shadow": 2.1},
+    {"zh_en_gap": 7}, {"chinese": RenderTextStyleDTO(60, "&H00FFFFFF", 2.4)},
+    {"english": RenderTextStyleDTO(36, "&H00B7E2EA", 1.9)}, {"narrow_font_scale": 0.8},
+])
+def test_profile_digest_covers_v2_fields(change):
+    assert replace(RenderProfileDTO(), **change).sha256 != RenderProfileDTO().sha256
+
+
+def test_plan_accepts_upscaled_source_and_rejects_wrong_style():
+    plan = render_plan()
+    low_video = replace(video(), width=640, height=360)
+    style = scale_render_style(plan.profile, 640, 360)
+    bottom = style.play_res_y - style.vertical_margin
+    cues = tuple(replace(cue, expected_bounds=RenderBoundsDTO(500, 500, 620, 620)) for cue in plan.cues)
+    low_plan = replace(plan, input_media=replace(plan.input_media, video=low_video), scaled_style=style,
+                       safe_area=RenderBoundsDTO(style.horizontal_margin, bottom - style.maximum_subtitle_height, style.play_res_x - style.horizontal_margin, bottom), cues=cues)
+    assert (low_plan.scaled_style.play_res_x, low_plan.scaled_style.play_res_y) == (1280, 720)
+    with pytest.raises(ValueError, match="scaled style must use profile scaling"):
+        replace(low_plan, scaled_style=replace(style, shadow=1.0))
+
+
+def test_config_presets_and_encoder():
+    from pathlib import Path
+    import yaml
+    from subtitle_rendering.domain.models import profile_from_config
+
+    config = yaml.safe_load(Path("config.yaml").read_text())["subtitle_rendering"]
+    profile = profile_from_config(config)
+    assert profile == RenderProfileDTO()
+    clean = profile_from_config({**config, "preset": "clean-16x9"})
+    assert clean == replace(profile, preset="clean-16x9", vertical_margin=68)
+    assert clean.sha256 != profile.sha256
+    with pytest.raises(ValueError, match="unsupported v2 encoder parameters"):
+        RenderEncoderDTO(color_range="pc")
+    for change in ({"horizontal_margin": 144}, {"version": "v1"}, {"preset": "unknown"}, {"presets": {}}, {"presets": {**config["presets"], "clean-16x9": {"horizontal_margin": True, "vertical_margin": 68}}}):
+        with pytest.raises(ValueError):
+            profile_from_config({**config, **change})

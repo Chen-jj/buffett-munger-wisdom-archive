@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import json
 import math
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
@@ -20,9 +21,13 @@ from .bilingual import FinalCueDTO, FinalBilingualDraftDTO
 SUBTITLE_RENDER_PLAN_SCHEMA_VERSION = "subtitle-rendering.plan.v2"
 SUBTITLE_RENDER_REPORT_SCHEMA_VERSION = "subtitle-rendering.report.v2"
 SUBTITLE_RENDER_MANIFEST_SCHEMA_VERSION = "subtitle-rendering.manifest.v2"
-RENDER_LAYOUT_VERSION = "pixel-wrap.v4"
+RENDER_LAYOUT_VERSION = "pixel-wrap.v5"
+SAFETY_MARGIN_PRESETS = MappingProxyType({
+    "cnbc-archive-16x9": MappingProxyType({"horizontal_margin": 144, "vertical_margin": 124}),
+    "clean-16x9": MappingProxyType({"horizontal_margin": 144, "vertical_margin": 68}),
+})
 ASS_TIMING_POLICY = "nearest-centisecond-half-up.v1"
-ASS_SERIALIZATION_VERSION = "bilingual-ass.word-joiner.v1"
+ASS_SERIALIZATION_VERSION = "bilingual-ass.dual-style.v2"
 RENDER_ERROR_CATEGORIES = frozenset((
     "input_invalid", "artifact_conflict", "font_invalid", "layout_failed",
     "ass_generation_failed", "tool_unavailable", "render_failed",
@@ -58,10 +63,30 @@ def _number(value: object, name: str, *, positive: bool = False) -> float:
     return value
 
 
+def _ass_color(value: object, name: str) -> str:
+    if not isinstance(value, str) or re.fullmatch(r"&H[0-9A-F]{8}", value) is None:
+        raise ValueError(f"{name} must be an uppercase ASS &HAABBGGRR color")
+    return value
+
+
 def _string(value: object, name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{name} must be a non-empty string")
     return value
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def resolve_font_path(path: str, *, base_dir: Path | None = None) -> Path:
+    _string(path, "font path")
+    pure = PurePosixPath(path)
+    if ".." in pure.parts or "\\" in path or path.startswith("~") or any(ord(char) < 32 for char in path):
+        raise ValueError("font path must be a traversal-free POSIX path")
+    candidate = Path(path)
+    if candidate.is_absolute():
+        return candidate
+    return (Path(base_dir) if base_dir is not None else _REPO_ROOT) / candidate
 
 
 def _boolean(value: object, name: str) -> None:
@@ -134,30 +159,47 @@ class RenderArtifactEvidenceDTO:
         return cls(**_keys(data, ("path", "size_bytes", "sha256"), "evidence"))
 
 
+DEFAULT_FONT_DOWNLOAD_URLS = (
+    "https://cdn.jsdelivr.net/gh/IKKI2000/harmonyos-fonts@main/fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium.ttf",
+    "https://raw.githubusercontent.com/IKKI2000/harmonyos-fonts@main/fonts/HarmonyOS_Sans_SC/HarmonyOS_Sans_SC_Medium.ttf",
+)
+
+
 @dataclass(frozen=True)
 class RenderFontSpecDTO:
-    path: str = "/System/Library/Fonts/Hiragino Sans GB.ttc"
-    sha256: str = "f887295caf2881cab9554b14c5ab4c9ee624c3895599da152ec37416b5aefae0"
-    family: str = "Hiragino Sans GB"
-    style: str = "W3"
+    path: str = "fonts/HarmonyOS_Sans_SC_Medium.ttf"
+    sha256: str = "6ed1553edccddc48eb27ff25d134a4a715cf54211238d4840b3038576cba1944"
+    family: str = "HarmonyOS Sans SC"
+    style: str = "Medium"
     face_index: int = 0
+    ass_fontname: str = "HarmonyOS Sans SC Medium"
+    weight: int = 500
+    download_urls: tuple[str, ...] = DEFAULT_FONT_DOWNLOAD_URLS
 
     def __post_init__(self) -> None:
-        _string(self.path, "font path")
-        if not PurePosixPath(self.path).is_absolute() or ".." in PurePosixPath(self.path).parts or any(ord(char) < 32 for char in self.path):
-            raise ValueError("font path must be an absolute, traversal-free path")
+        resolve_font_path(self.path)
         _hash(self.sha256, "font sha256")
         _string(self.family, "font family")
         _string(self.style, "font style")
         _integer(self.face_index, "face_index")
+        _string(self.ass_fontname, "ass_fontname")
+        _integer(self.weight, "weight", 100)
+        if self.weight > 1000:
+            raise ValueError("weight must be <= 1000")
+        urls = _array(self.download_urls, "download_urls")
+        for url in urls:
+            if not isinstance(url, str) or not url.startswith("https://") or len(url) == len("https://") or any(char.isspace() or ord(char) < 32 for char in url):
+                raise ValueError("download URLs must be non-empty HTTPS URLs without whitespace")
+        object.__setattr__(self, "download_urls", urls)
 
     def to_dict(self) -> dict[str, Any]:
         return {"path": self.path, "sha256": self.sha256, "family": self.family,
-                "style": self.style, "face_index": self.face_index}
+                "style": self.style, "face_index": self.face_index, "ass_fontname": self.ass_fontname,
+                "weight": self.weight, "download_urls": list(self.download_urls)}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderFontSpecDTO":
-        return cls(**_keys(data, ("path", "sha256", "family", "style", "face_index"), "font spec"))
+        return cls(**_keys(data, ("path", "sha256", "family", "style", "face_index", "ass_fontname", "weight", "download_urls"), "font spec"))
 
 
 @dataclass(frozen=True)
@@ -189,18 +231,20 @@ class RenderFontIdentityDTO:
 class RenderTextStyleDTO:
     font_size: int
     primary_color: str
+    outline_width: float
 
     def __post_init__(self) -> None:
         _integer(self.font_size, "font_size", 1)
-        if not isinstance(self.primary_color, str) or re.fullmatch(r"&H[0-9A-F]{8}", self.primary_color) is None:
-            raise ValueError("primary_color must be an uppercase ASS &HAABBGGRR color")
+        _ass_color(self.primary_color, "primary_color")
+        _number(self.outline_width, "outline_width")
+        object.__setattr__(self, "outline_width", float(self.outline_width))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"font_size": self.font_size, "primary_color": self.primary_color}
+        return {"font_size": self.font_size, "primary_color": self.primary_color, "outline_width": self.outline_width}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderTextStyleDTO":
-        return cls(**_keys(data, ("font_size", "primary_color"), "text style"))
+        return cls(**_keys(data, ("font_size", "primary_color", "outline_width"), "text style"))
 
 
 @dataclass(frozen=True)
@@ -209,22 +253,20 @@ class RenderEncoderDTO:
     crf: int = 18
     preset: str = "medium"
     pixel_format: str = "yuv420p"
+    color_range: str = "tv"
     audio_mode: str = "copy-all"
     movflags: str = "+faststart"
 
     def __post_init__(self) -> None:
-        _integer(self.crf, "crf")
-        if self.to_dict() != {"video_codec": "libx264", "crf": 18, "preset": "medium",
-                              "pixel_format": "yuv420p", "audio_mode": "copy-all", "movflags": "+faststart"}:
-            raise ValueError("unsupported v1 encoder parameters")
+        if type(self.crf) is not int or self.to_dict() != {"video_codec": "libx264", "crf": 18, "preset": "medium", "pixel_format": "yuv420p", "color_range": "tv", "audio_mode": "copy-all", "movflags": "+faststart"}:
+            raise ValueError("unsupported v2 encoder parameters")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"video_codec": self.video_codec, "crf": self.crf, "preset": self.preset,
-                "pixel_format": self.pixel_format, "audio_mode": self.audio_mode, "movflags": self.movflags}
+        return {name: getattr(self, name) for name in ("video_codec", "crf", "preset", "pixel_format", "color_range", "audio_mode", "movflags")}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderEncoderDTO":
-        return cls(**_keys(data, ("video_codec", "crf", "preset", "pixel_format", "audio_mode", "movflags"), "encoder"))
+        return cls(**_keys(data, ("video_codec", "crf", "preset", "pixel_format", "color_range", "audio_mode", "movflags"), "encoder"))
 
 
 @dataclass(frozen=True)
@@ -257,72 +299,78 @@ class RenderStreamMappingDTO:
 
 @dataclass(frozen=True)
 class RenderProfileDTO:
-    name: str = "bilingual-burnin.hiragino-640x360.v1"
-    version: str = "v1"
+    name: str = "bilingual-burnin.harmonyos-1920x1080.v2"
+    version: str = "v2"
     layout_version: str = RENDER_LAYOUT_VERSION
     output_mode: str = "bilingual"
-    reference_width: int = 640
-    reference_height: int = 360
-    horizontal_margin: int = 32
-    vertical_margin: int = 42
-    maximum_subtitle_height: int = 160
+    preset: str = "cnbc-archive-16x9"
+    reference_width: int = 1920
+    reference_height: int = 1080
+    minimum_output_height: int = 720
+    horizontal_margin: int = 144
+    vertical_margin: int = 124
+    narrow_aspect_threshold: float = 1.5
+    narrow_font_scale: float = 0.9
+    narrow_horizontal_margin_ratio: float = 0.055
+    maximum_subtitle_height: int = 290
     maximum_chinese_lines: int = 2
     maximum_english_lines: int = 2
     maximum_total_lines: int = 4
     alignment: int = 2
+    zh_en_gap: int = 6
     font: RenderFontSpecDTO = field(default_factory=RenderFontSpecDTO)
-    chinese: RenderTextStyleDTO = field(default_factory=lambda: RenderTextStyleDTO(30, "&H00FFFFFF"))
-    english: RenderTextStyleDTO = field(default_factory=lambda: RenderTextStyleDTO(20, "&H0060E6FF"))
+    chinese: RenderTextStyleDTO = field(default_factory=lambda: RenderTextStyleDTO(60, "&H00FFFFFF", 2.5))
+    english: RenderTextStyleDTO = field(default_factory=lambda: RenderTextStyleDTO(36, "&H00B7E2EA", 2.0))
     outline_color: str = "&H00000000"
-    outline_width: int = 2
-    shadow: int = 1
+    shadow_color: str = "&H70000000"
+    shadow: float = 2.2
     encoder: RenderEncoderDTO = field(default_factory=RenderEncoderDTO)
 
     def __post_init__(self) -> None:
         _string(self.name, "profile name")
-        if self.version != "v1" or self.layout_version != RENDER_LAYOUT_VERSION or self.output_mode != "bilingual":
+        if self.version != "v2" or self.layout_version != RENDER_LAYOUT_VERSION or self.output_mode != "bilingual":
             raise ValueError("unsupported rendering profile identity")
-        for name in ("reference_width", "reference_height", "maximum_subtitle_height",
-                     "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment"):
+        if not isinstance(self.preset, str) or self.preset not in SAFETY_MARGIN_PRESETS:
+            raise ValueError("unsupported rendering safety margin preset")
+        for name in ("reference_width", "reference_height", "minimum_output_height", "maximum_subtitle_height", "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment"):
             _integer(getattr(self, name), name, 1)
-        for name in ("horizontal_margin", "vertical_margin", "outline_width", "shadow"):
+        for name in ("horizontal_margin", "vertical_margin", "zh_en_gap"):
             _integer(getattr(self, name), name)
-        if (self.reference_width, self.reference_height) != (640, 360):
-            raise ValueError("v1 profile reference resolution must be 640x360")
+        if (self.reference_width, self.reference_height) != (1920, 1080) or self.minimum_output_height != 720:
+            raise ValueError("unsupported profile resolution")
         if (self.maximum_chinese_lines, self.maximum_english_lines, self.maximum_total_lines, self.alignment) != (2, 2, 4, 2):
-            raise ValueError("v1 requires two lines per language, four total, bottom-center alignment")
+            raise ValueError("unsupported profile line limits/alignment")
+        for name in ("narrow_aspect_threshold", "narrow_font_scale", "narrow_horizontal_margin_ratio", "shadow"):
+            value = _number(getattr(self, name), name, positive=name != "shadow")
+            object.__setattr__(self, name, float(value))
+        if self.narrow_font_scale > 1 or self.narrow_horizontal_margin_ratio >= 0.5:
+            raise ValueError("unsupported narrow aspect parameters")
         if self.horizontal_margin * 2 >= self.reference_width or self.vertical_margin + self.maximum_subtitle_height > self.reference_height:
             raise ValueError("profile safe area must fit the reference resolution")
-        for name, dtype in (("font", RenderFontSpecDTO), ("chinese", RenderTextStyleDTO),
-                            ("english", RenderTextStyleDTO), ("encoder", RenderEncoderDTO)):
+        for name, dtype in (("font", RenderFontSpecDTO), ("chinese", RenderTextStyleDTO), ("english", RenderTextStyleDTO), ("encoder", RenderEncoderDTO)):
             _typed(getattr(self, name), dtype, name)
-        RenderTextStyleDTO(1, self.outline_color)
+        _ass_color(self.outline_color, "outline_color")
+        _ass_color(self.shadow_color, "shadow_color")
 
     @property
     def sha256(self) -> str:
         return _digest(json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True, separators=(",", ":")))
 
     def to_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "version": self.version, "layout_version": self.layout_version,
-                "output_mode": self.output_mode, "reference_width": self.reference_width,
-                "reference_height": self.reference_height, "horizontal_margin": self.horizontal_margin,
-                "vertical_margin": self.vertical_margin, "maximum_subtitle_height": self.maximum_subtitle_height,
-                "maximum_chinese_lines": self.maximum_chinese_lines, "maximum_english_lines": self.maximum_english_lines,
-                "maximum_total_lines": self.maximum_total_lines, "alignment": self.alignment,
-                "font": self.font.to_dict(), "chinese": self.chinese.to_dict(), "english": self.english.to_dict(),
-                "outline_color": self.outline_color, "outline_width": self.outline_width,
-                "shadow": self.shadow, "encoder": self.encoder.to_dict()}
+        data = {name: getattr(self, name) for name in _PROFILE_FIELDS}
+        for name in ("font", "chinese", "english", "encoder"):
+            data[name] = data[name].to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderProfileDTO":
-        data = dict(_keys(data, ("name", "version", "layout_version", "output_mode", "reference_width", "reference_height",
-                                "horizontal_margin", "vertical_margin", "maximum_subtitle_height", "maximum_chinese_lines",
-                                "maximum_english_lines", "maximum_total_lines", "alignment", "font", "chinese", "english",
-                                "outline_color", "outline_width", "shadow", "encoder"), "profile"))
-        for name, dtype in (("font", RenderFontSpecDTO), ("chinese", RenderTextStyleDTO),
-                            ("english", RenderTextStyleDTO), ("encoder", RenderEncoderDTO)):
+        data = dict(_keys(data, _PROFILE_FIELDS, "profile"))
+        for name, dtype in (("font", RenderFontSpecDTO), ("chinese", RenderTextStyleDTO), ("english", RenderTextStyleDTO), ("encoder", RenderEncoderDTO)):
             data[name] = dtype.from_dict(data[name])
         return cls(**data)
+
+
+_PROFILE_FIELDS = ("name", "version", "layout_version", "output_mode", "preset", "reference_width", "reference_height", "minimum_output_height", "horizontal_margin", "vertical_margin", "narrow_aspect_threshold", "narrow_font_scale", "narrow_horizontal_margin_ratio", "maximum_subtitle_height", "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment", "zh_en_gap", "font", "chinese", "english", "outline_color", "shadow_color", "shadow", "encoder")
 
 
 @dataclass(frozen=True)
@@ -595,37 +643,86 @@ class RenderScaledStyleDTO:
     maximum_subtitle_height: int
     chinese_font_size: int
     english_font_size: int
-    outline_width: int
-    shadow: int
+    chinese_outline_width: float
+    english_outline_width: float
+    shadow: float
+    zh_en_gap: int
+    narrow_aspect_applied: bool = False
     maximum_chinese_lines: int = 2
     maximum_english_lines: int = 2
     maximum_total_lines: int = 4
     alignment: int = 2
 
     def __post_init__(self) -> None:
-        for name in ("play_res_x", "play_res_y", "maximum_subtitle_height", "chinese_font_size", "english_font_size",
-                     "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment"):
+        for name in ("play_res_x", "play_res_y", "maximum_subtitle_height", "chinese_font_size", "english_font_size", "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment"):
             _integer(getattr(self, name), name, 1)
-        for name in ("horizontal_margin", "vertical_margin", "outline_width", "shadow"):
+        for name in ("horizontal_margin", "vertical_margin", "zh_en_gap"):
             _integer(getattr(self, name), name)
+        for name in ("chinese_outline_width", "english_outline_width", "shadow"):
+            _number(getattr(self, name), name)
+            object.__setattr__(self, name, float(getattr(self, name)))
+        _boolean(self.narrow_aspect_applied, "narrow_aspect_applied")
         if (self.maximum_chinese_lines, self.maximum_english_lines, self.maximum_total_lines, self.alignment) != (2, 2, 4, 2):
             raise ValueError("unsupported scaled line limits/alignment")
-        if self.horizontal_margin * 2 >= self.play_res_x or self.vertical_margin + self.maximum_subtitle_height > self.play_res_y:
+        if (self.horizontal_margin * 2 >= self.play_res_x
+                or self.play_res_x - self.horizontal_margin * 2 < max(self.chinese_font_size, self.english_font_size)
+                or self.vertical_margin + self.maximum_subtitle_height > self.play_res_y):
             raise ValueError("scaled safe area must fit the video resolution")
 
-    def to_dict(self) -> dict[str, int]:
-        return {"play_res_x": self.play_res_x, "play_res_y": self.play_res_y,
-                "horizontal_margin": self.horizontal_margin, "vertical_margin": self.vertical_margin,
-                "maximum_subtitle_height": self.maximum_subtitle_height, "chinese_font_size": self.chinese_font_size,
-                "english_font_size": self.english_font_size, "outline_width": self.outline_width, "shadow": self.shadow,
-                "maximum_chinese_lines": self.maximum_chinese_lines, "maximum_english_lines": self.maximum_english_lines,
-                "maximum_total_lines": self.maximum_total_lines, "alignment": self.alignment}
+    def to_dict(self) -> dict[str, Any]:
+        return {name: getattr(self, name) for name in _SCALED_FIELDS}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderScaledStyleDTO":
-        return cls(**_keys(data, ("play_res_x", "play_res_y", "horizontal_margin", "vertical_margin", "maximum_subtitle_height",
-                                 "chinese_font_size", "english_font_size", "outline_width", "shadow", "maximum_chinese_lines",
-                                 "maximum_english_lines", "maximum_total_lines", "alignment"), "scaled style"))
+        return cls(**_keys(data, _SCALED_FIELDS, "scaled style"))
+
+
+_SCALED_FIELDS = ("play_res_x", "play_res_y", "horizontal_margin", "vertical_margin", "maximum_subtitle_height", "chinese_font_size", "english_font_size", "chinese_outline_width", "english_outline_width", "shadow", "zh_en_gap", "narrow_aspect_applied", "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment")
+
+
+def target_canvas_dimensions(source_width: int, source_height: int, minimum_output_height: int) -> tuple[int, int]:
+    for name, value in (("source_width", source_width), ("source_height", source_height), ("minimum_output_height", minimum_output_height)):
+        _integer(value, name, 1)
+    if source_height >= minimum_output_height:
+        return source_width, source_height
+    width = ((2 * source_width * minimum_output_height + 2 * source_height) // (4 * source_height)) * 2
+    if width < 2:
+        raise ValueError("target canvas width must be at least 2")
+    return width, minimum_output_height
+
+
+def round_half_up_scaled(base: int, pixels: int, reference: int) -> int:
+    _integer(base, "base")
+    _integer(pixels, "pixels", 1)
+    _integer(reference, "reference", 1)
+    return (2 * base * pixels + reference) // (2 * reference)
+
+
+def round_half_up_scaled_float(base: int | float, pixels: int, reference: int, *, decimals: int = 2) -> float:
+    _number(base, "base")
+    _integer(pixels, "pixels", 1)
+    _integer(reference, "reference", 1)
+    _integer(decimals, "decimals")
+    return float((Decimal(str(base)) * Decimal(pixels) / Decimal(reference)).quantize(Decimal(10) ** -decimals, rounding=ROUND_HALF_UP))
+
+
+def scale_render_style(profile: RenderProfileDTO, source_width: int, source_height: int) -> RenderScaledStyleDTO:
+    _typed(profile, RenderProfileDTO, "profile")
+    x, y = target_canvas_dimensions(source_width, source_height, profile.minimum_output_height)
+    narrow = Decimal(x) / Decimal(y) < Decimal(str(profile.narrow_aspect_threshold))
+    if narrow:
+        horizontal = int((Decimal(x) * Decimal(str(profile.narrow_horizontal_margin_ratio))).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        sizes = [int((Decimal(style.font_size) * Decimal(y) * Decimal(str(profile.narrow_font_scale)) / Decimal(profile.reference_height)).quantize(Decimal("1"), rounding=ROUND_HALF_UP)) for style in (profile.chinese, profile.english)]
+    else:
+        horizontal = round_half_up_scaled(profile.horizontal_margin, x, profile.reference_width)
+        sizes = [round_half_up_scaled(style.font_size, y, profile.reference_height) for style in (profile.chinese, profile.english)]
+    return RenderScaledStyleDTO(x, y, horizontal,
+        round_half_up_scaled(profile.vertical_margin, y, profile.reference_height),
+        round_half_up_scaled(profile.maximum_subtitle_height, y, profile.reference_height),
+        *sizes, round_half_up_scaled_float(profile.chinese.outline_width, y, profile.reference_height),
+        round_half_up_scaled_float(profile.english.outline_width, y, profile.reference_height),
+        round_half_up_scaled_float(profile.shadow, y, profile.reference_height),
+        round_half_up_scaled(profile.zh_en_gap, y, profile.reference_height), narrow)
 
 
 def _offsets(value: object, name: str) -> tuple[int, ...]:
@@ -766,21 +863,11 @@ class SubtitleRenderPlanDTO:
         if self.ass_serialization_version != ASS_SERIALIZATION_VERSION or self.ass_timing_policy != ASS_TIMING_POLICY:
             raise ValueError("unsupported ASS serialization or timing policy")
         style, video, profile = self.scaled_style, self.input_media.video, self.profile
-        if (style.play_res_x, style.play_res_y) != (video.width, video.height):
-            raise ValueError("ASS PlayRes must match actual video resolution")
-        scaled = lambda base, pixels, reference: (2 * base * pixels + reference) // (2 * reference)
-        expected = {"horizontal_margin": scaled(profile.horizontal_margin, video.width, profile.reference_width),
-                    "vertical_margin": scaled(profile.vertical_margin, video.height, profile.reference_height),
-                    "maximum_subtitle_height": scaled(profile.maximum_subtitle_height, video.height, profile.reference_height),
-                    "chinese_font_size": scaled(profile.chinese.font_size, video.height, profile.reference_height),
-                    "english_font_size": scaled(profile.english.font_size, video.height, profile.reference_height),
-                    "outline_width": scaled(profile.outline_width, video.height, profile.reference_height),
-                    "shadow": scaled(profile.shadow, video.height, profile.reference_height)}
-        if any(getattr(style, name) != value for name, value in expected.items()):
-            raise ValueError("scaled style must use profile round-half-up scaling")
-        bottom = video.height - style.vertical_margin
+        if style != scale_render_style(profile, video.width, video.height):
+            raise ValueError("scaled style must use profile scaling")
+        bottom = style.play_res_y - style.vertical_margin
         if self.safe_area != RenderBoundsDTO(style.horizontal_margin, bottom - style.maximum_subtitle_height,
-                                             video.width - style.horizontal_margin, bottom):
+                                             style.play_res_x - style.horizontal_margin, bottom):
             raise ValueError("plan safe area must match scaled profile")
         cues = _typed_tuple(self.cues, RenderCueDTO, "cues")
         if not cues:

@@ -121,14 +121,22 @@ class FfmpegRenderer:
             raise RenderAdapterError("tool_unavailable", exc.diagnostic) from exc
 
     def build_command(self, *, video_path: str, ass_path: str, fonts_dir: str, output_path: str,
-                      profile: RenderProfileDTO, mapping: RenderStreamMappingDTO = RenderStreamMappingDTO()) -> tuple[str, ...]:
+                      profile: RenderProfileDTO, mapping: RenderStreamMappingDTO = RenderStreamMappingDTO(),
+                      source_height: int | None = None) -> tuple[str, ...]:
         encoder = profile.encoder
         if Path(video_path).absolute() == Path(output_path).absolute():
             raise ValueError("render output must not replace source video")
-        return (self.executable, "-nostdin", "-i", str(video_path), "-vf", _ass_filter(str(ass_path), str(fonts_dir)),
+        if source_height is not None and (type(source_height) is not int or source_height < 1):
+            raise ValueError("source_height must be a positive integer")
+        ass_filter = _ass_filter(str(ass_path), str(fonts_dir))
+        if source_height is not None and source_height < profile.minimum_output_height:
+            vf = f"scale=-2:{profile.minimum_output_height}:flags=lanczos:in_range=auto:out_range={encoder.color_range},{ass_filter}"
+        else:
+            vf = f"scale=in_range=auto:out_range={encoder.color_range},{ass_filter}"
+        return (self.executable, "-nostdin", "-i", str(video_path), "-vf", vf,
                 "-map", mapping.video_selector, "-map", mapping.audio_selector, "-sn", "-dn",
                 "-c:v", encoder.video_codec, "-crf", str(encoder.crf), "-preset", encoder.preset,
-                "-pix_fmt", encoder.pixel_format, "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
+                "-pix_fmt", encoder.pixel_format, "-color_range", encoder.color_range, "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
                 "-map_metadata", mapping.map_metadata, "-map_chapters", mapping.map_chapters,
                 "-movflags", encoder.movflags, "-n", str(output_path))
 
