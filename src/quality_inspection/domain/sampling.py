@@ -1,0 +1,313 @@
+"""Select deterministic preview intervals from in-memory inspection evidence."""
+
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, replace
+from hashlib import sha256
+
+from archive_core.interfaces.bilingual_timing import chinese_half_units
+
+from .models import CueRecord, PreflightCueMetric, PreviewClipCandidate
+from .statistics import postprocessing_window_changed
+
+
+_RISK_FILENAMES = {
+    "layout_extreme": "layout",
+    "reading_flash_extreme": "reading",
+    "number_unit_cross_screen": "numbers",
+    "adr0033_style_residual": "style",
+    "adr0034_postprocessing_change": "postprocessing",
+}
+_MIN_RISK_MS = 8_000
+_MAX_RISK_MS = 15_000
+_MAX_MERGED_RISK_MS = 30_000
+_MIN_CONTINUOUS_MS = 30_000
+_MAX_CONTINUOUS_MS = 45_000
+_TOTAL_BUDGET_MS = 240_000
+
+
+@dataclass(frozen=True)
+class _RiskTarget:
+    dimension: str
+    start_ms: int
+    end_ms: int
+    cue_ids: tuple[str, ...]
+    codes: tuple[str, ...]
+    reason: str
+
+
+@dataclass(frozen=True)
+class _RiskWindow:
+    start_ms: int
+    end_ms: int
+    targets: tuple[_RiskTarget, ...]
+
+
+def _cue_target(dimension: str, cue: CueRecord, code: str, reason: str) -> _RiskTarget:
+    return _RiskTarget(dimension, cue.start_ms, cue.final_end_ms, (cue.cue_id,), (code,), reason)
+
+
+def _layout_targets(
+    metrics: tuple[PreflightCueMetric, ...], cues_by_id: dict[str, CueRecord]
+) -> list[_RiskTarget]:
+    if not metrics:
+        return []
+    four_line = sorted(
+        (m for m in metrics if m.chinese_line_count + m.english_line_count == 4),
+        key=lambda m: (m.start_ms, m.cue_id),
+    )
+    four_line_ids = {m.cue_id for m in four_line}
+    widest_chinese = min(metrics, key=lambda m: (
+        -m.max_chinese_width, m.cue_id not in four_line_ids, m.start_ms, m.cue_id,
+    ))
+    widest_english = min(metrics, key=lambda m: (
+        -m.max_english_width, m.cue_id not in four_line_ids, m.start_ms, m.cue_id,
+    ))
+    # Reserve the first two distinct cue slots in signal order. A four-line cue
+    # can share a slot with either width extreme.
+    signals = [
+        (widest_chinese, "widest_chinese_line", "Widest Chinese line"),
+        (widest_english, "widest_english_line", "Widest English line"),
+        *((m, "four_line_layout", "Four-line layout") for m in four_line),
+    ]
+    selected: dict[str, _RiskTarget] = {}
+    for metric, code, reason in signals:
+        cue_id = metric.cue_id
+        if cue_id in selected:
+            old = selected[cue_id]
+            selected[cue_id] = replace(old, codes=(*old.codes, code), reason=f"{old.reason}. {reason}")
+        elif len(selected) < 2:
+            cue = cues_by_id.get(cue_id)
+            start, end = (cue.start_ms, cue.final_end_ms) if cue else (metric.start_ms, metric.end_ms)
+            selected[cue_id] = _RiskTarget("layout_extreme", start, end, (cue_id,), (code,), reason)
+    return list(selected.values())
+
+
+def _reading_targets(cues: tuple[CueRecord, ...]) -> list[_RiskTarget]:
+    positive = [cue for cue in cues if cue.final_end_ms > cue.start_ms]
+    if not positive:
+        return []
+    fastest = min(positive, key=lambda cue: (
+        -chinese_half_units(cue.chinese_text) / (cue.final_end_ms - cue.start_ms),
+        cue.start_ms, cue.cue_id,
+    ))
+    shortest = min(positive, key=lambda cue: (
+        cue.final_end_ms - cue.start_ms, cue.start_ms, cue.cue_id,
+    ))
+    dimension = "reading_flash_extreme"
+    targets = [_cue_target(dimension, fastest, "highest_chinese_cps", "Highest Chinese reading speed")]
+    if shortest.final_end_ms - shortest.start_ms < 834:
+        targets.append(_cue_target(dimension, shortest, "short_cue", "Shortest cue under 834 ms"))
+    return targets
+
+
+def _hit_targets(
+    hits: list[dict], dimension: str, reason: str, default_code: str,
+    cues_by_id: dict[str, CueRecord],
+) -> list[_RiskTarget]:
+    targets = []
+    seen = set()
+    for hit in sorted(hits, key=lambda row: (row["start_ms"], row["end_ms"], row["cue_id"])):
+        cue_id = hit["cue_id"]
+        if cue_id in seen:
+            continue
+        cue = cues_by_id.get(cue_id)
+        start, end = (cue.start_ms, cue.final_end_ms) if cue else (hit["start_ms"], hit["end_ms"])
+        targets.append(_RiskTarget(dimension, start, end, (cue_id,), tuple(hit.get("codes", (default_code,))), reason))
+        seen.add(cue_id)
+        if len(targets) == 2:
+            break
+    return targets
+
+
+def _word_number(word_id: str | None) -> int | None:
+    if isinstance(word_id, str) and word_id.startswith("w") and word_id[1:].isascii() and word_id[1:].isdecimal():
+        return int(word_id[1:])
+    return None
+
+
+def _postprocessing_targets(
+    windows: list[dict], cues: tuple[CueRecord, ...], sentences: tuple[dict, ...]
+) -> list[_RiskTarget]:
+    targets = []
+    for window in windows:
+        if not postprocessing_window_changed(window):
+            continue
+        first_word = _word_number(window.get("first_word_id"))
+        last_word = _word_number(window.get("last_word_id"))
+        cue_ids = set(window.get("cue_ids", ()))
+        if first_word is not None and last_word is not None:
+            for cue in cues:
+                if cue.word_ids:
+                    first, last = _word_number(cue.word_ids[0]), _word_number(cue.word_ids[-1])
+                    if first is not None and last is not None and first <= last_word and last >= first_word:
+                        cue_ids.add(cue.cue_id)
+        matched = [cue for cue in cues if cue.cue_id in cue_ids]
+        start, end = window.get("start_ms"), window.get("end_ms")
+        if type(start) is not int or type(end) is not int:
+            starts = [cue.start_ms for cue in matched]
+            ends = [cue.final_end_ms for cue in matched]
+            # A word omitted from the display may still be present at a source
+            # sentence edge and should remain audible in the preview.
+            if first_word is not None and last_word is not None:
+                for sentence in sentences:
+                    if _word_number(sentence.get("first_word_id")) == first_word:
+                        starts.append(sentence["start_ms"])
+                    if _word_number(sentence.get("last_word_id")) == last_word:
+                        ends.append(sentence["end_ms"])
+            if not starts or not ends:
+                continue
+            start, end = min(starts), max(ends)
+        elif matched:
+            start = min(start, min(cue.start_ms for cue in matched))
+            end = max(end, max(cue.final_end_ms for cue in matched))
+        if start < end:
+            if not cue_ids:
+                cue_ids = {cue.cue_id for cue in cues if cue.start_ms < end and cue.final_end_ms > start}
+            targets.append(_RiskTarget(
+                "adr0034_postprocessing_change", start, end,
+                tuple(sorted(cue_ids)), tuple(window.get("triggers") or ("postprocessing_change",)),
+                "Applied ADR-0034 postprocessing change",
+            ))
+        if len(targets) == 2:
+            break
+    return targets
+
+
+def _snap(boundaries: tuple[int, ...], desired: int, lower: int, upper: int) -> int:
+    first = bisect_left(boundaries, lower)
+    last = bisect_right(boundaries, upper)
+    if first == last:
+        return min(max(lower, desired), upper)
+    right = bisect_left(boundaries, desired, first, last)
+    nearby = boundaries[max(first, right - 1):min(last, right + 1)]
+    return min(nearby, key=lambda boundary: (abs(boundary - desired), boundary))
+
+
+def _risk_bounds(
+    start: int, end: int, duration_ms: int,
+    sentence_starts: tuple[int, ...], sentence_ends: tuple[int, ...],
+    limit_ms: int,
+) -> tuple[int, int]:
+    minimum = min(duration_ms, _MIN_RISK_MS)
+    maximum = max(limit_ms, end - start)
+    desired_length = min(duration_ms, maximum, max(minimum, end - start + 6_000))
+    desired_start = min(max(0, start - (desired_length - (end - start)) // 2), duration_ms - desired_length)
+    desired_end = desired_start + desired_length
+    left = _snap(sentence_starts, desired_start, max(0, end - maximum), min(start, duration_ms - minimum))
+    right = _snap(sentence_ends, desired_end, max(end, left + minimum), min(duration_ms, left + maximum))
+    return left, right
+
+
+def _risk_windows(
+    targets: list[_RiskTarget], duration_ms: int,
+    sentence_starts: tuple[int, ...], sentence_ends: tuple[int, ...],
+) -> list[_RiskWindow]:
+    windows = []
+    for target in targets:
+        start, end = max(0, target.start_ms), min(duration_ms, target.end_ms)
+        if start >= end:
+            continue
+        target = replace(target, start_ms=start, end_ms=end)
+        left, right = _risk_bounds(
+            start, end, duration_ms, sentence_starts, sentence_ends, _MAX_RISK_MS,
+        )
+        windows.append(_RiskWindow(left, right, (target,)))
+
+    merged: list[_RiskWindow] = []
+    latest_expanded_end = 0
+    for window in sorted(windows, key=lambda item: (item.start_ms, item.end_ms)):
+        if merged and window.start_ms - latest_expanded_end <= 10_000:
+            previous = merged[-1]
+            combined = (*previous.targets, *window.targets)
+            start = min(target.start_ms for target in combined)
+            end = max(target.end_ms for target in combined)
+            if end - start <= _MAX_MERGED_RISK_MS:
+                ceiling = _MAX_RISK_MS if end - start <= _MAX_RISK_MS else _MAX_MERGED_RISK_MS
+                left, right = min(previous.start_ms, window.start_ms), max(previous.end_ms, window.end_ms)
+                if right - left > ceiling:
+                    left, right = _risk_bounds(start, end, duration_ms, sentence_starts, sentence_ends, ceiling)
+                merged[-1] = _RiskWindow(left, right, combined)
+                # Context trimming must not change the gap to the next expanded window.
+                latest_expanded_end = max(latest_expanded_end, window.end_ms)
+                continue
+        merged.append(window)
+        latest_expanded_end = window.end_ms
+    return merged
+
+
+def _continuous_bounds(
+    asset_id: str, index: int, left: int, right: int, remaining_ms: int,
+    starts: tuple[int, ...], ends: tuple[int, ...],
+) -> tuple[int, int]:
+    maximum = min(_MAX_CONTINUOUS_MS, right - left, remaining_ms - (3 - index) * _MIN_CONTINUOUS_MS)
+    seed = sha256(f"{asset_id}:{index}".encode()).digest()
+    length = _MIN_CONTINUOUS_MS + int.from_bytes(seed[:8], "big") % (maximum - _MIN_CONTINUOUS_MS + 1)
+    desired_start = left + int.from_bytes(seed[8:16], "big") % (right - left - length + 1)
+    desired_end = desired_start + length
+    start = _snap(starts, desired_start, max(left, desired_start - 3_000),
+                  min(right - _MIN_CONTINUOUS_MS, desired_start + 3_000))
+    end = _snap(ends, desired_end, max(start + _MIN_CONTINUOUS_MS, desired_end - 3_000),
+                min(right, start + maximum, desired_end + 3_000))
+    return start, end
+
+
+def select_preview_clips(
+    *, asset_id: str, duration_ms: int, cues: tuple[CueRecord, ...],
+    alignment_sentences: tuple[dict, ...], cue_metrics: tuple[PreflightCueMetric, ...],
+    style_hits: list[dict], number_mismatch_hits: list[dict], postprocessing_windows: list[dict],
+) -> tuple[PreviewClipCandidate, ...]:
+    """Return a whole short preview or budgeted risk and continuous samples."""
+    ordered = tuple(sorted(cues, key=lambda cue: (cue.start_ms, cue.cue_id)))
+    if duration_ms < 300_000:
+        return (PreviewClipCandidate(
+            "clip_01", "full", "full_preview", "Full preview for media shorter than five minutes",
+            0, duration_ms, "clip_01_full_preview.mp4", tuple(cue.cue_id for cue in ordered), (),
+        ),)
+
+    sentence_starts = tuple(sorted({sentence["start_ms"] for sentence in alignment_sentences}))
+    sentence_ends = tuple(sorted({sentence["end_ms"] for sentence in alignment_sentences}))
+    cues_by_id = {cue.cue_id: cue for cue in ordered}
+    targets = [
+        *_layout_targets(cue_metrics, cues_by_id),
+        *_reading_targets(ordered),
+        *_hit_targets(
+            number_mismatch_hits, "number_unit_cross_screen", "Possible bilingual number mismatch",
+            "number_mismatch", cues_by_id,
+        ),
+        *_hit_targets(
+            style_hits, "adr0033_style_residual", "ADR-0033 style violation", "style_violation", cues_by_id,
+        ),
+        *_postprocessing_targets(postprocessing_windows, ordered, alignment_sentences),
+    ]
+    clips = []
+    remaining_ms = _TOTAL_BUDGET_MS
+    for window in _risk_windows(targets, duration_ms, sentence_starts, sentence_ends):
+        length = window.end_ms - window.start_ms
+        if length > remaining_ms - 3 * _MIN_CONTINUOUS_MS:
+            continue
+        clip_id = f"clip_{len(clips) + 1:02d}"
+        dimension = window.targets[0].dimension
+        clips.append(PreviewClipCandidate(
+            clip_id, "A", dimension, ". ".join(dict.fromkeys(target.reason for target in window.targets)),
+            window.start_ms, window.end_ms, f"{clip_id}_risk_{_RISK_FILENAMES[dimension]}.mp4",
+            tuple(dict.fromkeys(cue_id for target in window.targets for cue_id in target.cue_ids)),
+            tuple(dict.fromkeys(code for target in window.targets for code in target.codes)),
+        ))
+        remaining_ms -= length
+
+    exclusion = 300_000 if duration_ms > 900_000 else (duration_ms + 9) // 10
+    body = duration_ms - 2 * exclusion
+    starts = tuple(sorted(set(sentence_starts) | {cue.start_ms for cue in ordered}))
+    ends = tuple(sorted(set(sentence_ends) | {cue.final_end_ms for cue in ordered}))
+    for index in range(1, 4):
+        left = exclusion + body * (index - 1) // 3
+        right = exclusion + body * index // 3
+        start, end = _continuous_bounds(asset_id, index, left, right, remaining_ms, starts, ends)
+        clip_id = f"clip_{len(clips) + 1:02d}"
+        clips.append(PreviewClipCandidate(
+            clip_id, "B", "continuous_viewing", f"Continuous preview from body third {index}",
+            start, end, f"{clip_id}_continuous_{index}.mp4",
+            tuple(cue.cue_id for cue in ordered if cue.start_ms < end and cue.final_end_ms > start), (),
+        ))
+        remaining_ms -= end - start
+    return tuple(clips)

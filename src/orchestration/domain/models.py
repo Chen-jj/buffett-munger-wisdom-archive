@@ -9,7 +9,7 @@ from archive_core.domain import AssetId
 
 
 STAGES = ("acquisition", "media_download", "media_derivation", "transcription", "source_chunking",
-          "translation", "bilingual_postprocessing", "srt_export", "subtitle_rendering")
+          "translation", "bilingual_postprocessing", "srt_export", "quality_inspection", "subtitle_rendering")
 
 
 @dataclass(frozen=True)
@@ -84,12 +84,61 @@ class StageInspection:
     status: str  # absent / verified / conflict
     evidence: Mapping[str, str] = field(default_factory=dict)
     reason: str = ""
+    gate_passed: bool = True
+    gate_reason: str = ""
+    summary: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self):
         if self.status not in ("absent", "verified", "conflict"):
             raise ValueError("unknown stage inspection status")
         if self.status == "verified" and not self.evidence:
             raise ValueError("verified stage must bind evidence")
+
+
+@dataclass(frozen=True)
+class RunIdentity:
+    asset_id: AssetId
+    source_asset_id: AssetId
+    locator: str
+    output_root: str
+    selection: MediaSelection | None
+    model_bundle_path: str | None
+    download_height: int | None
+    run_id: str
+    status: str
+
+
+@dataclass(frozen=True)
+class StageVerificationEntry:
+    stage: str
+    status: str
+    reason: str = ""
+    evidence: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self):
+        if self.status not in ("absent", "verified", "conflict"):
+            raise ValueError("unknown stage verification status")
+
+    def to_dict(self):
+        return {"stage": self.stage, "status": self.status, "reason": self.reason, "evidence": dict(self.evidence)}
+
+
+@dataclass(frozen=True)
+class WorkspaceVerificationSummary:
+    asset_id: str
+    stages: tuple[StageVerificationEntry, ...]
+    has_conflict: bool
+    hard_redline_passed: bool | None
+    qc_report_html_path: str | None
+    redlines: dict[str, str] | None
+    comparison_summary: dict[str, object] | None
+    rendered_video_path: str | None
+
+    def to_dict(self):
+        return {"asset_id": self.asset_id, "stages": [stage.to_dict() for stage in self.stages],
+                "has_conflict": self.has_conflict, "hard_redline_passed": self.hard_redline_passed,
+                "qc_report_html_path": self.qc_report_html_path, "redlines": self.redlines,
+                "comparison_summary": self.comparison_summary, "rendered_video_path": self.rendered_video_path}
 
 
 @dataclass(frozen=True)

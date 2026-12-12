@@ -40,6 +40,31 @@ def _ass_filter(ass_path: str, fonts_dir: str, *, alpha: bool = False) -> str:
             + (":alpha=1" if alpha else ""))
 
 
+def _render_output_arguments(*, video_path: str, ass_path: str, fonts_dir: str, output_path: str,
+                             profile: RenderProfileDTO, mapping: RenderStreamMappingDTO,
+                             source_height: int | None) -> tuple[str, ...]:
+    encoder = profile.encoder
+    if Path(video_path).absolute() == Path(output_path).absolute():
+        raise ValueError("render output must not replace source video")
+    if source_height is not None and (type(source_height) is not int or source_height < 1):
+        raise ValueError("source_height must be a positive integer")
+    ass_filter = _ass_filter(str(ass_path), str(fonts_dir))
+    if source_height is not None and source_height < profile.minimum_output_height:
+        vf = f"scale=-2:{profile.minimum_output_height}:flags=lanczos:in_range=auto:out_range={encoder.color_range},{ass_filter}"
+    else:
+        vf = f"scale=in_range=auto:out_range={encoder.color_range},{ass_filter}"
+    return ("-vf", vf, "-map", mapping.video_selector, "-map", mapping.audio_selector, "-sn", "-dn",
+            "-c:v", encoder.video_codec, "-crf", str(encoder.crf), "-preset", encoder.preset,
+            "-pix_fmt", encoder.pixel_format, "-color_range", encoder.color_range, "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
+            "-map_metadata", mapping.map_metadata, "-map_chapters", mapping.map_chapters,
+            "-movflags", encoder.movflags, "-n", str(output_path))
+
+
+def _format_seconds(milliseconds: int) -> str:
+    seconds, remainder = divmod(milliseconds, 1000)
+    return f"{seconds}.{remainder:03d}"
+
+
 class FfmpegRenderer:
     def __init__(self, *, executable: str = "ffmpeg", process: Callable[..., ProcessResult] = run_process,
                  binary_process: Callable[..., ProcessBytesResult] = run_process_bytes,
@@ -57,19 +82,21 @@ class FfmpegRenderer:
               timeout: float | None = None, allow_failure: bool = False) -> ProcessResult:
         try:
             result = self.process(command, cwd=cwd, timeout=timeout or self.preflight_timeout)
-        except (OSError, RuntimeError, KeyboardInterrupt) as exc:
+        except (OSError, RuntimeError, ValueError, KeyboardInterrupt) as exc:
             raise RenderAdapterError("render_failed", "FFmpeg execution interrupted or failed") from exc
-        self._log(result.stderr)
+        # A timed-out text subprocess can supply partial diagnostics as bytes.
+        stderr = result.stderr.decode("utf-8", errors="replace") if isinstance(result.stderr, bytes) else result.stderr
+        self._log(stderr)
         if result.dry_run or result.returncode == 127:
-            raise RenderAdapterError("tool_unavailable", result.stderr or "FFmpeg was not executed")
+            raise RenderAdapterError("tool_unavailable", stderr or "FFmpeg was not executed")
         if result.returncode == 124 or result.returncode < 0 or (not result.ok and not allow_failure):
-            raise RenderAdapterError("render_failed", result.stderr or "FFmpeg exited unsuccessfully")
+            raise RenderAdapterError("render_failed", stderr or "FFmpeg exited unsuccessfully")
         return result
 
     def _binary(self, command: list[str], *, cwd: str | None = None) -> ProcessBytesResult:
         try:
             result = self.binary_process(command, cwd=cwd, timeout=self.preflight_timeout)
-        except (OSError, RuntimeError, KeyboardInterrupt) as exc:
+        except (OSError, RuntimeError, ValueError, KeyboardInterrupt) as exc:
             raise RenderAdapterError("render_failed", "FFmpeg binary pipe interrupted or failed") from exc
         self._log(result.stderr)
         if result.dry_run or result.returncode == 127:
@@ -123,28 +150,38 @@ class FfmpegRenderer:
     def build_command(self, *, video_path: str, ass_path: str, fonts_dir: str, output_path: str,
                       profile: RenderProfileDTO, mapping: RenderStreamMappingDTO = RenderStreamMappingDTO(),
                       source_height: int | None = None) -> tuple[str, ...]:
-        encoder = profile.encoder
-        if Path(video_path).absolute() == Path(output_path).absolute():
-            raise ValueError("render output must not replace source video")
-        if source_height is not None and (type(source_height) is not int or source_height < 1):
-            raise ValueError("source_height must be a positive integer")
-        ass_filter = _ass_filter(str(ass_path), str(fonts_dir))
-        if source_height is not None and source_height < profile.minimum_output_height:
-            vf = f"scale=-2:{profile.minimum_output_height}:flags=lanczos:in_range=auto:out_range={encoder.color_range},{ass_filter}"
-        else:
-            vf = f"scale=in_range=auto:out_range={encoder.color_range},{ass_filter}"
-        return (self.executable, "-nostdin", "-i", str(video_path), "-vf", vf,
-                "-map", mapping.video_selector, "-map", mapping.audio_selector, "-sn", "-dn",
-                "-c:v", encoder.video_codec, "-crf", str(encoder.crf), "-preset", encoder.preset,
-                "-pix_fmt", encoder.pixel_format, "-color_range", encoder.color_range, "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
-                "-map_metadata", mapping.map_metadata, "-map_chapters", mapping.map_chapters,
-                "-movflags", encoder.movflags, "-n", str(output_path))
+        return (self.executable, "-nostdin", "-i", str(video_path), *_render_output_arguments(
+            video_path=video_path, ass_path=ass_path, fonts_dir=fonts_dir, output_path=output_path,
+            profile=profile, mapping=mapping, source_height=source_height,
+        ))
+
+    def build_clip_command(self, *, video_path: str, ass_path: str, fonts_dir: str, output_path: str,
+                           profile: RenderProfileDTO, start_ms: int, end_ms: int,
+                           mapping: RenderStreamMappingDTO = RenderStreamMappingDTO(),
+                           source_height: int | None = None) -> tuple[str, ...]:
+        if type(start_ms) is not int or type(end_ms) is not int or not 0 <= start_ms < end_ms:
+            raise ValueError("clip times must be integers with 0 <= start_ms < end_ms")
+        return (self.executable, "-nostdin", "-ss", _format_seconds(start_ms), "-i", str(video_path),
+                "-t", _format_seconds(end_ms - start_ms), *_render_output_arguments(
+                    video_path=video_path, ass_path=ass_path, fonts_dir=fonts_dir, output_path=output_path,
+                    profile=profile, mapping=mapping, source_height=source_height,
+                ))
 
     def render(self, command: tuple[str, ...], *, cwd: str) -> ProcessResult:
         if (not command or command[0] != self.executable or "-n" not in command
                 or any(argument in command for argument in ("-y", "-shortest"))):
             raise ValueError("render requires the canonical no-overwrite command")
         return self._text(command, cwd=cwd, timeout=self.timeout)
+
+    def audio_stream_sha256(self, path: str) -> str:
+        """Hash all audio streams as copied packets, through stdout."""
+        command = [self.executable, "-nostdin", "-v", "error", "-i", path, "-vn", "-sn", "-dn",
+                   "-map", "0:a", "-c:a", "copy", "-f", "hash", "-hash", "sha256", "-"]
+        result = self._text(command, timeout=self.timeout)
+        digest = re.fullmatch(r"SHA256=([0-9a-fA-F]{64})", result.stdout.strip())
+        if digest is None or result.stderr.strip():
+            raise RenderAdapterError("audio_hash_failed", "FFmpeg did not return a clean SHA-256 for the audio streams")
+        return digest.group(1).lower()
 
     def render_transparent_frame(self, ass_path: str, fonts_dir: str, width: int, height: int, time_ms: int,
                                  *, cwd: str | None = None) -> TransparentFrame:

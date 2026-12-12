@@ -7,7 +7,9 @@ from pathlib import Path
 from uuid import uuid4
 
 from archive_core.application import build_asset_workspace, build_pipeline_run_path
+from archive_core.domain import AssetId
 from infrastructure.infrastructure.artifacts import read_json, write_json
+from orchestration.domain.models import MediaSelection, PipelineCommand, RunIdentity
 
 
 class AssetBusyError(RuntimeError):
@@ -60,7 +62,66 @@ class LocalRunStore:
         path = build_pipeline_run_path(command.asset_id, Path(command.output_root).resolve(), run_id)
         receipt = read_json(path / "run.json")
         if (receipt.get("schema_version") != "pipeline.run.v1" or receipt.get("run_id") != run_id
-                or receipt.get("status") not in {"running", "succeeded", "failed", "reused"}
+                or receipt.get("status") not in {"running", "succeeded", "failed", "reused", "blocked"}
                 or not isinstance(receipt.get("input_identity"), dict) or not isinstance(receipt.get("stages"), list)):
             raise ValueError("invalid pipeline run receipt")
         return receipt
+
+
+def _parse_run_identity(asset_id: AssetId, run_id: str, receipt: dict) -> RunIdentity | None:
+    if (not isinstance(receipt, dict) or receipt.get("schema_version") != "pipeline.run.v1"
+            or receipt.get("run_id") != run_id or receipt.get("asset_id") != asset_id.value
+            or receipt.get("status") not in ("succeeded", "reused")):
+        return None
+    identity = receipt.get("input_identity")
+    if not isinstance(identity, dict) or identity.get("asset_id") != asset_id.value:
+        return None
+    locator, output_root, source = (identity[key] for key in ("locator", "output_root", "source_asset_id"))
+    model_bundle_path = identity.get("model_bundle_path")
+    if (not all(isinstance(value, str) and value.strip() for value in (locator, output_root, source))
+            or (model_bundle_path is not None
+                and (not isinstance(model_bundle_path, str) or not model_bundle_path.strip()))):
+        return None
+    selection = identity["selection"]
+    if selection is not None:
+        if not isinstance(selection, dict) or not isinstance(selection.get("chapter_numbers"), list):
+            return None
+        chapters = selection["chapter_numbers"]
+        if any(type(chapter) is not int for chapter in chapters):
+            return None
+        selection = MediaSelection(selection["start_ms"], selection["end_ms"], tuple(chapters))
+    source_asset_id = asset_id if source == asset_id.value else AssetId(*source.split(":"))
+    command = PipelineCommand(
+        asset_id, source_asset_id, locator, output_root, selection,
+        model_bundle_path=model_bundle_path, download_height=identity.get("download_height"),
+    )
+    return RunIdentity(
+        command.asset_id, command.source_asset_id, command.locator, command.output_root,
+        command.selection, command.model_bundle_path, command.download_height, run_id, receipt["status"],
+    )
+
+
+def load_latest_run_identity_from_store(asset_id: AssetId, output_root: str | Path) -> RunIdentity | None:
+    """Recover the latest successful run's command identity without modifying the workspace."""
+    workspace = build_asset_workspace(asset_id, Path(output_root).resolve())
+    runs = workspace / "pipeline_runs"
+    if workspace.is_symlink() or runs.is_symlink():
+        return None
+    try:
+        directories = tuple(runs.iterdir())
+    except OSError:
+        return None
+    candidates = []
+    for directory in directories:
+        path = directory / "run.json"
+        try:
+            if directory.is_symlink() or not directory.is_dir() or path.is_symlink() or not path.is_file():
+                continue
+            run_id = directory.name
+            identity = _parse_run_identity(asset_id, run_id, read_json(path))
+            if identity is not None:
+                candidates.append(((run_id[:15], path.stat().st_mtime_ns, run_id), identity))
+        except (OSError, ValueError, TypeError, KeyError):
+            continue
+    candidates.sort(key=lambda candidate: candidate[0], reverse=True)
+    return candidates[0][1] if candidates else None

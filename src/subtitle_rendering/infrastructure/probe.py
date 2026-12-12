@@ -17,6 +17,10 @@ class MediaProbeError(ValueError):
     """The media cannot be proved to satisfy the rendering contract."""
 
 
+class MediaProbeUnavailable(MediaProbeError):
+    """The probe executable could not be run."""
+
+
 def _integer(value: object, name: str) -> int:
     if type(value) is int:
         return value
@@ -149,9 +153,13 @@ class FfprobeMediaProbe:
     def _call(self, arguments: list[str]) -> str:
         try:
             result = self.process([self.executable, *arguments], timeout=self.timeout)
-        except (OSError, RuntimeError, KeyboardInterrupt) as exc:
+        except OSError as exc:
+            raise MediaProbeUnavailable("media probe could not be started") from exc
+        except (RuntimeError, ValueError, KeyboardInterrupt) as exc:
             raise MediaProbeError("media probe execution failed") from exc
-        if not result.ok or result.dry_run:
+        if result.dry_run or result.returncode == 127:
+            raise MediaProbeUnavailable("media probe executable was not run")
+        if not result.ok:
             raise MediaProbeError("media probe execution failed")
         if result.stderr.strip():
             raise MediaProbeError("media probe reported decoding or inspection errors")
@@ -171,6 +179,37 @@ class FfprobeMediaProbe:
         if not isinstance(data, dict):
             raise MediaProbeError("ffprobe JSON must be an object")
         return data
+
+    def _inspect(self, path: str) -> dict:
+        return self._json(["-v", "error", "-show_streams", "-show_format", "-of", "json", path])
+
+    @staticmethod
+    def _streams(streams: object) -> list[dict]:
+        if not isinstance(streams, list) or any(not isinstance(item, dict) for item in streams):
+            raise MediaProbeError("ffprobe JSON must contain a stream list")
+        return streams
+
+    def inspect_streams(self, path: str) -> list[dict]:
+        """Read stream metadata without decoding or applying the render input contract."""
+        return self._streams(self._inspect(path).get("streams"))
+
+    def inspect_duration_ms(self, path: str) -> int | None:
+        """Read container or video duration, if reported, without decoding."""
+        data = self._inspect(path)
+        container = data.get("format", {})
+        if not isinstance(container, dict):
+            raise MediaProbeError("ffprobe format must be an object")
+        duration = container.get("duration")
+        if duration in (None, "N/A"):
+            streams = self._streams(data.get("streams", []))
+            video = next((item for item in streams if item.get("codec_type") == "video"), {})
+            duration = video.get("duration")
+        if duration in (None, "N/A"):
+            return None
+        duration_ms = _seconds(duration, "preview duration") // 1000
+        if duration_ms <= 0:
+            raise MediaProbeError("preview duration must be positive")
+        return duration_ms
 
     def probe(self, path: str) -> RenderMediaDTO:
         data = self._json(["-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json", path])

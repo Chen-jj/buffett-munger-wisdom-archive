@@ -8,7 +8,9 @@ from archive_core.interfaces.bilingual import StageManifestDTO
 from infrastructure.infrastructure.artifacts import evidence, read_json
 from infrastructure.infrastructure.process import run_process
 from orchestration.application.workflow import PipelineService
-from orchestration.domain.models import StageInspection, STAGES
+from orchestration.domain.models import (
+    PipelineCommand, StageInspection, StageVerificationEntry, STAGES, WorkspaceVerificationSummary,
+)
 from .local import LocalAssetLock, LocalRunStore
 
 from acquisition.interfaces import AcquisitionCommand, build_acquisition_handler
@@ -20,18 +22,28 @@ from translation.interfaces import (
     TranslationCommand, BilingualPostprocessingCommand, build_translation_handler,
     build_bilingual_postprocessing_handler,
 )
-from subtitle_rendering.interfaces import SubtitleRenderingCommand, build_subtitle_rendering_handler, verify_subtitle_rendering
+from subtitle_rendering.interfaces import (
+    SubtitleRenderingCommand, build_subtitle_rendering_handler, verify_subtitle_rendering,
+    PreviewClipSpec, inspect_render_preflight, render_preview_clips, audit_rendered_media,
+)
+from quality_inspection.interfaces import (
+    QualityInspectionCommand, QualityInspectionR7Command, build_quality_inspection_handler,
+    verify_quality_inspection, refresh_quality_inspection_r7,
+)
 
 
 _MARKERS = {"acquisition": "acquisition_receipt.json", "media_download": "download_manifest.json",
             "media_derivation": "media_derivation_manifest.json", "transcription": "transcription_manifest.json",
             "source_chunking": "source_chunking_manifest.json", "translation": "translation_manifest.json",
             "bilingual_postprocessing": "bilingual_postprocessing_manifest.json", "srt_export": "srt_processing_manifest.json",
+            "quality_inspection": "quality_inspection_manifest.json",
             "subtitle_rendering": "subtitle_rendering_manifest.json"}
 _PARTIAL_OUTPUTS = {"acquisition": ("meta.json", "media_ref.json"), "media_download": ("video.mp4",),
                     "media_derivation": ("video.mp4",), "source_chunking": ("source_chunks.json",),
                     "translation": ("translation_result.json",), "bilingual_postprocessing": ("final_bilingual_draft.json",),
-                    "srt_export": ("english.srt", "chinese.srt", "bilingual.srt"), "subtitle_rendering": ("video_中文字幕.mp4",)}
+                    "srt_export": ("english.srt", "chinese.srt", "bilingual.srt"),
+                    "quality_inspection": ("qc/qc_report.json", "qc/qc_report.html"),
+                    "subtitle_rendering": ("video_中文字幕.mp4",)}
 
 
 class ProductionStage:
@@ -64,6 +76,8 @@ class ProductionStage:
                                                   str(workspace / "source_chunking_manifest.json"), str(workspace / "translation_manifest.json"))
         if self.name == "srt_export":
             return SrtProcessingCommand(command.asset_id.value, str(workspace / "bilingual_postprocessing_manifest.json"))
+        if self.name == "quality_inspection":
+            return QualityInspectionCommand(command.asset_id.value, str(workspace / "srt_processing_manifest.json"))
         return SubtitleRenderingCommand(command.asset_id.value, str(workspace / "srt_processing_manifest.json"))
 
     def _handler(self, command, process_runner=None):
@@ -84,6 +98,18 @@ class ProductionStage:
             return build_bilingual_postprocessing_handler(output_root=root, config_path=self.translation_config_path)
         if self.name == "srt_export":
             return build_srt_processing_handler(output_root=root)
+        if self.name == "quality_inspection":
+            runner = process_runner or run_process
+
+            def clip_renderer(*, clips, **kwargs):
+                specs = tuple(PreviewClipSpec(clip.clip_id, clip.start_ms, clip.end_ms, clip.output_filename)
+                              for clip in clips)
+                return render_preview_clips(clips=specs, process_runner=runner, **kwargs)
+
+            return build_quality_inspection_handler(
+                output_root=root, render_preflight=inspect_render_preflight,
+                clip_renderer=clip_renderer, media_auditor=audit_rendered_media,
+            )
         return build_subtitle_rendering_handler(output_root=root, process_runner=process_runner or run_process)
 
     def inspect(self, command):
@@ -91,6 +117,8 @@ class ProductionStage:
         marker = workspace / _MARKERS[self.name]
         if not marker.exists():
             partial = any((workspace / filename).exists() for filename in _PARTIAL_OUTPUTS.get(self.name, ()))
+            if self.name == "quality_inspection" and not partial:
+                partial = any(path.is_file() for path in (workspace / "qc/clips").rglob("*"))
             return StageInspection("conflict" if partial else "absent", reason="partial stage outputs without a successful manifest" if partial else "")
         try:
             if self.name == "media_download" and command.selection is None and not (workspace / "media_boundary.json").exists():
@@ -109,6 +137,10 @@ class ProductionStage:
                     raise ValueError(result.error_message)
             elif self.name == "srt_export":
                 result = verify_srt_export(stage_command, output_root=root)
+                if result.status == "failed":
+                    raise ValueError(result.error_message)
+            elif self.name == "quality_inspection":
+                result = verify_quality_inspection(stage_command, output_root=root)
                 if result.status == "failed":
                     raise ValueError(result.error_message)
             elif self.name == "subtitle_rendering":
@@ -134,24 +166,39 @@ class ProductionStage:
                 if command.selection is None:
                     boundary = evidence(workspace / "media_boundary.json")
                     bindings[boundary.path] = boundary.sha256
-            elif self.name == "subtitle_rendering":
-                for item in (*data["inputs"].values(), *data["outputs"].values()):
+            elif self.name in {"quality_inspection", "subtitle_rendering"}:
+                for item in data["inputs"].values():
                     bindings[item["path"]] = item["sha256"]
+                for item in data["outputs"].values():
+                    bindings[str(workspace / item["path"])] = item["sha256"]
+            if self.name == "quality_inspection":
+                gate_passed = bool(data.get("hard_redline_passed", False))
+                gate_reason = "" if gate_passed else (
+                    f"quality_inspection hard redline failed; inspect {data.get('qc_report_html_path')}"
+                )
+                return StageInspection(
+                    "verified", bindings, gate_passed=gate_passed, gate_reason=gate_reason,
+                    summary={"hard_redline_passed": data.get("hard_redline_passed"),
+                             "qc_report_html_path": data.get("qc_report_html_path"),
+                             "redlines": data.get("redlines"), "comparison_summary": data.get("comparison_summary")},
+                )
             return StageInspection("verified", bindings)
         except Exception as error:
             return StageInspection("conflict", reason=f"{self.name}: {error}")
 
     def run(self, command):
         stage_command = self._command(command)
-        counters = {name: 0 for name in ("download_calls", "media_derivation_encoding_calls", "render_encoding_calls")
-                    if self.name == {"download_calls": "media_download", "media_derivation_encoding_calls": "media_derivation",
-                                     "render_encoding_calls": "subtitle_rendering"}[name]}
+        counter = {"media_download": "download_calls", "media_derivation": "media_derivation_encoding_calls",
+                   "quality_inspection": "qc_clip_encoding_calls", "subtitle_rendering": "render_encoding_calls"}.get(self.name)
+        counters = {counter: 0} if counter else {}
 
         def observed_process(argv, **options):
             if self.name == "media_download" and "--retries" in argv and "-o" in argv:
                 counters["download_calls"] += 1
             if self.name == "media_derivation" and "-c:v" in argv and "-n" in argv:
                 counters["media_derivation_encoding_calls"] += 1
+            if self.name == "quality_inspection" and "-c:v" in argv:
+                counters["qc_clip_encoding_calls"] += 1
             if self.name == "subtitle_rendering" and "-c:v" in argv and "-n" in argv:
                 counters["render_encoding_calls"] += 1
             return run_process(argv, **options)
@@ -180,12 +227,38 @@ class ProductionStage:
                 counters["network_calls"] = data["network_calls"]
             data["counts"] = counters
         after = _stage_snapshot(workspace)
-        changed = tuple(sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path)))
-        data["observed_artifacts_changed"] = list(changed)
+        changed = _changed_artifacts(before, after)
+        data["observed_artifacts_changed"] = changed
         data["counts"]["artifact_files_changed"] = len(changed)
         if self.name == "media_download" and changed and data["status"] == "reused":
             data["status"] = "succeeded"  # Existing download + freshly published local frame evidence.
         return data
+
+    def refresh_r7(self, command: PipelineCommand, *, rendered_video_path: str,
+                   render_status: str = "succeeded") -> dict:
+        workspace = self._workspace(command)
+        marker = workspace / _MARKERS["quality_inspection"]
+        manifest = read_json(marker) if marker.exists() else {}
+        r7_status = manifest.get("r7_status")
+        if (render_status == "reused" and r7_status in {"passed", "failed"}
+                and rendered_video_path == manifest.get("rendered_video_path")):
+            return {"r7_passed": r7_status == "passed", "r7_status": r7_status,
+                    "redlines": manifest.get("redlines"), "hard_redline_passed": manifest.get("hard_redline_passed"),
+                    "qc_report_html_path": manifest.get("qc_report_html_path"), "rendered_video_path": rendered_video_path,
+                    "writes": 0, "status": "reused", "observed_artifacts_changed": []}
+
+        before = _stage_snapshot(workspace)
+        outcome = refresh_quality_inspection_r7(
+            QualityInspectionR7Command(command.asset_id.value, str(workspace / "srt_processing_manifest.json"),
+                                       rendered_video_path),
+            output_root=str(Path(command.output_root).resolve()), media_auditor=audit_rendered_media,
+        )
+        return {"r7_passed": outcome.r7_status == "passed", "r7_status": outcome.r7_status,
+                "redlines": outcome.redlines, "hard_redline_passed": outcome.hard_redline_passed,
+                "qc_report_html_path": outcome.qc_report_html_path, "rendered_video_path": rendered_video_path,
+                "writes": outcome.writes, "status": outcome.status, "error_category": outcome.error_category,
+                "error_message": outcome.error_message,
+                "observed_artifacts_changed": _changed_artifacts(before, _stage_snapshot(workspace))}
 
 
 def _stage_snapshot(workspace):
@@ -195,6 +268,43 @@ def _stage_snapshot(workspace):
     return {str(path): (path.stat().st_size, path.stat().st_mtime_ns)
             for path in workspace.rglob("*") if path.is_file() and "pipeline_runs" not in path.relative_to(workspace).parts
             and path.name != ".pipeline.lock"}
+
+
+def _changed_artifacts(before, after):
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+
+def inspect_workspace_stages_impl(command: PipelineCommand, *, runtime=None,
+                                  translation_config_path=None) -> WorkspaceVerificationSummary:
+    """Inspect all requested stages independently without acquiring locks."""
+    entries = []
+    qc = {}
+    rendered_video_path = None
+    first = STAGES.index(command.start_stage) if command.start_stage is not None else 0
+    for name in STAGES[first:STAGES.index(command.target_stage) + 1]:
+        if name == "media_derivation" and command.selection is None:
+            continue
+        stage = ProductionStage(name, runtime=runtime, translation_config_path=translation_config_path)
+        inspection = stage.inspect(command)
+        if inspection.status == "verified" and name == "quality_inspection":
+            qc = inspection.summary
+        if inspection.status == "verified" and name == "subtitle_rendering":
+            workspace = stage._workspace(command)
+            try:
+                manifest = read_json(workspace / _MARKERS[name])
+                if not isinstance(manifest, dict):
+                    raise ValueError("stage manifest is not a JSON object")
+                rendered_video_path = str(workspace / manifest["outputs"]["video"]["path"])
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                inspection = StageInspection("conflict", reason=f"{name}: {error}")
+        entries.append(StageVerificationEntry(name, inspection.status, inspection.reason, inspection.evidence))
+    return WorkspaceVerificationSummary(
+        asset_id=command.asset_id.value, stages=tuple(entries),
+        has_conflict=any(entry.status == "conflict" for entry in entries),
+        hard_redline_passed=qc.get("hard_redline_passed"), qc_report_html_path=qc.get("qc_report_html_path"),
+        redlines=qc.get("redlines"), comparison_summary=qc.get("comparison_summary"),
+        rendered_video_path=rendered_video_path,
+    )
 
 
 def build_pipeline_handler(*, runtime=None, translation_config_path=None):

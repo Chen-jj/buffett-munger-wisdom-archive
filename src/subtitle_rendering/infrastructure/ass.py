@@ -6,7 +6,9 @@ import math
 
 import pysubs2
 
-from archive_core.interfaces import ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, RenderScaledStyleDTO, SubtitleRenderPlanDTO
+from archive_core.interfaces import (
+    ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, RenderScaledStyleDTO, SubtitleRenderPlanDTO, project_ass_time_ms,
+)
 
 
 WORD_JOINER = "\u2060"
@@ -60,7 +62,8 @@ def chinese_margin_v(style: RenderScaledStyleDTO, english_line_count: int) -> in
     return english_margin_v(style) + english_line_count * english_line_pitch(style) + style.zh_en_gap
 
 
-def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> pysubs2.SSAFile:
+def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO,
+          window: tuple[int, int] | None = None) -> pysubs2.SSAFile:
     plan.validate_against_subtitle_plan(source)
     if plan.ass_serialization_version != ASS_SERIALIZATION_VERSION:
         raise AssGenerationError("The ASS plain-text serialization identity is unsupported.")
@@ -87,14 +90,24 @@ def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> pysubs
         ),
     }
     for cue, source_cue in zip(plan.cues, source.cues):
-        if cue.ass_end_ms > 35999990:
+        start_ms, end_ms = cue.ass_start_ms, cue.ass_end_ms
+        if window is not None:
+            clip_start, clip_end = window
+            start, end = max(cue.start_ms, clip_start), min(cue.end_ms, clip_end)
+            if end <= start:
+                continue
+            start_ms = project_ass_time_ms(start - clip_start)
+            end_ms = project_ass_time_ms(end - clip_start)
+            if end_ms <= start_ms:
+                continue
+        if end_ms > 35999990:
             raise AssGenerationError("The ASS timeline exceeds the supported serializer range.")
         chinese, english = cue.visual_lines(source_cue)
-        file.events.append(pysubs2.SSAEvent(start=cue.ass_start_ms, end=cue.ass_end_ms,
+        file.events.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
                                            text=r"\N".join(escape_literal(line) for line in chinese),
                                            style=CHINESE_STYLE_NAME, name=cue.id,
                                            marginv=chinese_margin_v(style, len(english))))
-        file.events.append(pysubs2.SSAEvent(start=cue.ass_start_ms, end=cue.ass_end_ms,
+        file.events.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
                                            text=r"\N".join(escape_literal(line) for line in english),
                                            style=ENGLISH_STYLE_NAME, name=cue.id, marginv=0))
     return file
@@ -113,6 +126,11 @@ class Pysubs2AssCodec:
             raise
         except (ValueError, TypeError, KeyError, OverflowError) as error:
             raise AssGenerationError("The canonical ASS could not be generated.") from error
+
+    def encode_clip(self, plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO,
+                    start_ms: int, end_ms: int) -> bytes:
+        """Encode overlapping cue rows at clip-relative ASS times."""
+        return _file(plan, source, (start_ms, end_ms)).to_string("ass").encode("utf-8")
 
     def validate(self, data: bytes, plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> None:
         try:
