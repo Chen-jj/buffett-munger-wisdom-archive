@@ -21,7 +21,10 @@ from archive_core.interfaces import (
 from archive_core.interfaces.subtitles import SrtExportReportDTO
 
 from .ports import MediaProbe, RenderingArtifactStore
-from archive_core.interfaces.bilingual import (ChunkTranslationResultDTO, FinalBilingualDraftDTO, MediaBoundaryDTO, SourceChunkPlanDTO, StageManifestDTO)
+from archive_core.interfaces.bilingual import (
+    ChunkTranslationResultDTO, FinalBilingualDraftDTO, MediaBoundaryDTO, SourceChunkPlanDTO,
+    StageManifestDTO, chinese_display_groups,
+)
 
 
 class RenderingInputError(ValueError):
@@ -107,6 +110,13 @@ def _dto(dtype: type, data: Mapping[str, Any]):
     return value
 
 
+def _srt_timestamp(ms: int) -> str:
+    hours, remainder = divmod(ms, 3600000)
+    minutes, remainder = divmod(remainder, 60000)
+    seconds, millis = divmod(remainder, 1000)
+    return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
+
+
 def load_render_inputs(*, asset_id: str, srt_processing_manifest_path: str,
                        artifacts: RenderingArtifactStore, probe: MediaProbe,
                        output_root: str) -> ValidatedRenderInputs:
@@ -168,7 +178,7 @@ def load_render_inputs(*, asset_id: str, srt_processing_manifest_path: str,
                     raise ValueError("upstream evidence escapes workspace")
                 check(evidence.path, evidence)
             required = {"source_chunking": ("source_alignment",), "translation": ("source_alignment", "source_chunks"),
-                        "bilingual_postprocessing": ("source_alignment", "source_chunks", "translation_result")}[stage]
+                        "bilingual_postprocessing": ("source_alignment", "source_chunks", "translation_result", "video")}[stage]
             if any(upstream.inputs.get(name) != manifest.inputs[name] for name in required):
                 raise ValueError("upstream source binding differs")
         source = FinalBilingualDraftDTO.from_dict(read(path(ArtifactType.FINAL_BILINGUAL_DRAFT)))
@@ -184,19 +194,19 @@ def load_render_inputs(*, asset_id: str, srt_processing_manifest_path: str,
                 or boundaries.video_sha256 != manifest.inputs["video"].sha256):
             raise ValueError("authoritative draft source chain differs")
         # The exports are plain logical lines, not a second content authority.
-        for language, kind in (("english", ArtifactType.ENGLISH_SRT), ("chinese", ArtifactType.CHINESE_SRT), ("bilingual", ArtifactType.BILINGUAL_SRT)):
+        for kind, rows in (
+            (ArtifactType.ENGLISH_SRT, [(cue.start_ms, cue.end_ms, cue.english_text) for cue in source.cues]),
+            (ArtifactType.CHINESE_SRT, [(group[0].start_ms, group[-1].end_ms, group[0].chinese_text)
+                                       for group in chinese_display_groups(source.cues)]),
+            (ArtifactType.BILINGUAL_SRT, [(cue.start_ms, cue.end_ms, cue.chinese_text + "\n" + cue.english_text)
+                                         for cue in source.cues]),
+        ):
             raw = artifacts.read_bytes(path(kind)).decode("utf-8")
             blocks = raw.rstrip("\n").split("\n\n")
-            if len(blocks) != len(source.cues):
+            if len(blocks) != len(rows):
                 raise ValueError("SRT cue count differs from final draft")
-            for position, (block, cue) in enumerate(zip(blocks, source.cues), 1):
-                def stamp(ms):
-                    hours, remainder = divmod(ms, 3600000)
-                    minutes, remainder = divmod(remainder, 60000)
-                    seconds, millis = divmod(remainder, 1000)
-                    return f"{hours:02}:{minutes:02}:{seconds:02},{millis:03}"
-                content = cue.english_text if language == "english" else cue.chinese_text if language == "chinese" else cue.chinese_text + "\n" + cue.english_text
-                if block != f"{position}\n{stamp(cue.start_ms)} --> {stamp(cue.end_ms)}\n{content}":
+            for position, (block, (start_ms, end_ms, content)) in enumerate(zip(blocks, rows), 1):
+                if block != f"{position}\n{_srt_timestamp(start_ms)} --> {_srt_timestamp(end_ms)}\n{content}":
                     raise ValueError("SRT body/timing differs from authoritative draft")
         srt_report = read(path(ArtifactType.SRT_PROCESSING_REPORT))
         SrtExportReportDTO.from_dict(srt_report).validate_against_draft(source)

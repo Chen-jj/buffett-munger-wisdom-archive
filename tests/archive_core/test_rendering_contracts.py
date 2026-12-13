@@ -16,6 +16,7 @@ from archive_core.interfaces import (
     RenderVideoStreamDTO, SubtitleRenderManifestDTO, SubtitleRenderPlanDTO,
     SubtitleRenderReportDTO, project_ass_time_ms, RENDER_LAYOUT_VERSION, scale_render_style, target_canvas_dimensions, round_half_up_scaled, round_half_up_scaled_float,
 )
+from archive_core.interfaces.rendering import visual_line_edge_punctuation_problems
 from tests.support.current_bilingual import source_plan
 
 
@@ -88,13 +89,19 @@ def test_ass_projection_is_half_up_not_bankers_rounding(source, projected):
     assert project_ass_time_ms(source) == projected
     assert abs(source - projected) <= 5
     assert ASS_TIMING_POLICY == "nearest-centisecond-half-up.v1"
-    assert ASS_SERIALIZATION_VERSION == "bilingual-ass.dual-style.v2"
+    assert ASS_SERIALIZATION_VERSION == "bilingual-ass.dual-style.v3"
 
 
 @pytest.mark.parametrize("value", (True, False, -1, 1.5, "5", None))
 def test_ass_projection_requires_non_negative_integer(value):
     with pytest.raises(ValueError):
         project_ass_time_ms(value)
+
+
+def test_visual_line_edge_rules_allow_internal_open_quote_but_reject_trailing_opener():
+    assert visual_line_edge_punctuation_problems("他说“计划开始", "chinese", 0) == 0
+    assert visual_line_edge_punctuation_problems("计划开始，他说“", "chinese", 0) == 1
+    assert visual_line_edge_punctuation_problems("”他说“", "chinese", 0) == 2
 
 
 @pytest.mark.parametrize("change", (
@@ -133,6 +140,37 @@ def test_source_text_and_milliseconds_remain_authoritative():
     assert plan.cues[0].ass_end_ms == 1220
     assert "completed_at" not in plan.to_dict()
     assert "argv" not in plan.to_dict()
+
+
+def test_render_plan_requires_group_lock_and_authoritative_group_id():
+    source = source_plan()
+    first_source, last_source = tuple(replace(cue, chinese_display_group_id="dg1", chinese_text="同意")
+                                      for cue in source.cues)
+    grouped_source = replace(source, cues=(first_source, last_source))
+    plan = render_plan()
+    grouped_cues = tuple(replace(cue, chinese_display_group_id="dg1", chinese_margin_v_english_lines=2,
+                                 chinese_text_sha256=hashlib.sha256("同意".encode()).hexdigest(),
+                                 chinese_break_offsets=(), chinese_lines=cue.chinese_lines[:1])
+                         for cue in plan.cues)
+    grouped_plan = replace(plan, cues=grouped_cues)
+    grouped_plan.validate_against_subtitle_plan(grouped_source)
+    grouped_summary = replace(summary(), chinese_line_counts=(2, 0), four_line_cue_count=0,
+                              display_merge_group_count=1)
+    grouped_summary.validate_against_plan(grouped_plan)
+    with pytest.raises(ValueError, match="merged display group count"):
+        replace(grouped_summary, display_merge_group_count=0).validate_against_plan(grouped_plan)
+    with pytest.raises(ValueError, match="authoritative Chinese display group"):
+        grouped_plan.validate_against_subtitle_plan(source)
+    with pytest.raises(ValueError, match="maximum English line count"):
+        replace(grouped_plan, cues=(grouped_cues[0], replace(grouped_cues[1], chinese_margin_v_english_lines=1)))
+    with pytest.raises(ValueError, match="one text fingerprint"):
+        replace(grouped_plan, cues=(grouped_cues[0], replace(grouped_cues[1], chinese_text_sha256="b" * 64)))
+    with pytest.raises(ValueError, match="one visual line"):
+        replace(plan.cues[0], chinese_display_group_id="dg1")
+    for updates in ({"schema_version": "subtitle-rendering.plan.v2"},
+                    {"ass_serialization_version": "bilingual-ass.dual-style.v2"}):
+        with pytest.raises(ValueError, match="unsupported"):
+            SubtitleRenderPlanDTO.from_dict({**grouped_plan.to_dict(), **updates})
 
 
 @pytest.mark.parametrize("field", ("chinese_text_sha256", "english_text_sha256"))
@@ -341,11 +379,14 @@ def test_public_plan_only_permits_ellipsis_at_authoritative_chinese_cue_start(la
     first = replace(source.cues[0], **{f"{language}_text": text})
     source = replace(source, cues=(first, source.cues[1]))
     plan = render_plan()
-    cue = replace(plan.cues[0], **{
+    changes = {
         f"{language}_text_sha256": hashlib.sha256(text.encode()).hexdigest(),
         f"{language}_break_offsets": offsets,
         f"{language}_lines": getattr(plan.cues[0], f"{language}_lines")[:len(offsets) + 1],
-    })
+    }
+    if language == "english":
+        changes["chinese_margin_v_english_lines"] = len(offsets) + 1
+    cue = replace(plan.cues[0], **changes)
     plan = replace(plan, cues=(cue, plan.cues[1]))
     if accepted:
         plan.validate_against_subtitle_plan(source)

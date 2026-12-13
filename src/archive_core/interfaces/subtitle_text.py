@@ -1,13 +1,15 @@
-"""Frozen Unicode 14 text-boundary rules shared by subtitle provenance consumers.
+"""Shared subtitle text boundaries, v6 style diagnostics and Chinese numbers.
 
 The mark ranges are Unicode 14.0.0 general categories Mn/Mc/Me, captured from
-Python 3.11 once at implementation time. No runtime Unicode database is consulted.
-This is a combining-sequence guard, not a full Unicode grapheme segmenter.
+Python 3.11 for the combining-sequence guard.
 """
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+from decimal import Decimal
 import re
+from unicodedata import normalize
 
 
 _LAYOUT_WHITESPACE_RE = re.compile(
@@ -128,3 +130,116 @@ def character_boundaries(text: str) -> tuple[int, ...]:
     if text:
         result.append(len(text))
     return tuple(result)
+
+
+_HAN = r"[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
+_ASCII_ALNUM = r"[A-Za-z0-9]"
+_STYLE_PATTERNS = {
+    "forbidden_dash": re.compile(r"—|--"),
+    "bad_ellipsis": re.compile(r"……|\.\.\.|⋯|^…[\s\S]"),
+    "trailing_forbidden_punct": re.compile(r"[。，、]$"),
+    "semicolon_used": re.compile(r"[；;]"),
+    "dangling_colon": re.compile(r"[：:]$"),
+    "stacked_punct": re.compile(r"[!?！？]{2}"),
+    "fullwidth_alnum": re.compile(r"[０-９Ａ-Ｚａ-ｚ％]"),
+    "cjk_latin_space": re.compile(rf"{_HAN}\s+{_ASCII_ALNUM}|{_ASCII_ALNUM}\s+{_HAN}"),
+    "wrong_middle_dot": re.compile(r"[・•]"),
+}
+_ASCII_PARENTHETICAL = re.compile(r"\([ -'*-~]*[A-Za-z0-9][ -'*-~]*\)")
+_ASCII_COMMA = re.compile(r"(?<=[A-Za-z0-9]),(?=\s*[A-Za-z0-9])")
+_ASCII_SENTENCE_PUNCT = re.compile(r"(?<=[A-Za-z])[?!]")
+V6_STYLE_CODES = (
+    "forbidden_dash", "bad_ellipsis", "trailing_forbidden_punct", "semicolon_used",
+    "dangling_colon", "stacked_punct", "halfwidth_punct", "fullwidth_alnum",
+    "cjk_latin_space", "wrong_middle_dot", "unclosed_cross_cue_quote",
+)
+
+
+def _has_halfwidth_punctuation(text: str) -> bool:
+    text = _ASCII_PARENTHETICAL.sub("A", text)
+    text = _ASCII_COMMA.sub("", text)
+    text = _ASCII_SENTENCE_PUNCT.sub("", text)
+    return any(character in text for character in ",()?!")
+
+
+def v6_style_violation_codes(
+    texts: Iterable[str], *, check_cross_cue_quotes: bool = True,
+) -> tuple[tuple[str, ...], ...]:
+    """Return ordered v6 style codes for each successive Chinese display text."""
+    cue_codes = []
+    open_quotes = {"“": [], "《": []}
+    closing_quotes = {"”": "“", "》": "《"}
+    for index, text in enumerate(texts):
+        chinese = text.strip()
+        codes = {code for code, pattern in _STYLE_PATTERNS.items() if pattern.search(chinese)}
+        if _has_halfwidth_punctuation(chinese):
+            codes.add("halfwidth_punct")
+        if check_cross_cue_quotes:
+            for character in chinese:
+                if character in open_quotes:
+                    open_quotes[character].append(index)
+                elif character in closing_quotes:
+                    stack = open_quotes[closing_quotes[character]]
+                    if stack:
+                        stack.pop()
+                    else:
+                        codes.add("unclosed_cross_cue_quote")
+        cue_codes.append(codes)
+
+    for stack in open_quotes.values():
+        for index in stack:
+            cue_codes[index].add("unclosed_cross_cue_quote")
+    return tuple(tuple(code for code in V6_STYLE_CODES if code in codes) for codes in cue_codes)
+
+
+_ARABIC_MAGNITUDE = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+"
+_DIGITS_ZH = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+_SMALL_SCALE_ZH = {"十": 10, "百": 100, "千": 1000}
+_DIGIT_RUN_ZH = "[零〇一二两三四五六七八九]+"
+_NUMBER_ZH_TOKEN = re.compile(rf"{_ARABIC_MAGNITUDE}|{_DIGIT_RUN_ZH}|[十百千万亿点半几]")
+_NUMBER_ZH = re.compile(
+    rf"(?P<percent>百分之\s*)?(?P<negative>零下负?|负|(?<![0-9零〇一二两三四五六七八九十百千万亿])-)?"
+    rf"(?P<value>(?:(?:{_ARABIC_MAGNITUDE})|[零〇一二两三四五六七八九十百千万亿点半几])+)(?P<suffix>\s*%)?",
+)
+
+
+def _chinese_value(expression: str) -> Decimal:
+    for scale, multiplier in (("亿", 10**8), ("万", 10**4)):
+        if scale in expression:
+            left, _, right = expression.rpartition(scale)
+            return (_chinese_value(left) if left else 1) * multiplier + _chinese_value(right)
+
+    if "点" in expression:
+        if expression[-1] in _SMALL_SCALE_ZH:
+            return _chinese_value(expression[:-1]) * _SMALL_SCALE_ZH[expression[-1]]
+        left, _, right = expression.partition("点")
+        digits = right.translate(_DIGITS_ZH)
+        if digits.isascii() and digits.isdecimal():
+            return _chinese_value(left) + Decimal("0." + digits)
+        raise ValueError("invalid Chinese decimal fraction")
+    if expression == "一半":
+        return Decimal("0.5")
+    total = Decimal(0)
+    pending = None
+    for token in _NUMBER_ZH_TOKEN.findall(expression):
+        if token in _SMALL_SCALE_ZH:
+            total += (1 if pending is None else pending) * _SMALL_SCALE_ZH[token]
+            pending = None
+        else:
+            pending = Decimal("0.5" if token == "半" else token.translate(_DIGITS_ZH).replace(",", ""))
+    return total + (pending or 0)
+
+
+def normalized_chinese_numbers(text: str) -> set[tuple[Decimal, bool]]:
+    """Return definite signed values and percentage markers from Chinese text."""
+    values = set()
+    for match in _NUMBER_ZH.finditer(normalize("NFKC", text)):
+        expression = match["value"]
+        if "几" in expression:
+            continue
+        try:
+            value = _chinese_value(expression)
+        except ValueError:
+            continue
+        values.add((-value if match["negative"] else value, bool(match["percent"] or match["suffix"])))
+    return values

@@ -6,7 +6,7 @@ import json
 
 from archive_core.domain import ArtifactType, canonical_filename
 from archive_core.interfaces.subtitles import SrtExportReportDTO
-from archive_core.interfaces.bilingual import ArtifactEvidenceDTO, StageManifestDTO
+from archive_core.interfaces.bilingual import ArtifactEvidenceDTO, StageManifestDTO, chinese_display_groups
 from archive_core.interfaces.bilingual_timing import chinese_half_units, empty_frame_count
 from .inputs import load_subtitle_inputs, SubtitleInputError
 from .ports import SrtCue
@@ -34,20 +34,30 @@ class SrtProcessingRunResult:
 
 def export_report(draft):
     findings = []
-    def warning(code, cue, observed):
+    groups = chinese_display_groups(draft.cues)
+    group_ends = {group[0].id: group[-1].end_ms for group in groups}
+
+    def warning(code, cue, observed, *, end_ms=None):
         findings.append({"code": code, "severity": "warning", "cue_id": cue.id,
-                         "start_ms": cue.start_ms, "end_ms": cue.end_ms, "observed": observed})
+                         "start_ms": cue.start_ms, "end_ms": cue.end_ms if end_ms is None else end_ms,
+                         "observed": observed})
     for position, cue in enumerate(draft.cues):
         duration = cue.end_ms - cue.start_ms
-        units = chinese_half_units(cue.chinese_text)
         if len(cue.english_text) > ENGLISH_MAX_CHARACTERS:
             warning("english.capacity", cue, {"characters": len(cue.english_text), "limit": ENGLISH_MAX_CHARACTERS})
         if len(cue.english_text) * 1000 > duration * ENGLISH_CPS_LIMIT:
             warning("reading.english_cps", cue, {"characters": len(cue.english_text), "duration_ms": duration, "limit": ENGLISH_CPS_LIMIT})
-        if units * 1000 > duration * (2 * CHINESE_CPS_LIMIT):
-            warning("reading.chinese_cps", cue, {"half_units": units, "duration_ms": duration, "limit": CHINESE_CPS_LIMIT})
-        if units > 2 * CHINESE_LINE_TARGET_UNITS:
-            warning("reading.chinese_length", cue, {"half_units": units, "target_half_units": 2 * CHINESE_LINE_TARGET_UNITS})
+        group_end = group_ends.get(cue.id)
+        if group_end is not None:
+            chinese_duration = group_end - cue.start_ms
+            units = chinese_half_units(cue.chinese_text)
+            if units * 1000 > chinese_duration * (2 * CHINESE_CPS_LIMIT):
+                warning("reading.chinese_cps", cue, {"half_units": units, "duration_ms": chinese_duration,
+                                                    "limit": CHINESE_CPS_LIMIT}, end_ms=group_end)
+            if units > 2 * CHINESE_LINE_TARGET_UNITS:
+                warning("reading.chinese_length", cue, {"half_units": units,
+                                                       "target_half_units": 2 * CHINESE_LINE_TARGET_UNITS},
+                        end_ms=group_end)
         if duration < MIN_CHUNK_DURATION_MS or duration > MAX_CHUNK_DURATION_MS:
             warning("timing.display_duration", cue, {"duration_ms": duration, "minimum_ms": MIN_CHUNK_DURATION_MS, "maximum_ms": MAX_CHUNK_DURATION_MS})
         if position + 1 < len(draft.cues):
@@ -55,11 +65,9 @@ def export_report(draft):
             if count is None or count < 2:
                 warning("timing.frame_gap_unverified" if count is None else "timing.short_frame_gap", cue,
                         {"empty_frames": count, "minimum": 2})
-    data = {"schema_version": "subtitle.export-report.v1", "asset_id": draft.asset_id,
-            "status": "succeeded", "findings": findings,
-            "summary": {"cue_count": len(draft.cues), "warning_count": len(findings)},
-            "semantic_review": "not_run"}
-    result = SrtExportReportDTO.from_dict(data)
+    result = SrtExportReportDTO(draft.asset_id, "succeeded", tuple(findings), {
+        "cue_count": len(draft.cues), "chinese_group_count": len(groups), "warning_count": len(findings),
+    })
     result.validate_against_draft(draft)
     return result.to_dict()
 
@@ -83,17 +91,22 @@ class SrtProcessingWorkflow:
         payloads = {}
         for name in ("english", "chinese", "bilingual"):
             data = self.codec.encode(inputs.draft, name)
-            expected = tuple(
-                SrtCue(position, cue.start_ms, cue.end_ms,
-                       cue.english_text if name == "english" else cue.chinese_text if name == "chinese"
-                       else cue.chinese_text + "\n" + cue.english_text)
-                for position, cue in enumerate(inputs.draft.cues, 1)
-            )
+            if name == "chinese":
+                expected = tuple(
+                    SrtCue(position, group[0].start_ms, group[-1].end_ms, group[0].chinese_text)
+                    for position, group in enumerate(chinese_display_groups(inputs.draft.cues), 1)
+                )
+            else:
+                expected = tuple(
+                    SrtCue(position, cue.start_ms, cue.end_ms,
+                           cue.english_text if name == "english" else cue.chinese_text + "\n" + cue.english_text)
+                    for position, cue in enumerate(inputs.draft.cues, 1)
+                )
             if self.codec.decode(data) != expected:
                 raise SrtProcessingWorkflowError("codec did not preserve authoritative text and timing")
             payloads[name + "_srt"] = data
         payloads["report"] = metadata_bytes(report)
-        identity = {"codec": dict(self.codec.identity), "projection": "authoritative-logical-lines.v1"}
+        identity = {"codec": dict(self.codec.identity), "projection": "authoritative-display-groups.v2"}
         occupied = [self.artifacts.exists(path) for path in paths.values()]
         status, writes = "succeeded", 5
         if any(occupied) and not overwrite:

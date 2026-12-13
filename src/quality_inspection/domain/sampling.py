@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
+from archive_core.interfaces.bilingual import chinese_display_groups
 from archive_core.interfaces.bilingual_timing import chinese_half_units
 
 from .models import CueRecord, PreflightCueMetric, PreviewClipCandidate
@@ -86,15 +87,21 @@ def _reading_targets(cues: tuple[CueRecord, ...]) -> list[_RiskTarget]:
     positive = [cue for cue in cues if cue.final_end_ms > cue.start_ms]
     if not positive:
         return []
-    fastest = min(positive, key=lambda cue: (
-        -chinese_half_units(cue.chinese_text) / (cue.final_end_ms - cue.start_ms),
-        cue.start_ms, cue.cue_id,
-    ))
+    groups = [group for group in chinese_display_groups(cues) if group[-1].final_end_ms > group[0].start_ms]
     shortest = min(positive, key=lambda cue: (
         cue.final_end_ms - cue.start_ms, cue.start_ms, cue.cue_id,
     ))
     dimension = "reading_flash_extreme"
-    targets = [_cue_target(dimension, fastest, "highest_chinese_cps", "Highest Chinese reading speed")]
+    targets = []
+    if groups:
+        fastest = min(groups, key=lambda group: (
+            -chinese_half_units(group[0].chinese_text) / (group[-1].final_end_ms - group[0].start_ms),
+            group[0].start_ms, group[0].cue_id,
+        ))
+        targets.append(_RiskTarget(
+            dimension, fastest[0].start_ms, fastest[-1].final_end_ms, tuple(cue.cue_id for cue in fastest),
+            ("highest_chinese_cps",), "Highest Chinese reading speed",
+        ))
     if shortest.final_end_ms - shortest.start_ms < 834:
         targets.append(_cue_target(dimension, shortest, "short_cue", "Shortest cue under 834 ms"))
     return targets
@@ -130,6 +137,8 @@ def _postprocessing_targets(
 ) -> list[_RiskTarget]:
     targets = []
     for window in windows:
+        if len(targets) == 2 and window.get("pass") != 2:
+            continue
         if not postprocessing_window_changed(window):
             continue
         first_word = _word_number(window.get("first_word_id"))
@@ -166,11 +175,16 @@ def _postprocessing_targets(
             targets.append(_RiskTarget(
                 "adr0034_postprocessing_change", start, end,
                 tuple(sorted(cue_ids)), tuple(window.get("triggers") or ("postprocessing_change",)),
-                "Applied ADR-0034 postprocessing change",
+                "Applied ADR-0038 Chinese display merge" if window.get("pass") == 2
+                else "Applied ADR-0034 postprocessing change",
             ))
-        if len(targets) == 2:
-            break
-    return targets
+            if len(targets) >= 2 and any("display_merge" in target.codes for target in targets):
+                break
+    # Keep a representative applied merge even when Pass 1 has many earlier edits.
+    merge_index = next((i for i, target in enumerate(targets) if "display_merge" in target.codes), None)
+    if merge_index is not None and merge_index >= 2:
+        return [targets[0], targets[merge_index]]
+    return targets[:2]
 
 
 def _snap(boundaries: tuple[int, ...], desired: int, lower: int, upper: int) -> int:
@@ -183,11 +197,55 @@ def _snap(boundaries: tuple[int, ...], desired: int, lower: int, upper: int) -> 
     return min(nearby, key=lambda boundary: (abs(boundary - desired), boundary))
 
 
+def _safe_clip_bounds(
+    preferred: tuple[int, int], start_bounds: tuple[int, int], end_bounds: tuple[int, int],
+    minimum: int, maximum: int, display_spans: tuple[tuple[int, int], ...],
+) -> tuple[int, int] | None:
+    def is_safe(time: int) -> bool:
+        return not any(first < time < last for first, last in local_spans)
+
+    start_min, start_max = start_bounds
+    end_min, end_max = end_bounds
+    local_spans = [(first, last) for first, last in display_spans
+                   if first < end_max and start_min < last]
+    desired_start, desired_end = preferred
+    if is_safe(desired_start) and is_safe(desired_end):
+        return preferred
+
+    # Feasibility changes at the group edges and those edges shifted by a clip length bound.
+    edges = {time for span in local_spans for time in span}
+    starts = {desired_start, start_min, start_max, *edges}
+    for edge in (*edges, end_min, end_max, desired_end):
+        starts.update((edge - minimum, edge - maximum))
+    choices = []
+    for start in starts:
+        if not start_min <= start <= start_max or not is_safe(start):
+            continue
+        lower, upper = max(end_min, start + minimum), min(end_max, start + maximum)
+        if lower > upper:
+            continue
+        end = min(max(desired_end, lower), upper)
+        for first, last in local_spans:
+            if first < end < last:
+                ends = [edge for edge in (first, last) if lower <= edge <= upper]
+                if not ends:
+                    break
+                end = min(ends, key=lambda edge: (abs(edge - desired_end), -edge))
+                choices.append((start, end))
+                break
+        else:
+            choices.append((start, end))
+    return min(choices, key=lambda bounds: (
+        abs(bounds[0] - desired_start) + abs(bounds[1] - desired_end),
+        bounds[0], -bounds[1],
+    ), default=None)
+
+
 def _risk_bounds(
     start: int, end: int, duration_ms: int,
     sentence_starts: tuple[int, ...], sentence_ends: tuple[int, ...],
-    limit_ms: int,
-) -> tuple[int, int]:
+    limit_ms: int, display_spans: tuple[tuple[int, int], ...],
+) -> tuple[int, int] | None:
     minimum = min(duration_ms, _MIN_RISK_MS)
     maximum = max(limit_ms, end - start)
     desired_length = min(duration_ms, maximum, max(minimum, end - start + 6_000))
@@ -195,12 +253,14 @@ def _risk_bounds(
     desired_end = desired_start + desired_length
     left = _snap(sentence_starts, desired_start, max(0, end - maximum), min(start, duration_ms - minimum))
     right = _snap(sentence_ends, desired_end, max(end, left + minimum), min(duration_ms, left + maximum))
-    return left, right
+    return _safe_clip_bounds((left, right), (0, start), (end, duration_ms),
+                             minimum, maximum, display_spans)
 
 
 def _risk_windows(
     targets: list[_RiskTarget], duration_ms: int,
     sentence_starts: tuple[int, ...], sentence_ends: tuple[int, ...],
+    display_spans: tuple[tuple[int, int], ...],
 ) -> list[_RiskWindow]:
     windows = []
     for target in targets:
@@ -208,10 +268,10 @@ def _risk_windows(
         if start >= end:
             continue
         target = replace(target, start_ms=start, end_ms=end)
-        left, right = _risk_bounds(
-            start, end, duration_ms, sentence_starts, sentence_ends, _MAX_RISK_MS,
-        )
-        windows.append(_RiskWindow(left, right, (target,)))
+        bounds = _risk_bounds(start, end, duration_ms, sentence_starts, sentence_ends,
+                              _MAX_RISK_MS, display_spans)
+        if bounds is not None:
+            windows.append(_RiskWindow(*bounds, (target,)))
 
     merged: list[_RiskWindow] = []
     latest_expanded_end = 0
@@ -225,11 +285,15 @@ def _risk_windows(
                 ceiling = _MAX_RISK_MS if end - start <= _MAX_RISK_MS else _MAX_MERGED_RISK_MS
                 left, right = min(previous.start_ms, window.start_ms), max(previous.end_ms, window.end_ms)
                 if right - left > ceiling:
-                    left, right = _risk_bounds(start, end, duration_ms, sentence_starts, sentence_ends, ceiling)
-                merged[-1] = _RiskWindow(left, right, combined)
-                # Context trimming must not change the gap to the next expanded window.
-                latest_expanded_end = max(latest_expanded_end, window.end_ms)
-                continue
+                    bounds = _risk_bounds(start, end, duration_ms, sentence_starts, sentence_ends,
+                                          ceiling, display_spans)
+                else:
+                    bounds = left, right
+                if bounds is not None:
+                    merged[-1] = _RiskWindow(*bounds, combined)
+                    # Context trimming must not change the gap to the next expanded window.
+                    latest_expanded_end = max(latest_expanded_end, window.end_ms)
+                    continue
         merged.append(window)
         latest_expanded_end = window.end_ms
     return merged
@@ -238,7 +302,8 @@ def _risk_windows(
 def _continuous_bounds(
     asset_id: str, index: int, left: int, right: int, remaining_ms: int,
     starts: tuple[int, ...], ends: tuple[int, ...],
-) -> tuple[int, int]:
+    display_spans: tuple[tuple[int, int], ...],
+) -> tuple[int, int] | None:
     maximum = min(_MAX_CONTINUOUS_MS, right - left, remaining_ms - (3 - index) * _MIN_CONTINUOUS_MS)
     seed = sha256(f"{asset_id}:{index}".encode()).digest()
     length = _MIN_CONTINUOUS_MS + int.from_bytes(seed[:8], "big") % (maximum - _MIN_CONTINUOUS_MS + 1)
@@ -248,7 +313,8 @@ def _continuous_bounds(
                   min(right - _MIN_CONTINUOUS_MS, desired_start + 3_000))
     end = _snap(ends, desired_end, max(start + _MIN_CONTINUOUS_MS, desired_end - 3_000),
                 min(right, start + maximum, desired_end + 3_000))
-    return start, end
+    return _safe_clip_bounds((start, end), (left, right - _MIN_CONTINUOUS_MS), (left, right),
+                             _MIN_CONTINUOUS_MS, maximum, display_spans)
 
 
 def select_preview_clips(
@@ -264,12 +330,15 @@ def select_preview_clips(
             0, duration_ms, "clip_01_full_preview.mp4", tuple(cue.cue_id for cue in ordered), (),
         ),)
 
+    merged_groups = tuple(group for group in chinese_display_groups(cues) if len(group) > 1)
+    display_spans = tuple((group[0].start_ms, group[-1].final_end_ms) for group in merged_groups)
     sentence_starts = tuple(sorted({sentence["start_ms"] for sentence in alignment_sentences}))
     sentence_ends = tuple(sorted({sentence["end_ms"] for sentence in alignment_sentences}))
     cues_by_id = {cue.cue_id: cue for cue in ordered}
+    cue_order = {cue.cue_id: index for index, cue in enumerate(ordered)}
     targets = [
         *_layout_targets(cue_metrics, cues_by_id),
-        *_reading_targets(ordered),
+        *_reading_targets(cues),
         *_hit_targets(
             number_mismatch_hits, "number_unit_cross_screen", "Possible bilingual number mismatch",
             "number_mismatch", cues_by_id,
@@ -279,9 +348,19 @@ def select_preview_clips(
         ),
         *_postprocessing_targets(postprocessing_windows, ordered, alignment_sentences),
     ]
+    for index, target in enumerate(targets):
+        for group, (first, last) in zip(merged_groups, display_spans):
+            if first < target.end_ms and target.start_ms < last:
+                target = replace(
+                    target, start_ms=min(first, target.start_ms), end_ms=max(last, target.end_ms),
+                    cue_ids=tuple(sorted(set(target.cue_ids) | {cue.cue_id for cue in group},
+                                         key=lambda cue_id: (cue_order.get(cue_id, len(ordered)), cue_id))),
+                )
+        targets[index] = target
+
     clips = []
     remaining_ms = _TOTAL_BUDGET_MS
-    for window in _risk_windows(targets, duration_ms, sentence_starts, sentence_ends):
+    for window in _risk_windows(targets, duration_ms, sentence_starts, sentence_ends, display_spans):
         length = window.end_ms - window.start_ms
         if length > remaining_ms - 3 * _MIN_CONTINUOUS_MS:
             continue
@@ -302,7 +381,10 @@ def select_preview_clips(
     for index in range(1, 4):
         left = exclusion + body * (index - 1) // 3
         right = exclusion + body * index // 3
-        start, end = _continuous_bounds(asset_id, index, left, right, remaining_ms, starts, ends)
+        bounds = _continuous_bounds(asset_id, index, left, right, remaining_ms, starts, ends, display_spans)
+        if bounds is None:
+            continue
+        start, end = bounds
         clip_id = f"clip_{len(clips) + 1:02d}"
         clips.append(PreviewClipCandidate(
             clip_id, "B", "continuous_viewing", f"Continuous preview from body third {index}",

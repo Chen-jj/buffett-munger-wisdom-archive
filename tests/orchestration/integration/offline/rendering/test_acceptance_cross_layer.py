@@ -10,6 +10,7 @@ from archive_core.interfaces import (
 )
 from subtitle_rendering.domain.models import LayoutError
 from subtitle_rendering.domain.validation import validate_render_plan
+from subtitle_rendering.interfaces import verify_subtitle_rendering
 from tests.orchestration.integration.offline.rendering.acceptance_support import (
     LocalCase, OUTPUT_NAMES, encoded, offline_guard, snapshot, assert_failure,
 )
@@ -45,6 +46,20 @@ def test_real_store_contracts_ass_and_media_validator_publish_then_read_only_reu
     assert case.clock.calls == len(case.pixel_calls) == len(case.renderer.calls) == 1
     assert upstream == {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in case.input_paths}
     assert len(snapshot(tmp_path)) > len(initial)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_static_render_verify_does_not_probe_load_fonts_or_write_outputs(tmp_path, offline_guard, grouped):
+    case = LocalCase(tmp_path, grouped=grouped)
+    assert case.run().status == "succeeded"
+    plan, report, manifest = case.parsed_rendering()
+    assert report.summary.display_merge_group_count == manifest.summary.display_merge_group_count == int(grouped)
+    assert report.summary.chinese_line_counts == (2, 0)
+    assert [cue.chinese_display_group_id for cue in plan.cues] == (["dg1", "dg1"] if grouped else [None, None])
+    before, calls = snapshot(tmp_path), tuple(case.probe.calls)
+    result = verify_subtitle_rendering(case.command, output_root=str(case.root))
+    assert result.status == "reused"
+    assert snapshot(tmp_path) == before and tuple(case.probe.calls) == calls
 
 
 @pytest.mark.parametrize("existing", [False, True])
@@ -180,7 +195,7 @@ def test_resigned_plan_ass_report_manifest_still_need_deterministic_domain_recom
         english = tuple(case.font.measure(line, 36, 2.0, 2.2) for line in (text[:3], text[3:]))
         width = max(line.width for line in (*cue.chinese_lines, *english))
         height = sum(line.height for line in (*cue.chinese_lines, *english)) + saved.scaled_style.zh_en_gap
-        cue = replace(cue, english_break_offsets=(3,), english_lines=english,
+        cue = replace(cue, english_break_offsets=(3,), english_lines=english, chinese_margin_v_english_lines=2,
                       expected_bounds=RenderBoundsDTO((1920 - width) / 2, 956 - height, (1920 + width) / 2, 956))
     elif damage == "safe_false_metrics":
         cue = replace(cue, english_lines=(replace(cue.english_lines[0], width=cue.english_lines[0].width + 1),))

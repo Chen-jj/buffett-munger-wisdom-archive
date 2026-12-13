@@ -26,6 +26,17 @@ def test_entire_explicit_chain_is_validated_and_snapshotted(chapters, download):
     assert not case.fonts.calls and not case.renderer.calls and not case.pixel_calls
 
 
+def test_chinese_srt_is_validated_by_group_including_its_last_member_end_time():
+    case = WorkflowCase(grouped=True)
+    assert [cue.chinese_display_group_id for cue in load(case).source_plan.cues] == ["dg1", "dg1"]
+    chinese = case.store.read_bytes(case.path("chinese.srt"))
+    assert "00:00:00,100 --> 00:00:02,134".encode() in chinese
+    case.put("chinese.srt", chinese.replace(b"00:00:02,134", b"00:00:01,216"))
+    case.resign_srt()
+    with pytest.raises(RenderingInputError, match="SRT body/timing"):
+        load(case)
+
+
 @pytest.mark.parametrize("name", ["video.mp4", "audio.wav", "vad.json", "raw_asr.json", "aligned_asr.json", "transcript_fusion.json",
     "source_alignment.json", "transcription_report.json", "transcription.log", "transcription_manifest.json", "translation_manifest.json",
     "translation_result.json", "final_bilingual_draft.json", "english.srt", "chinese.srt", "bilingual.srt", "srt_processing_report.json", "srt_processing_manifest.json"])

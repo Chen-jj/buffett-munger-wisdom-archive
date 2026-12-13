@@ -50,7 +50,7 @@ from .ports import (
 
 _MANIFEST_SCHEMA = "quality_inspection.manifest.v1"
 _REPORT_SCHEMA = "quality_inspection.report.v1"
-_QC_VERSION = "v1"
+_QC_VERSION = "v2"
 _REPORT_PATHS = {"qc_report_json": QC_REPORT_JSON, "qc_report_html": QC_REPORT_HTML}
 _SHARED_FIELDS = ("asset_id", "completed_at", "hard_redline_passed", "redlines", "r7_status", "comparison_summary")
 _R7_STATES = {"not_run": "NOT_RUN", "passed": "PASS", "failed": "FAIL"}
@@ -189,7 +189,12 @@ class QualityInspectionWorkflow:
                             for row in map(_record, preflight.cue_metrics))
             r5 = _preflight_findings("R5", preflight.r5_passed, _findings("R5", preflight.r5_findings))
             r6 = _preflight_findings("R6", preflight.r6_passed,
-                                      evaluate_r6_from_preflight(metrics, tuple(map(_record, preflight.r6_findings))))
+                                      evaluate_r6_from_preflight(
+                                          metrics, tuple(map(_record, preflight.r6_findings)),
+                                          merged_cue_ids=frozenset(
+                                              cue.cue_id for cue in inputs.cues if cue.chinese_display_group_id is not None
+                                          ),
+                                      ))
             profile_hash = _profile_hash(preflight)
             fingerprint = asdict(ConfigFingerprint(
                 inputs.chunking_version, inputs.translation_prompt_version, inputs.postprocessing_version,

@@ -67,14 +67,19 @@ def workspace_case(tmp_path, monkeypatch):
         }})
         return {"status": "succeeded", "writes": 2, "video_path": str(video)}
 
-    def verify_render(command, *, output_root):
+    def verify_render(command, *, output_root, config_path):
+        assert config_path is None
         assert read_json(render_manifest)["outputs"]["video"]["sha256"] == evidence(video).sha256
         return SimpleNamespace(status="reused", video_path=str(video))
 
     monkeypatch.setattr(composition.ProductionStage, "inspect", inspect)
     monkeypatch.setattr(composition.ProductionStage, "run", run)
     monkeypatch.setattr(composition, "run_process", lambda argv, **kwargs: None)
-    monkeypatch.setattr(composition, "inspect_render_preflight", case.preflight)
+    def preflight(*, config_path, **kwargs):
+        assert config_path is None
+        return case.preflight(**kwargs)
+
+    monkeypatch.setattr(composition, "inspect_render_preflight", preflight)
     monkeypatch.setattr(composition, "render_preview_clips", render_clips)
     monkeypatch.setattr(composition, "audit_rendered_media", case.audit)
     monkeypatch.setattr(composition, "build_subtitle_rendering_handler", lambda **kwargs: SimpleNamespace(handle=render))

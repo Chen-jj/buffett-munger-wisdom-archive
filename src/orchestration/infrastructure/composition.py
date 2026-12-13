@@ -1,6 +1,7 @@
 """The only production cross-module composition; import public interfaces only."""
 
 from dataclasses import asdict, is_dataclass
+from functools import partial
 from pathlib import Path
 
 from archive_core.application import build_asset_workspace
@@ -24,6 +25,7 @@ from translation.interfaces import (
 )
 from subtitle_rendering.interfaces import (
     SubtitleRenderingCommand, build_subtitle_rendering_handler, verify_subtitle_rendering,
+    build_chinese_line_measurer, subtitle_rendering_profile_sha256,
     PreviewClipSpec, inspect_render_preflight, render_preview_clips, audit_rendered_media,
 )
 from quality_inspection.interfaces import (
@@ -46,10 +48,18 @@ _PARTIAL_OUTPUTS = {"acquisition": ("meta.json", "media_ref.json"), "media_downl
                     "subtitle_rendering": ("video_中文字幕.mp4",)}
 
 
+def build_configured_bilingual_postprocessing_handler(*, output_root, config_path=None):
+    return build_bilingual_postprocessing_handler(
+        output_root=output_root, config_path=config_path,
+        measurer_factory=partial(build_chinese_line_measurer, config_path=config_path, allow_download=False),
+        measurer_configuration_sha256=subtitle_rendering_profile_sha256(config_path=config_path),
+    )
+
+
 class ProductionStage:
     def __init__(self, name, *, runtime=None, translation_config_path=None):
         self.name, self.runtime = name, runtime
-        self.translation_config_path = translation_config_path
+        self.config_path = translation_config_path
 
     def _workspace(self, command):
         asset = command.source_asset_id if self.name in {"acquisition", "media_download"} else command.asset_id
@@ -93,9 +103,9 @@ class ProductionStage:
         if self.name == "source_chunking":
             return build_source_chunking_handler(output_root=root, model_bundle_path=command.model_bundle_path)
         if self.name == "translation":
-            return build_translation_handler(output_root=root, config_path=self.translation_config_path)
+            return build_translation_handler(output_root=root, config_path=self.config_path)
         if self.name == "bilingual_postprocessing":
-            return build_bilingual_postprocessing_handler(output_root=root, config_path=self.translation_config_path)
+            return build_configured_bilingual_postprocessing_handler(output_root=root, config_path=self.config_path)
         if self.name == "srt_export":
             return build_srt_processing_handler(output_root=root)
         if self.name == "quality_inspection":
@@ -104,13 +114,14 @@ class ProductionStage:
             def clip_renderer(*, clips, **kwargs):
                 specs = tuple(PreviewClipSpec(clip.clip_id, clip.start_ms, clip.end_ms, clip.output_filename)
                               for clip in clips)
-                return render_preview_clips(clips=specs, process_runner=runner, **kwargs)
+                return render_preview_clips(clips=specs, process_runner=runner, config_path=self.config_path, **kwargs)
 
             return build_quality_inspection_handler(
-                output_root=root, render_preflight=inspect_render_preflight,
+                output_root=root, render_preflight=partial(inspect_render_preflight, config_path=self.config_path),
                 clip_renderer=clip_renderer, media_auditor=audit_rendered_media,
             )
-        return build_subtitle_rendering_handler(output_root=root, process_runner=process_runner or run_process)
+        return build_subtitle_rendering_handler(output_root=root, config_path=self.config_path,
+                                                process_runner=process_runner or run_process)
 
     def inspect(self, command):
         workspace = self._workspace(command)
@@ -144,7 +155,7 @@ class ProductionStage:
                 if result.status == "failed":
                     raise ValueError(result.error_message)
             elif self.name == "subtitle_rendering":
-                result = verify_subtitle_rendering(stage_command, output_root=root)
+                result = verify_subtitle_rendering(stage_command, output_root=root, config_path=self.config_path)
                 if result.status == "failed":
                     raise ValueError(result.error_message)
             else:

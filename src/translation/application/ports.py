@@ -20,6 +20,19 @@ class TranslationProvider(Protocol):
     def translate(self, call: ProviderCall) -> ProviderResponse: ...
 
 
+class ChineseSingleLineMeasurer(Protocol):
+    @property
+    def safe_width_px(self) -> float: ...
+
+    @property
+    def identity(self) -> Mapping[str, Any]: ...
+
+    def measure_width(self, text: str) -> float: ...
+
+
+ChineseLineMeasurerFactory = Callable[[str], ChineseSingleLineMeasurer]
+
+
 class ChecksumService(Protocol):
     def sha256(self, path: str) -> str: ...
 

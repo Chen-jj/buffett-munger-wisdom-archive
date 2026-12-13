@@ -1,6 +1,6 @@
 """Read canonical QC evidence without applying the upstream semantic contracts."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -9,8 +9,9 @@ from typing import Protocol
 
 from archive_core.application import build_asset_workspace
 from archive_core.domain import ArtifactType, AssetId, canonical_filename
-from archive_core.interfaces.bilingual import StageManifestDTO
+from archive_core.interfaces.bilingual import FinalBilingualDraftDTO, StageManifestDTO, chinese_display_groups
 from archive_core.interfaces.rendering import SubtitleRenderPlanDTO
+from archive_core.interfaces.subtitles import SrtExportReportDTO
 from quality_inspection.domain.models import ConfigFingerprint, CueRecord, HistorySnapshot, PreflightCueMetric, SrtCueRecord
 from quality_inspection.domain.statistics import compute_distributions_and_kpis
 
@@ -159,8 +160,15 @@ def _analytical_cues(draft_data: dict) -> tuple[CueRecord, ...]:
                 cue_id, _strings(row.get("word_ids")), _strings(row.get("sentence_ids")),
                 _string(row.get("english_text")), _string(row.get("chinese_text")),
                 start, base_end if type(base_end) is int else end, end, _strings(row.get("initial_chunk_ids")),
+                row.get("chinese_display_group_id"),
             ))
-    return tuple(cues)
+    records = tuple(cues)
+    try:
+        chinese_display_groups(records)
+    except ValueError:
+        # R4 diagnoses invalid display groups from the unmodified source rows.
+        return tuple(replace(cue, chinese_display_group_id=None) for cue in records)
+    return records
 
 
 def _summary_reports(postprocessing_report: dict, srt_report: dict) -> tuple[dict, dict]:
@@ -213,14 +221,22 @@ def _window_diff_rows(rows: tuple[dict, ...], translations: dict | None = None, 
         }
         if item_id:
             result["id"] = item_id
+        if group_id := _string(row.get("chinese_display_group_id")):
+            result["chinese_display_group_id"] = group_id
         if omitted:
             result["reason"] = _string(row.get("reason"))
         results.append(result)
     return results
 
 
-def _postprocessing_diffs(chunks: dict, translation: dict, draft: dict, windows: list[dict]) -> list[dict]:
-    if not windows:
+def _postprocessing_diffs(chunks: dict, translation: dict, draft: dict,
+                          windows: list[dict], display_merge: dict | None = None) -> list[dict]:
+    merges = [
+        {**merge, "window_id": merge.get("chinese_display_group_id"), "pass": 2, "triggers": ["display_merge"]}
+        for group in _rows(_object(display_merge).get("groups")) if group.get("action") == "merge"
+        for merge in _rows(group.get("merges"))
+    ]
+    if not windows and not merges:
         return []
     translations = {_string(row.get("id")): row.get("translated_text") for row in _rows(translation.get("chunks"))}
     initial = _window_diff_rows(_rows(chunks.get("chunks")), translations)
@@ -236,7 +252,7 @@ def _postprocessing_diffs(chunks: dict, translation: dict, draft: dict, windows:
 
     initial, final = indexed(initial), indexed(final)
     diffs = []
-    for window in windows:
+    for window in (*windows, *merges):
         first = _word_number(window.get("first_word_id"))
         last = _word_number(window.get("last_word_id"))
         if first is None or last is None or last < first:
@@ -244,11 +260,24 @@ def _postprocessing_diffs(chunks: dict, translation: dict, draft: dict, windows:
         before = [row for start, end, row in initial if start <= last and first <= end]
         after = [row for start, end, row in final if start <= last and first <= end]
         before_english = " ".join(row["english_text"] for row in before)
+        shown = [row for row in after if not row["omitted"]]
+        after_english = " ".join(row["english_text"] for row in shown)
+        seen_groups = set()
+        chinese_parts = []
+        for row in shown:
+            group_id = row.get("chinese_display_group_id")
+            if group_id is None or group_id not in seen_groups:
+                chinese_parts.append(row["chinese_text"])
+                if group_id is not None:
+                    seen_groups.add(group_id)
+        after_chinese = "".join(chinese_parts)
         before_chinese = "".join(row["chinese_text"] for row in before)
-        after_english = " ".join(row["english_text"] for row in after if not row["omitted"])
-        after_chinese = "".join(row["chinese_text"] for row in after if not row["omitted"])
+        is_merge = window.get("pass") == 2
+        if is_merge:
+            before_english, before_chinese = after_english, _string(window.get("before_chinese"))
+            before = []
         text_changed = (before_english, before_chinese) != (after_english, after_chinese)
-        boundary_changed = ([(row["word_ids"], row["omitted"]) for row in before]
+        boundary_changed = (not is_merge and [(row["word_ids"], row["omitted"]) for row in before]
                             != [(row["word_ids"], row["omitted"]) for row in after])
         starts = [row["start_ms"] for row in (*before, *after) if type(row["start_ms"]) is int]
         ends = [row["end_ms"] for row in (*before, *after) if type(row["end_ms"]) is int]
@@ -262,7 +291,7 @@ def _postprocessing_diffs(chunks: dict, translation: dict, draft: dict, windows:
             "before_english": before_english, "before_chinese": before_chinese,
             "after_english": after_english, "after_chinese": after_chinese,
             "before": before, "after": after, "text_changed": text_changed,
-            "boundary_changed": boundary_changed, "changed": text_changed or boundary_changed,
+            "boundary_changed": boundary_changed, "changed": text_changed or boundary_changed or is_merge,
             "cue_ids": [row["id"] for row in after if "id" in row and not row["omitted"]],
         })
     return diffs
@@ -301,9 +330,16 @@ def _verify_stage(data: dict, stage: str, asset_id: str, evidence: dict[str, dic
 
 
 def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: str) -> None:
+    for name, version in (
+        ("final_bilingual_draft", FinalBilingualDraftDTO.schema_version),
+        ("bilingual_postprocessing_report", "translation.postprocessing-report.v5"),
+        ("srt_processing_report", SrtExportReportDTO.schema_version),
+    ):
+        if parsed[name].get("schema_version") != version:
+            raise ValueError(f"{name} schema is unsupported")
     chunking_inputs = {"transcription_manifest", "source_alignment", "media_boundary", "video"}
     translation_inputs = {"transcription_manifest", "source_alignment", "source_chunking_manifest", "source_chunks"}
-    postprocessing_inputs = translation_inputs | {"translation_manifest", "translation_result"}
+    postprocessing_inputs = translation_inputs | {"translation_manifest", "translation_result", "video"}
     _verify_stage(parsed["srt_processing_manifest"], "srt_export", asset_id, evidence,
                   required_inputs=postprocessing_inputs | {"bilingual_postprocessing_manifest", "final_bilingual_draft",
                                                            "media_boundary", "video"},
@@ -387,7 +423,9 @@ def load_qc_inputs(asset_id: str, srt_processing_manifest_path: str, artifacts: 
             cues=_analytical_cues(draft),
             sentences=tuple(row for row in _rows(alignment.get("sentences"))
                             if type(row.get("start_ms")) is int and type(row.get("end_ms")) is int),
-            postprocessing_diffs=_postprocessing_diffs(chunks, translation, draft, postprocessing["windows"]),
+            postprocessing_diffs=_postprocessing_diffs(
+                chunks, translation, draft, postprocessing["windows"], postprocessing.get("display_merge"),
+            ),
             chunking_version=chunking_version,
             translation_prompt_version=translation_prompt_version,
             postprocessing_version=postprocessing_version,

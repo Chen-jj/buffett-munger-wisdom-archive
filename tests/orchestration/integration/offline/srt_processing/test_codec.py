@@ -38,7 +38,7 @@ def test_fixed_projections_have_exact_bytes_and_shared_cue_times() -> None:
 
 def test_codec_identity_matches_the_exact_installed_library() -> None:
     identity = Pysubs2SrtCodec().identity
-    assert identity == {"engine": "pysubs2-1.8.1", "serialization": "logical-lines.v1"}
+    assert identity == {"engine": "pysubs2-1.8.1", "serialization": "logical-lines-display-groups.v2"}
 
 
 @pytest.mark.parametrize("language", ["english", "chinese", "bilingual"])

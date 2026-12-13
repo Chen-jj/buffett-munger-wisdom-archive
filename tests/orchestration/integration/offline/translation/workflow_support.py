@@ -49,6 +49,14 @@ class Clock:
     def now_utc(self):return "2026-11-05T00:00:00Z"
 
 
+class OutOfRangeMeasurer:
+    safe_width_px = 100
+    identity = {"font": "offline-narrow-sample", "safe_width_px": safe_width_px}
+
+    def measure_width(self, text):
+        return 126
+
+
 def postprocessing_source(word_specs, *, frame_timestamps_us=None):
     """Build timed words from (text, start_ms, end_ms, sentence_number, chunk_number)."""
     alignment, plan = source(

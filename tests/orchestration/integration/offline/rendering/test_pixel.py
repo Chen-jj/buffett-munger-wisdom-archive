@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from PIL import Image, ImageDraw
+import pysubs2
 import pytest
 
 from archive_core.interfaces import resolve_font_path
@@ -13,6 +14,7 @@ from subtitle_rendering.infrastructure.fonts import FontValidationError
 from subtitle_rendering.infrastructure.pixel import PixelValidationError, preflight, validate_frame
 from tests.support.render_contracts import render_plan, source_plan
 from tests.support.render_fonts import selection
+from tests.support.render_layout import display_merge_plan
 
 
 def frame(plan=None, cue=None, *, chinese=(900, 800, 920, 809), english=(900, 850, 920, 859),
@@ -159,6 +161,33 @@ def test_preflight_checks_staged_ass_then_every_cue_with_separate_midpoint_calls
     assert [result.cue_id for result in results] == ["c1", "c2"]
     assert [call[-1] for call in renderer.calls] == [660, 1715]
     assert all(call[1:4] == (str(resolve_font_path(plan.font.spec.path).parent), 1920, 1080) for call in renderer.calls)
+
+
+def test_shared_chinese_second_midpoint_envelope_includes_empty_english_line(tmp_path):
+    plan, source = display_merge_plan()
+    ass = tmp_path / "shared.ass"
+    ass.write_bytes(Pysubs2AssCodec().encode(plan, source))
+
+    class SharedRenderer:
+        def render_transparent_frame(self, ass_path, fonts_dir, width, height, time_ms):
+            events = pysubs2.load(str(ass_path)).events
+            zh, en = [event for event in events if event.start <= time_ms < event.end]
+            assert (zh.style, zh.name) == ("ZH", "c1")
+            assert en.style == "EN"
+            cue = next(item for item in plan.cues if item.id == en.name)
+            assert time_ms == (cue.ass_start_ms + cue.ass_end_ms) // 2
+            return frame(plan, cue, chinese=(900, 841, 920, 849), english=(900, 936, 920, 944),
+                         extra=((900, 895, 920, 903), (234, 226, 183, 255)) if en.name == "c1" else None)
+
+    first, second = preflight(plan, source, ass, SharedRenderer())
+    assert [(result.cue_id, result.time_ms, result.line_count) for result in (first, second)] == [
+        ("c1", 660, 3), ("c2", 1715, 2),
+    ]
+    assert first.bounds == second.bounds
+    cue = plan.cues[1]
+    assert second.bounds.bottom - second.bounds.top > (
+        sum(line.height for line in (*cue.chinese_lines, *cue.english_lines)) + plan.scaled_style.zh_en_gap
+    )
 
 
 @pytest.mark.parametrize("missing", (True, False))

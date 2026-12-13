@@ -231,6 +231,33 @@ def test_r2_flags_missing_final_timing_despite_valid_base_timing(artifacts):
     )
 
 
+def test_chinese_srt_matches_display_windows_and_reports_the_group_head(artifacts):
+    draft = artifacts[3]
+    for row in draft["cues"][1:]:
+        row.update(chinese_display_group_id="dg1", chinese_text="同意了吗？")
+    tracks = _tracks(draft)
+    first, head, tail = tracks["chinese"]
+    tracks["chinese"] = (first, replace(head, end_ms=tail.end_ms))
+
+    assert evaluate_r2_timeline(draft, 2000, tracks) == ()
+    assert evaluate_r4_bilingual_contract(draft, tracks) == ()
+    tracks["chinese"] = (first, head)
+    for evaluate, args in ((evaluate_r2_timeline, (draft, 2000, tracks)), (evaluate_r4_bilingual_contract, (draft, tracks))):
+        [finding] = evaluate(*args)
+        assert (finding.cue_id, finding.code) == ("c2", "timing_mismatch")
+
+
+@pytest.mark.parametrize("invalid", ["discontinuous", "different_text"])
+def test_r4_reports_invalid_display_group(artifacts, invalid):
+    draft = artifacts[3]
+    first, second, last = draft["cues"]
+    first["chinese_display_group_id"] = "dg1"
+    other = last if invalid == "discontinuous" else second
+    other["chinese_display_group_id"] = "dg1"
+    expected = "invalid_display_group" if invalid == "discontinuous" else "display_group_text_mismatch"
+    assert expected in {finding.code for finding in evaluate_r4_bilingual_contract(draft, _tracks(draft))}
+
+
 def _cross_sentence_boundary(draft):
     draft["cues"][1]["word_ids"].append("w3")
     # Cue sentence_ids are intentionally stale. The actual words are authoritative.
@@ -277,6 +304,31 @@ def test_r3_detects_explicit_transition_even_if_speaker_labels_agree(artifacts):
     _cross_sentence_boundary(draft)
     [finding] = evaluate_r3_speaker_chapter_isolation(alignment, draft)
     assert (finding.code, finding.cue_id) == ("speaker_transition", "c2")
+
+
+@pytest.mark.parametrize("boundary,code", [
+    ("section", "cross_section"), ("label", "mixed_speakers"),
+    ("anonymous", "mixed_speaker_groups"), ("transition", "speaker_transition"),
+])
+def test_r3_checks_provenance_across_both_members_of_a_display_group(artifacts, boundary, code):
+    alignment, _, _, draft = artifacts
+    left, right = alignment["sentences"]
+    if boundary == "section":
+        alignment["sections"][0]["last_sentence_id"] = "s1"
+        alignment["sections"].append({"id": "sec2", "first_sentence_id": "s2", "last_sentence_id": "s2"})
+    elif boundary == "label":
+        right["speaker_label"] = "Bob"
+    elif boundary == "anonymous":
+        left.update(speaker_label=None, speaker_group="spk1")
+        right.update(speaker_label=None, speaker_group="spk2")
+    else:
+        left["boundary_source"] = "speaker_change"
+
+    assert evaluate_r3_speaker_chapter_isolation(alignment, draft) == ()
+    for row in draft["cues"][1:]:
+        row.update(chinese_display_group_id="dg1", chinese_text="仍然同意")
+    [finding] = evaluate_r3_speaker_chapter_isolation(alignment, draft)
+    assert (finding.code, finding.cue_id, finding.start_ms, finding.end_ms) == (code, "c2", 500, 2000)
 
 
 def test_r4_accepts_exact_projected_srt_tracks(artifacts):
@@ -356,6 +408,13 @@ def metric():
         chinese_line_count=2, english_line_count=2, max_chinese_width=300.0,
         max_english_width=320.0, box_height=100.0, within_safe_area=True,
     )
+
+
+def test_r6_requires_one_chinese_line_only_for_group_members(metric):
+    [finding] = evaluate_r6_from_preflight((metric,), (), merged_cue_ids=frozenset({"c1"}))
+    assert (finding.code, finding.cue_id) == ("display_group_chinese_line_count", "c1")
+    assert evaluate_r6_from_preflight((replace(metric, chinese_line_count=1),), (),
+                                      merged_cue_ids=frozenset({"c1"})) == ()
 
 
 def test_r6_accepts_limits_and_normalizes_preflight_evidence(metric):

@@ -9,12 +9,12 @@ from archive_core.application import build_pipeline_run_path
 from archive_core.domain import AssetId
 from archive_core.interfaces import (
     BoundarySource, BoundaryStatus, MatchType, OmittedCueDTO, SourceAlignmentDTO,
-    SourceSentenceDTO, TextSource, TimedWordDTO, TimingSource,
+    SourceSectionDTO, SourceSentenceDTO, TextSource, TimedWordDTO, TimingSource,
 )
 from archive_core.interfaces.bilingual import (
     ArtifactEvidenceDTO, ChunkTranslationDTO, ChunkTranslationResultDTO, FinalBilingualDraftDTO,
     FinalCueDTO, MediaBoundaryDTO, ProtectedSpanDTO, ReadingBudgetDTO,
-    SourceChunkDTO, SourceChunkPlanDTO, StageManifestDTO,
+    SourceChunkDTO, SourceChunkPlanDTO, StageManifestDTO, chinese_display_groups,
 )
 from archive_core.interfaces.bilingual_timing import (
     chinese_half_units, empty_frame_count, english_characters, maximum_extension_ms,
@@ -73,14 +73,100 @@ def test_final_draft_round_trips_omissions_as_json_array(factory):
     restored.validate_against_inputs(alignment, chunks, translation)
 
 
-def test_final_draft_v1_accepts_missing_omitted_cues():
+def test_final_draft_rejects_old_schema_and_missing_omission_evidence():
+    data = inputs()[3].to_dict()
+    with pytest.raises(ValueError, match="unsupported final draft schema"):
+        FinalBilingualDraftDTO.from_dict({**data, "schema_version": "subtitle.final-draft.v1"})
+    data.pop("omitted_cues")
+    with pytest.raises(ValueError, match="missing"):
+        FinalBilingualDraftDTO.from_dict(data)
+
+
+def display_inputs():
     alignment, chunks, translation, draft = inputs()
-    data = draft.to_dict()
-    del data["omitted_cues"]
-    restored = FinalBilingualDraftDTO.from_dict(data)
+    first = replace(draft.cues[0], word_ids=("w1",), english_text="Hello", base_end_ms=400,
+                    final_end_ms=400, chinese_display_group_id="dg1")
+    second = replace(draft.cues[0], id="c2", word_ids=("w2",), english_text="world.", start_ms=500,
+                     chinese_display_group_id="dg1")
+    return alignment, chunks, translation, replace(draft, cues=(first, second))
+
+
+def test_shared_chinese_group_roundtrips_exact_text_and_acoustic_word_anchors():
+    alignment, chunks, translation, draft = display_inputs()
+    restored = FinalBilingualDraftDTO.from_dict(draft.to_dict())
     assert restored == draft
-    assert restored.to_dict()["omitted_cues"] == []
+    assert chinese_display_groups(restored.cues) == (draft.cues,)
     restored.validate_against_inputs(alignment, chunks, translation)
+
+
+@pytest.mark.parametrize(("change", "error"), (
+    ({"chinese_text": "不同"}, "identical Chinese text"),
+    ({"word_ids": ("w3",)}, "adjacent"),
+    ({"sentence_ids": ("s3",)}, "continuous source sentence chain"),
+    ({"base_end_ms": 7001, "final_end_ms": 7001}, "exceed 7000 ms"),
+    ({"chinese_display_group_id": None}, "consecutive cues"),
+))
+def test_display_groups_reject_malformed_members(change, error):
+    draft = display_inputs()[3]
+    with pytest.raises(ValueError, match=error):
+        replace(draft, media=replace(draft.media, duration_ms=9000),
+                cues=(draft.cues[0], replace(draft.cues[1], **change)))
+
+
+def test_display_group_allows_three_screens_and_preserves_ungrouped_singletons():
+    draft = display_inputs()[3]
+    first, second = draft.cues
+    third = replace(second, id="c3", word_ids=("w3",), start_ms=1300, base_end_ms=1600, final_end_ms=1600)
+    fourth = replace(third, id="c4", word_ids=("w4",), start_ms=1600, base_end_ms=2000, final_end_ms=2000,
+                     chinese_display_group_id=None)
+    extended = replace(draft, cues=(first, second, third, fourth))
+    assert chinese_display_groups(extended.cues) == ((first, second, third), (fourth,))
+    with pytest.raises(ValueError, match="contiguous"):
+        chinese_display_groups((*extended.cues, first, second))
+    with pytest.raises(ValueError, match="in order"):
+        chinese_display_groups(tuple(replace(cue, chinese_display_group_id="dg2") for cue in draft.cues))
+
+
+def test_display_group_cannot_skip_an_omitted_source_word():
+    draft = display_inputs()[3]
+    first, second = draft.cues
+    omitted = OmittedCueDTO(("w2",), ("s1",), "world.", "世界", ("k1",), 500, 1000, "hesitation")
+    second = replace(second, word_ids=("w3",), start_ms=1100, base_end_ms=1600, final_end_ms=1600)
+    with pytest.raises(ValueError, match="cannot cross omissions"):
+        replace(draft, cues=(first, second), omitted_cues=(omitted,))
+
+
+@pytest.mark.parametrize(("boundary", "error"), (
+    ("known", "different known speakers"), ("anonymous", "different speaker groups"),
+    ("transition", "speaker change"), ("section", "section boundaries"),
+))
+def test_group_union_cannot_cross_speaker_or_section_boundaries(boundary, error):
+    alignment = support_alignment(sections=False, last_speaker=None)
+    sentences = alignment.sentences
+    if boundary == "known":
+        sentences = (replace(sentences[0], speaker_label="BUFFETT"), replace(sentences[1], speaker_label="MUNGER"))
+    elif boundary == "anonymous":
+        sentences = (replace(sentences[0], speaker_group="spk1"), replace(sentences[1], speaker_group="spk2"))
+    elif boundary == "transition":
+        sentences = (replace(sentences[0], boundary_source=BoundarySource.SPEAKER_CHANGE), sentences[1])
+    else:
+        alignment = replace(alignment, sections=(SourceSectionDTO("sec1", "", "s1", "s1"),
+                                                 SourceSectionDTO("sec2", "", "s2", "s2")))
+    alignment = replace(alignment, sentences=sentences)
+    draft = source_plan()
+    chunks = SourceChunkPlanDTO(draft.asset_id, draft.source_alignment_sha256, draft.media, {"version": "test"},
+                               {"version": "test"}, tuple(
+        SourceChunkDTO(cue.initial_chunk_ids[0], cue.word_ids, cue.sentence_ids, cue.english_text,
+                       cue.start_ms, cue.base_end_ms, ReadingBudgetDTO(9, 13, 500), ()) for cue in draft.cues
+    ), (), ())
+    translation = ChunkTranslationResultDTO(draft.asset_id, draft.source_alignment_sha256, draft.source_chunks_sha256,
+                                           tuple(ChunkTranslationDTO(cue.initial_chunk_ids[0], cue.chinese_text)
+                                                 for cue in draft.cues), ())
+    draft.validate_against_inputs(alignment, chunks, translation)
+    merged = replace(draft, cues=tuple(replace(cue, chinese_display_group_id="dg1", chinese_text="同意")
+                                       for cue in draft.cues))
+    with pytest.raises(ValueError, match=error):
+        merged.validate_against_inputs(alignment, chunks, translation)
 
 
 @pytest.mark.parametrize("value", (None, {}, "", [None]))

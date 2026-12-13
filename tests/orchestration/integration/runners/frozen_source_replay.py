@@ -18,13 +18,16 @@ import sys
 
 from archive_core.application import build_asset_workspace
 from infrastructure.infrastructure.process import run_process
+from orchestration.infrastructure.composition import (
+    build_configured_bilingual_postprocessing_handler as build_bilingual_postprocessing_handler,
+)
 from srt_processing.interfaces.source_chunking import SourceChunkingCommand, build_source_chunking_handler, verify_source_chunking
 from srt_processing.interfaces import SrtProcessingCommand, build_srt_processing_handler
 from srt_processing.interfaces.workflow import verify_srt_export
 from subtitle_rendering.interfaces import SubtitleRenderingCommand, build_subtitle_rendering_handler, verify_subtitle_rendering
 from transcription.interfaces import TranscriptionCommand, verify_transcription
 from translation.interfaces import (TranslationCommand, BilingualPostprocessingCommand,
-                                    build_translation_handler, build_bilingual_postprocessing_handler)
+                                    build_translation_handler)
 from tests.orchestration.integration.gates import enabled
 from .chunking_evaluation import fingerprint, write_exclusive
 from .full_fresh import ROOT, SAMPLE, DEFAULT_MODEL_BUNDLE, snapshot

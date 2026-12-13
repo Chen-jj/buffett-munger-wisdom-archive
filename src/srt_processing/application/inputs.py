@@ -76,7 +76,7 @@ def load_subtitle_inputs(*, asset_id: str, bilingual_postprocessing_manifest_pat
                 raise ValueError("stage manifest does not bind its canonical result")
             for upstream in {"source_chunking": ("source_alignment",),
                              "translation": ("source_alignment", "source_chunks"),
-                             "bilingual_postprocessing": ("source_alignment", "source_chunks", "translation_result")}[stage]:
+                             "bilingual_postprocessing": ("source_alignment", "source_chunks", "translation_result", "video")}[stage]:
                 if manifest.inputs.get(upstream) != evidence[upstream]:
                     raise ValueError("stage missing upstream source binding")
         transcription = parsed["transcription_manifest"]

@@ -48,7 +48,8 @@ def build_translation_handler(*, output_root="output", config_path=None, provide
 
 def build_bilingual_postprocessing_handler(*, output_root="output", config_path=None, provider=None,
                                             artifacts=None, checksum=None, checkpoints=None,
-                                            glossaries=None, clock=None):
+                                            glossaries=None, clock=None, measurer_factory=None,
+                                            measurer_configuration_sha256=None):
     from translation.application.postprocessing import BilingualPostprocessingWorkflow
     from .workflow import BilingualPostprocessingCommandHandler
     initial = build_translation_handler(output_root=output_root, config_path=config_path,
@@ -57,4 +58,5 @@ def build_bilingual_postprocessing_handler(*, output_root="output", config_path=
     return BilingualPostprocessingCommandHandler(BilingualPostprocessingWorkflow(
         output_root=output_root, provider=initial.provider, artifacts=initial.artifacts,
         checksum=initial.checksum, checkpoints=initial.checkpoints,
-        glossaries=initial.glossaries, clock=initial.clock, default_glossary_path=initial.default_glossary_path))
+        glossaries=initial.glossaries, clock=initial.clock, default_glossary_path=initial.default_glossary_path,
+        measurer_factory=measurer_factory, measurer_configuration_sha256=measurer_configuration_sha256))

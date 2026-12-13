@@ -10,6 +10,7 @@ import yaml
 from archive_core.interfaces import (
     RenderBoundsDTO, RenderLineMetricsDTO, RenderProfileDTO,
 )
+from archive_core.interfaces.rendering import english_line_pitch
 from subtitle_rendering.domain import layout
 from subtitle_rendering.domain.layout import (
     NUMERIC_UNIT_RULES_VERSION, NUMERIC_UNITS, UNICODE_CLASSIFICATION_VERSION, build_render_plan,
@@ -22,7 +23,7 @@ from tests.support.render_contracts import render_plan as contract_plan
 from tests.support.current_bilingual import source_plan
 
 
-from tests.support.render_layout import Measurer, Segments
+from tests.support.render_layout import Measurer, Segments, display_merge_plan
 
 
 def choose(text, language="chinese", width=70, measurer=None):
@@ -216,6 +217,34 @@ def test_one_or_two_per_language_produces_two_to_four_bilingual_lines(chinese, e
 def test_cannot_fit_two_chinese_lines_without_changing_text_or_font():
     with pytest.raises(LayoutError, match="two visual lines"):
         choose("甲" * 20, width=70)
+
+
+def test_display_group_reserves_an_english_line_of_empty_height_in_the_second_screen():
+    result, source = display_merge_plan()
+    first, second = result.cues
+    assert [len(cue.english_lines) for cue in result.cues] == [2, 1]
+    assert all(cue.chinese_margin_v_english_lines == 2 for cue in result.cues)
+    assert all(cue.chinese_break_offsets == () for cue in result.cues)
+    assert second.visual_lines(source.cues[1])[0] == ("同意",)
+    assert second.expected_bounds.bottom - second.expected_bounds.top == (
+        sum(line.height for line in (*second.chinese_lines, *second.english_lines))
+        + result.scaled_style.zh_en_gap + english_line_pitch(result.scaled_style)
+    )
+    assert result.safe_area.contains(second.expected_bounds)
+    too_short = replace(result.safe_area, top=second.expected_bounds.top + 1)
+    with pytest.raises(LayoutError, match="safe height"):
+        layout_cue(source.cues[1], result.scaled_style, too_short, Measurer(unit=320, line_height=40),
+                   Segments(), max_en_lines=2)
+
+
+def test_display_group_chinese_cannot_wrap_and_can_keep_internal_punctuation():
+    result, source = display_merge_plan()
+    cue = replace(source.cues[1], chinese_text="甲。乙")
+    assert layout_cue(cue, result.scaled_style, result.safe_area, Measurer(unit=320), Segments(),
+                      max_en_lines=2).chinese_break_offsets == ()
+    with pytest.raises(LayoutError, match="one visual line"):
+        layout_cue(replace(cue, chinese_text="甲乙丙丁戊己"), result.scaled_style, result.safe_area,
+                   Measurer(unit=320), Segments(), max_en_lines=2)
 
 
 def test_eighty_character_english_cue_uses_visual_wrap_without_recutting():

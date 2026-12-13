@@ -5,8 +5,10 @@ from __future__ import annotations
 from bisect import bisect_left
 from collections.abc import Iterable, Iterator
 from heapq import merge
+from itertools import pairwise
 
-from archive_core.interfaces.transcription import BoundarySource, normalize_spoken_text
+from archive_core.interfaces.bilingual import chinese_display_groups
+from archive_core.interfaces.transcription import BoundarySource, SpeakerLabelSource, normalize_spoken_text
 
 from .models import PreflightCueMetric, RedlineFinding, SrtCueRecord
 
@@ -180,6 +182,19 @@ def _check_timeline(
         previous_start, previous_end, previous_label = start, end, label
 
 
+def _display_groups(cues: tuple[dict, ...]) -> tuple[tuple[dict, ...], ...]:
+    return chinese_display_groups(cues, get_group_id=lambda row: row.get("chinese_display_group_id"))
+
+
+def _display_rows(cues: tuple[dict, ...]) -> tuple[dict, ...]:
+    try:
+        groups = _display_groups(cues)
+    except ValueError:
+        # R4 reports the group contract violation. Keep decoding the other redlines.
+        return cues
+    return tuple({**group[0], "final_end_ms": _time(group[-1])[1]} for group in groups)
+
+
 def evaluate_r2_timeline(
     draft_data: dict, duration_ms: int | None, srt_tracks: dict[str, tuple[SrtCueRecord, ...]],
 ) -> tuple[RedlineFinding, ...]:
@@ -194,12 +209,20 @@ def evaluate_r2_timeline(
         ((f"Draft cue {index}", _text(row.get("id")), *_time(row)) for index, row in enumerate(cues, 1)),
         duration_ms,
     ))
+    display = _display_rows(cues)
     for track, srt_cues in srt_tracks.items():
+        expected = display if track == "chinese" else cues
         findings.extend(_check_timeline(
-            ((f"{track} SRT entry {cue.index}", _text(cues[position].get("id")) if position < len(cues) else None,
+            ((f"{track} SRT entry {cue.index}", _text(expected[position].get("id")) if position < len(expected) else None,
               cue.start_ms, cue.end_ms) for position, cue in enumerate(srt_cues)),
             duration_ms,
         ))
+        if track == "chinese":
+            for cue, row in zip(srt_cues, expected):
+                if (cue.start_ms, cue.end_ms) != _time(row):
+                    findings.append(RedlineFinding("R2", "timing_mismatch", "error", _text(row.get("id")),
+                                                   cue.start_ms, cue.end_ms,
+                                                   "Chinese SRT entry does not match its display window."))
     return tuple(findings)
 
 
@@ -240,19 +263,46 @@ def evaluate_r3_speaker_chapter_isolation(
     speaker_boundaries.sort()
 
     findings = []
-    for row in _array(draft_data.get("cues")):
-        if not isinstance(row, dict):
-            continue
+    cues = tuple(row for row in _array(draft_data.get("cues")) if isinstance(row, dict))
+    try:
+        groups = _display_groups(cues)
+    except ValueError:
+        groups = ()
+    merged = tuple(
+        {**group[0], "word_ids": tuple(word for cue in group for word in _array(cue.get("word_ids"))),
+         "final_end_ms": _time(group[-1])[1]}
+        for group in groups if len(group) > 1
+    )
+    official = {SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED}
+    for row, is_group in (*((row, False) for row in cues), *((row, True) for row in merged)):
         positions = [word_positions[word_id] for word_id in _array(row.get("word_ids"))
                      if _text(word_id) in word_positions]
         if not positions:
             continue
         matched = {sentence_by_word[position] for position in positions if position in sentence_by_word}
-        sections = sorted({section_by_sentence[index] for index in matched if index in section_by_sentence})
+        sections = {section_by_sentence.get(index) for index in matched}
+        if not is_group:
+            sections.discard(None)
+        section_labels = sorted(section or "(unassigned)" for section in sections)
         speakers = sorted({label for index in matched
                            if (label := _text(sentences[index][1].get("speaker_label"))) is not None})
         if len(sections) > 1:
-            findings.append(_at_row("R3", "cross_section", f"Cue crosses sections {', '.join(sections)}.", row, cue=True))
+            findings.append(_at_row("R3", "cross_section", f"Cue crosses sections {', '.join(section_labels)}.", row, cue=True))
+        if is_group:
+            grouped = [(index, sentences[index][1]) for index in sorted(matched)
+                       if _text(sentences[index][1].get("speaker_group")) is not None]
+            for (i, left), (j, right) in pairwise(grouped):
+                if left["speaker_group"] == right["speaker_group"]:
+                    continue
+                if (_text(left.get("speaker_label")) is not None
+                        and left.get("speaker_label") == right.get("speaker_label")
+                        and left.get("speaker_label_source") in official and right.get("speaker_label_source") in official
+                        and all(_text(sentences[index][1].get("speaker_label")) is not None
+                                for index in matched if i < index < j)):
+                    continue
+                findings.append(_at_row("R3", "mixed_speaker_groups",
+                                        "Chinese display group mixes acoustic speakers.", row, cue=True))
+                break
         if len(speakers) > 1:
             findings.append(_at_row("R3", "mixed_speakers", f"Cue mixes speakers {', '.join(speakers)}.", row, cue=True))
         boundary = bisect_left(speaker_boundaries, min(positions))
@@ -280,17 +330,30 @@ def evaluate_r4_bilingual_contract(
                 findings.append(_at_row("R4", "empty_draft_text", f"Draft cue {index} has empty {language} text.",
                                         row, cue=True))
 
+    try:
+        groups = _display_groups(cues)
+    except ValueError as error:
+        findings.append(_at_row("R4", "invalid_display_group", str(error), {}, cue=False))
+        groups = ()
+    for group in groups:
+        if len(group) > 1 and any(row.get("chinese_text") != group[0].get("chinese_text") for row in group[1:]):
+            findings.append(RedlineFinding(
+                "R4", "display_group_text_mismatch", "error", _text(group[0].get("id")),
+                _time(group[0])[0], _time(group[-1])[1], "Chinese display group members must have identical text.",
+            ))
+
     for track in ("english", "chinese", "bilingual"):
         if track not in srt_tracks:
             findings.append(_at_row("R4", "missing_srt_track", f"The {track} SRT track is missing.", {}, cue=False))
             continue
         srt_cues = srt_tracks[track]
-        if len(cues) != len(srt_cues):
+        expected_rows = _display_rows(cues) if track == "chinese" else cues
+        if len(expected_rows) != len(srt_cues):
             findings.append(_at_row("R4", "cue_count_mismatch",
-                                    f"The {track} SRT track contains {len(srt_cues)} cues, expected {len(cues)}.",
+                                    f"The {track} SRT track contains {len(srt_cues)} cues, expected {len(expected_rows)}.",
                                     {}, cue=False))
         for index, cue in enumerate(srt_cues, 1):
-            row = cues[index - 1] if index <= len(cues) else None
+            row = expected_rows[index - 1] if index <= len(expected_rows) else None
             cue_id = _text(row.get("id")) if row is not None else None
             label = f"The {track} SRT entry at position {index}"
             issues = []
@@ -322,6 +385,7 @@ def evaluate_r4_bilingual_contract(
 
 def evaluate_r6_from_preflight(
     cue_metrics: tuple[PreflightCueMetric, ...], preflight_r6_findings: tuple[dict, ...],
+    *, merged_cue_ids: frozenset[str] = frozenset(),
 ) -> tuple[RedlineFinding, ...]:
     findings: dict[tuple[str | None, str], RedlineFinding] = {}
     metrics = {metric.cue_id: metric for metric in cue_metrics}
@@ -347,6 +411,8 @@ def evaluate_r6_from_preflight(
         chinese = metric.chinese_line_count
         english = metric.english_line_count
         for failed, code, reason in (
+            (metric.cue_id in merged_cue_ids and chinese != 1, "display_group_chinese_line_count",
+             f"Shared Chinese subtitle uses {chinese} lines and requires exactly one."),
             (chinese > 2, "chinese_line_limit", f"Chinese subtitle uses {chinese} lines, with a limit of 2."),
             (english > 2, "english_line_limit", f"English subtitle uses {english} lines, with a limit of 2."),
             (chinese + english > 4, "total_line_limit", f"Bilingual subtitle uses {chinese + english} lines, with a limit of 4."),

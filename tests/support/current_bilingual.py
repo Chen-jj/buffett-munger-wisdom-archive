@@ -1,20 +1,24 @@
 """Pure current-schema data factories shared by isolated contract and layout tests."""
+from dataclasses import replace
 from archive_core.interfaces.bilingual import FinalBilingualDraftDTO, FinalCueDTO, MediaBoundaryDTO
 
 
-def source_plan(*, sections=True):
+def source_plan(*, sections=True, grouped=False):
+    cues = (FinalCueDTO("c1", ("w1", "w2"), ("s1",), "We agree.", "我们 同意。", 100, 1000, 1216, ("k1",)),
+            FinalCueDTO("c2", ("w3",), ("s2",), "Indeed.", "确实。", 1300, 1800, 2134, ("k2",)))
+    if grouped:
+        cues = tuple(replace(cue, sentence_ids=("s1",), chinese_text="我们确实同意",
+                             chinese_display_group_id="dg1") for cue in cues)
     return FinalBilingualDraftDTO(
         "cnbc:2000:sample", "a" * 64, "d" * 64, "b" * 64,
         MediaBoundaryDTO("c" * 64, 3000, tuple(range(0, 3000000, 40000))),
         {"version": "fixture-policy.v1"},
-        (FinalCueDTO("c1", ("w1", "w2"), ("s1",), "We agree.", "我们 同意。", 100, 1000, 1216, ("k1",)),
-         FinalCueDTO("c2", ("w3",), ("s2",), "Indeed.", "确实。", 1300, 1800, 2134, ("k2",))), (), (),
+        cues, (), (),
     )
 
 
-def populate_current_chain(case, *, export=True):
+def populate_current_chain(case, *, export=True, grouped=False):
     """Populate current public artifacts into a supplied fake store writer."""
-    from dataclasses import replace
     from pathlib import Path
     from archive_core.interfaces.bilingual import (ArtifactEvidenceDTO, ChunkTranslationDTO, ChunkTranslationResultDTO,
         ReadingBudgetDTO, SourceChunkDTO, SourceChunkPlanDTO, StageManifestDTO)
@@ -32,7 +36,7 @@ def populate_current_chain(case, *, export=True):
     case.put("media_boundary.json", media.to_dict())
     chunks = SourceChunkPlanDTO(case.asset_id, sha, media, {"version": "fixture-policy.v1"}, {"engine": "fake"}, (
         SourceChunkDTO("k1", ("w1", "w2"), ("s1",), "We agree.", 100, 1000, ReadingBudgetDTO(8, 10, 220), ()),
-        SourceChunkDTO("k2", ("w3",), ("s2",), "Indeed.", 1300, 1800, ReadingBudgetDTO(4, 9, 500), ("timing.minimum_duration",))), (), ())
+        SourceChunkDTO("k2", ("w3",), ("s1" if grouped else "s2",), "Indeed.", 1300, 1800, ReadingBudgetDTO(4, 9, 500), ("timing.minimum_duration",))), (), ())
     case.put("source_chunks.json", chunks.to_dict())
     case.put("source_chunking_report.json", {"status": "succeeded"})
     def stage(name, filename, inputs, outputs):
@@ -47,12 +51,22 @@ def populate_current_chain(case, *, export=True):
     case.put("translation_result.json", translation.to_dict())
     translated_inputs = {**base, "source_chunks": "source_chunks.json", "source_chunking_manifest": "source_chunking_manifest.json"}
     stage("translation", "translation_manifest.json", translated_inputs, {"translation_result": "translation_result.json"})
-    source = replace(source_plan(), asset_id=case.asset_id, source_alignment_sha256=sha,
+    source = replace(source_plan(grouped=grouped), asset_id=case.asset_id, source_alignment_sha256=sha,
                      source_chunks_sha256=evidence("source_chunks.json").sha256,
                      translation_result_sha256=evidence("translation_result.json").sha256, media=media, section_titles=titles)
     source.validate_against_inputs(alignment, chunks, translation)
     case.put("final_bilingual_draft.json", source.to_dict())
-    case.put("bilingual_postprocessing_report.json", {"status": "succeeded"})
+    report = {"schema_version": "translation.postprocessing-report.v5", "status": "succeeded"}
+    if grouped:
+        report["display_merge"] = {
+            "merged_pair_count": 1, "rejected_fallback_group_count": 0,
+            "groups": [{"action": "merge", "merges": [{
+                "chinese_display_group_id": "dg1", "first_word_id": "w1", "last_word_id": "w3",
+                "before_chinese": "我们 同意。确实。", "after_chinese": "我们确实同意",
+                "start_ms": source.cues[0].start_ms, "final_end_ms": source.cues[-1].final_end_ms,
+            }]}],
+        }
+    case.put("bilingual_postprocessing_report.json", report)
     final_inputs = {**translated_inputs, "translation_result": "translation_result.json", "translation_manifest": "translation_manifest.json"}
     stage("bilingual_postprocessing", "bilingual_postprocessing_manifest.json", final_inputs,
           {"final_bilingual_draft": "final_bilingual_draft.json", "report": "bilingual_postprocessing_report.json"})
@@ -68,7 +82,7 @@ def populate_current_chain(case, *, export=True):
 
 from archive_core.interfaces.transcription import (SourceAlignmentDTO, SourceSentenceDTO, SourceSectionDTO, TimedWordDTO, MatchType, TextSource, TimingSource, BoundarySource, BoundaryStatus)
 
-def alignment(*, sections: bool = True, last_speaker: str | None = "BUFFETT") -> SourceAlignmentDTO:
+def alignment(*, sections: bool = True, last_speaker: str | None = "BUFFETT", grouped=False) -> SourceAlignmentDTO:
     texts = ("We", "agree.", "Indeed.")
     words = tuple(TimedWordDTO(
         id=f"w{i + 1}", text=text, start_ms=start, end_ms=end,
@@ -82,8 +96,10 @@ def alignment(*, sections: bool = True, last_speaker: str | None = "BUFFETT") ->
         SourceSentenceDTO("s2", "w3", "w3", 1300, 1800, "Indeed.", last_speaker,
                           TextSource.OFFICIAL_TRANSCRIPT, BoundarySource.FUSED_PUNCTUATION, BoundaryStatus.VERIFIED),
     )
+    if grouped:
+        sentences = (replace(sentences[0], last_word_id="w3", end_ms=1800, text="We agree. Indeed."),)
     return SourceAlignmentDTO("en", 3000, words, sentences,
-                              (SourceSectionDTO("sec1", "Question", "s1", "s2"),) if sections else ())
+                              (SourceSectionDTO("sec1", "Question", "s1", sentences[-1].id),) if sections else ())
 
 
 

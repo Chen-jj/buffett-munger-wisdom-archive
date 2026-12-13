@@ -80,7 +80,7 @@ def verify_evidence(item: ArtifactEvidenceDTO, artifacts, checksum, expected_pat
 
 
 def load_source_inputs(asset_id: str, workspace: Path, transcription_manifest_path: str,
-                       source_chunking_manifest_path: str, artifacts, checksum):
+                       source_chunking_manifest_path: str, artifacts, checksum, *, include_video=False):
     """Validate canonical upstream evidence before any model/config work."""
     try:
         expected_transcription = workspace / canonical_filename(ArtifactType.TRANSCRIPTION_MANIFEST)
@@ -129,6 +129,8 @@ def load_source_inputs(asset_id: str, workspace: Path, transcription_manifest_pa
             "source_chunking_manifest": evidence(str(expected_chunking), artifacts, checksum),
             "source_chunks": chunk_evidence,
         }
+        if include_video:
+            inputs["video"] = manifest.inputs["video"]
         return alignment, chunks, inputs
     except TranslationInputError:
         raise

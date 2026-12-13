@@ -11,15 +11,16 @@ from archive_core.interfaces import (
     FinalBilingualDraftDTO, FinalCueDTO, StageManifestDTO, SubtitleRenderPlanDTO, project_ass_time_ms,
     resolve_font_path,
 )
-from infrastructure.infrastructure.config import load_yaml_config
+from archive_core.interfaces.bilingual import chinese_display_groups
 from subtitle_rendering.application.inputs import RenderingInputError, load_render_inputs, parse_json
-from subtitle_rendering.domain.layout import build_render_plan, layout_cue, scale_profile
-from subtitle_rendering.domain.models import LayoutError, profile_from_config
+from subtitle_rendering.domain.layout import build_render_plan, layout_cue, layout_english, scale_profile
+from subtitle_rendering.domain.models import LayoutError
 from subtitle_rendering.interfaces.preview import (
     PreviewClipSpec, RenderedMediaAuditResult, RenderedPreviewClip, RenderPreflightCueMetric, RenderPreflightResult,
 )
 
 from .ass import Pysubs2AssCodec
+from .composition import load_render_profile
 from .ffmpeg import FfmpegRenderer, RenderAdapterError
 from .fonts import ExactFontAdapter, FontValidationError, RegexGraphemeSegmenter, validate_libass_font_selection
 from .local import LocalRenderingArtifactStore
@@ -49,10 +50,7 @@ def render_preview_clips(
     if clips_dir.exists() and not clips_dir.is_dir():
         raise ValueError("clips_dir must be a directory")
 
-    config = load_yaml_config(config_path)
-    if "subtitle_rendering" not in config:
-        raise ValueError("subtitle_rendering configuration is required")
-    profile = profile_from_config(config["subtitle_rendering"])
+    profile = load_render_profile(config_path)
     artifacts = LocalRenderingArtifactStore()
     probe = FfprobeMediaProbe(executable=ffprobe_executable, process=process_runner)
     inputs = load_render_inputs(asset_id=asset_id, srt_processing_manifest_path=srt_processing_manifest_path,
@@ -189,10 +187,7 @@ def inspect_render_preflight(
     *, asset_id, srt_processing_manifest_path, output_root, config_path, process_runner,
     binary_process_runner, ffprobe_executable, ffmpeg_executable,
 ) -> RenderPreflightResult:
-    config = load_yaml_config(config_path)
-    if "subtitle_rendering" not in config:
-        raise ValueError("subtitle_rendering configuration is required")
-    profile = profile_from_config(config["subtitle_rendering"])
+    profile = load_render_profile(config_path)
     profile_summary = {
         "profile_name": profile.name, "profile_sha256": profile.sha256, "preset": profile.preset,
         "font_ass_name": profile.font.ass_fontname, "font_sha256": profile.font.sha256,
@@ -212,7 +207,7 @@ def inspect_render_preflight(
         r6 = tuple(_finding("R6", "layout_unverified", "Media dimensions are unavailable.", cue) for cue in cues)
         return RenderPreflightResult(False, r5, False, r6, tuple(_cue_metric(cue) for cue in cues), profile_summary)
 
-    r5, r6, layouts, metrics = [], [], [], []
+    r5, r6, layouts = [], [], {}
     style, scale_error, font = None, None, None
     try:
         style, safe_area = scale_profile(profile, inputs.media.video.width, inputs.media.video.height)
@@ -226,37 +221,53 @@ def inspect_render_preflight(
     except FontValidationError as error:
         r5.append(_finding("R5", "font_invalid", str(error)))
     segmenter = RegexGraphemeSegmenter()
-    for cue in inputs.source_plan.cues:
-        layout, glyphs_valid = None, False
-        if font is not None:
+    for group in chinese_display_groups(inputs.source_plan.cues):
+        english_layouts = {}
+        for cue in group:
+            glyphs_valid = False
+            if font is not None:
+                try:
+                    font.validate_glyphs((cue.chinese_text, cue.english_text))
+                    glyphs_valid = True
+                except FontValidationError as error:
+                    r5.append(_finding("R5", "missing_glyph", str(error), cue))
+            if style is None:
+                r6.append(_finding("R6", "layout_failed", scale_error, cue))
+            elif not glyphs_valid:
+                r6.append(_finding("R6", "layout_unverified", "The exact font could not measure this cue.", cue))
+            else:
+                try:
+                    english_layouts[cue.id] = layout_english(cue, style, safe_area, font, segmenter)
+                except FontValidationError as error:
+                    r5.append(_finding("R5", "font_invalid", str(error), cue))
+                    r6.append(_finding("R6", "layout_unverified", "The exact font could not measure this cue.", cue))
+                except ValueError as error:
+                    r6.append(_finding("R6", "layout_failed", str(error), cue))
+        if len(english_layouts) != len(group):
+            for cue in group:
+                if cue.id in english_layouts:
+                    r6.append(_finding("R6", "layout_unverified", "The English height of this display group is unavailable.", cue))
+            continue
+        max_en_lines = max(len(layout.metrics) for layout in english_layouts.values())
+        for cue in group:
             try:
-                font.validate_glyphs((cue.chinese_text, cue.english_text))
-                glyphs_valid = True
-            except FontValidationError as error:
-                r5.append(_finding("R5", "missing_glyph", str(error), cue))
-        if style is None:
-            r6.append(_finding("R6", "layout_failed", scale_error, cue))
-        elif not glyphs_valid:
-            r6.append(_finding("R6", "layout_unverified", "The exact font could not measure this cue.", cue))
-        else:
-            try:
-                layout = layout_cue(cue, style, safe_area, font, segmenter)
+                layouts[cue.id] = layout_cue(cue, style, safe_area, font, segmenter,
+                                             english=english_layouts[cue.id], max_en_lines=max_en_lines)
             except FontValidationError as error:
                 r5.append(_finding("R5", "font_invalid", str(error), cue))
                 r6.append(_finding("R6", "layout_unverified", "The exact font could not measure this cue.", cue))
             except ValueError as error:
                 r6.append(_finding("R6", "layout_failed", str(error), cue))
-            else:
-                layouts.append(layout)
-        metrics.append(_cue_metric(cue, layout))
 
     if not r5 and not r6:
         renderer = FfmpegRenderer(executable=ffmpeg_executable, process=process_runner,
                                   binary_process=binary_process_runner)
-        finding = _check_ass(inputs, profile, font, style, safe_area, layouts, probe, renderer)
+        finding = _check_ass(inputs, profile, font, style, safe_area, layouts.values(), probe, renderer)
         if finding is not None:
             r5.append(finding)
-    return RenderPreflightResult(not r5, tuple(r5), not r6, tuple(r6), tuple(metrics), profile_summary)
+    metrics = tuple(_cue_metric(cue, layouts.get(cue.id)) for cue in inputs.source_plan.cues)
+    r6.sort(key=lambda finding: finding["start_ms"])
+    return RenderPreflightResult(not r5, tuple(r5), not r6, tuple(r6), metrics, profile_summary)
 
 
 def audit_rendered_media(

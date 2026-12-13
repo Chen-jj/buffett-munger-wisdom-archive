@@ -15,6 +15,7 @@ from srt_processing.infrastructure.codec import Pysubs2SrtCodec
 from srt_processing.interfaces import SrtProcessingCommand, build_srt_processing_handler
 from tests.orchestration.integration.offline.translation.workflow_support import (
     Clock,
+    OutOfRangeMeasurer,
     Provider,
     postprocessing_source,
     prepared,
@@ -53,6 +54,7 @@ def prepare_review(tmp_path, words, translations, *responses, frame_timestamps_u
     provider = ReviewProvider(responses)
     review = build_bilingual_postprocessing_handler(
         output_root=initial.workflow.output_root, provider=provider, clock=Clock(),
+        measurer_factory=lambda _: OutOfRangeMeasurer(),
     )
     post_command = BilingualPostprocessingCommand(
         command.asset_id,

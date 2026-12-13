@@ -12,13 +12,14 @@ from pathlib import Path, PurePosixPath
 import re
 from types import MappingProxyType
 from typing import Any, Mapping, Sequence
+from unicodedata import category
 
 from archive_core.domain import ArtifactType, AssetId, canonical_filename
 
-from .bilingual import FinalCueDTO, FinalBilingualDraftDTO
+from .bilingual import FinalCueDTO, FinalBilingualDraftDTO, _validate_display_group_id, chinese_display_groups
 
 
-SUBTITLE_RENDER_PLAN_SCHEMA_VERSION = "subtitle-rendering.plan.v2"
+SUBTITLE_RENDER_PLAN_SCHEMA_VERSION = "subtitle-rendering.plan.v3"
 SUBTITLE_RENDER_REPORT_SCHEMA_VERSION = "subtitle-rendering.report.v2"
 SUBTITLE_RENDER_MANIFEST_SCHEMA_VERSION = "subtitle-rendering.manifest.v2"
 RENDER_LAYOUT_VERSION = "pixel-wrap.v5"
@@ -27,7 +28,7 @@ SAFETY_MARGIN_PRESETS = MappingProxyType({
     "clean-16x9": MappingProxyType({"horizontal_margin": 144, "vertical_margin": 68}),
 })
 ASS_TIMING_POLICY = "nearest-centisecond-half-up.v1"
-ASS_SERIALIZATION_VERSION = "bilingual-ass.dual-style.v2"
+ASS_SERIALIZATION_VERSION = "bilingual-ass.dual-style.v3"
 RENDER_ERROR_CATEGORIES = frozenset((
     "input_invalid", "artifact_conflict", "font_invalid", "layout_failed",
     "ass_generation_failed", "tool_unavailable", "render_failed",
@@ -680,6 +681,18 @@ class RenderScaledStyleDTO:
 _SCALED_FIELDS = ("play_res_x", "play_res_y", "horizontal_margin", "vertical_margin", "maximum_subtitle_height", "chinese_font_size", "english_font_size", "chinese_outline_width", "english_outline_width", "shadow", "zh_en_gap", "narrow_aspect_applied", "maximum_chinese_lines", "maximum_english_lines", "maximum_total_lines", "alignment")
 
 
+def english_margin_v(style: RenderScaledStyleDTO) -> int:
+    return style.vertical_margin + math.ceil(style.english_outline_width + style.shadow) + 1
+
+
+def english_line_pitch(style: RenderScaledStyleDTO) -> int:
+    return (2 * style.english_font_size * 115 + 100) // 200
+
+
+def chinese_margin_v(style: RenderScaledStyleDTO, english_line_count: int) -> int:
+    return english_margin_v(style) + english_line_count * english_line_pitch(style) + style.zh_en_gap
+
+
 def target_canvas_dimensions(source_width: int, source_height: int, minimum_output_height: int) -> tuple[int, int]:
     for name, value in (("source_width", source_width), ("source_height", source_height), ("minimum_output_height", minimum_output_height)):
         _integer(value, name, 1)
@@ -734,11 +747,28 @@ def _offsets(value: object, name: str) -> tuple[int, ...]:
     return result
 
 
+_VISUAL_LINE_OPENING_PUNCTUATION = frozenset("（([［{｛〈《「『【〔〖〘〚“‘«‹")
+_VISUAL_LINE_CLOSING_PUNCTUATION = frozenset("）)]］}｝〉》」』】〕〗〙〛”’»›，。．、；：！？,.!?;:%％‰‱…")
+
+
 def has_forbidden_leading_ellipsis(line: str, language: str, line_index: int) -> bool:
     """Only a U+2026 at the start of authoritative Chinese text may start a line."""
     return line.lstrip().startswith(("…", "...")) and not (
         language == "chinese" and line_index == 0 and line.startswith("…")
     )
+
+
+def visual_line_edge_punctuation_problems(line: str, language: str, line_index: int) -> int:
+    """Check the visual edges without rejecting quotation marks inside the line."""
+    stripped = line.strip()
+    if not stripped:
+        return 1
+    first, last = stripped[0], stripped[-1]
+    if first == "…":
+        count = int(has_forbidden_leading_ellipsis(line, language, line_index))
+    else:
+        count = int(first in _VISUAL_LINE_CLOSING_PUNCTUATION or category(first) in ("Pe", "Pf"))
+    return count + int(last in _VISUAL_LINE_OPENING_PUNCTUATION or category(last) in ("Ps", "Pi"))
 
 
 @dataclass(frozen=True)
@@ -757,6 +787,8 @@ class RenderCueDTO:
     chinese_lines: tuple[RenderLineMetricsDTO, ...]
     english_lines: tuple[RenderLineMetricsDTO, ...]
     expected_bounds: RenderBoundsDTO
+    chinese_margin_v_english_lines: int
+    chinese_display_group_id: str | None = None
 
     def __post_init__(self) -> None:
         _cue_id(self.id)
@@ -779,12 +811,22 @@ class RenderCueDTO:
             object.__setattr__(self, f"{language}_break_offsets", offsets)
             object.__setattr__(self, f"{language}_lines", lines)
         _typed(self.expected_bounds, RenderBoundsDTO, "expected_bounds")
+        _validate_display_group_id(self.chinese_display_group_id)
+        line_count = _integer(self.chinese_margin_v_english_lines, "chinese_margin_v_english_lines", 1)
+        if not len(self.english_lines) <= line_count <= 2:
+            raise ValueError("Chinese margin must reserve its English lines")
+        if self.chinese_display_group_id is None and line_count != len(self.english_lines):
+            raise ValueError("Chinese margin for an unmerged cue must match its English lines")
+        if self.chinese_display_group_id is not None and len(self.chinese_lines) != 1:
+            raise ValueError("Chinese display group must have one visual line")
 
     def visual_lines(self, source_cue: FinalCueDTO) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Return Chinese then English slices without deleting even boundary whitespace."""
         _typed(source_cue, FinalCueDTO, "source_cue")
         if (source_cue.id, source_cue.start_ms, source_cue.end_ms) != (self.id, self.start_ms, self.end_ms):
             raise ValueError("render cue must preserve authoritative ID and millisecond times")
+        if self.chinese_display_group_id != source_cue.chinese_display_group_id:
+            raise ValueError("render cue must preserve the authoritative Chinese display group")
         result = []
         for language in ("chinese", "english"):
             text = getattr(source_cue, f"{language}_text")
@@ -809,13 +851,16 @@ class RenderCueDTO:
                 "chinese_text_sha256": self.chinese_text_sha256, "english_text_sha256": self.english_text_sha256,
                 "chinese_break_offsets": list(self.chinese_break_offsets), "english_break_offsets": list(self.english_break_offsets),
                 "chinese_lines": [line.to_dict() for line in self.chinese_lines],
-                "english_lines": [line.to_dict() for line in self.english_lines], "expected_bounds": self.expected_bounds.to_dict()}
+                "english_lines": [line.to_dict() for line in self.english_lines], "expected_bounds": self.expected_bounds.to_dict(),
+                "chinese_display_group_id": self.chinese_display_group_id,
+                "chinese_margin_v_english_lines": self.chinese_margin_v_english_lines}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderCueDTO":
         data = dict(_keys(data, ("id", "start_ms", "end_ms", "ass_start_ms", "ass_end_ms", "start_delta_ms", "end_delta_ms",
                                 "chinese_text_sha256", "english_text_sha256", "chinese_break_offsets", "english_break_offsets",
-                                "chinese_lines", "english_lines", "expected_bounds"), "render cue"))
+                                "chinese_lines", "english_lines", "expected_bounds", "chinese_display_group_id",
+                                "chinese_margin_v_english_lines"), "render cue"))
         for name in ("chinese_lines", "english_lines"):
             data[name] = tuple(RenderLineMetricsDTO.from_dict(item) for item in _array(data[name], name))
         data["expected_bounds"] = RenderBoundsDTO.from_dict(data["expected_bounds"])
@@ -883,6 +928,14 @@ class SubtitleRenderPlanDTO:
             if any(line.width > self.safe_area.right - self.safe_area.left for line in (*cue.chinese_lines, *cue.english_lines)):
                 raise ValueError("measured line width must fit safe area")
             previous_end, previous_ass_end = cue.end_ms, cue.ass_end_ms
+        for group in chinese_display_groups(cues):
+            if len(group) == 1:
+                continue
+            max_en_lines = max(len(cue.english_lines) for cue in group)
+            if any(cue.chinese_margin_v_english_lines != max_en_lines for cue in group):
+                raise ValueError("Chinese display group margin must reserve its maximum English line count")
+            if any(cue.chinese_text_sha256 != group[0].chinese_text_sha256 for cue in group[1:]):
+                raise ValueError("Chinese display group must preserve one text fingerprint")
         object.__setattr__(self, "cues", cues)
 
     def validate_against_subtitle_plan(self, source: FinalBilingualDraftDTO) -> None:
@@ -907,6 +960,8 @@ class SubtitleRenderPlanDTO:
         data = dict(_keys(data, ("schema_version", "asset_id", "inputs", "input_media", "profile", "profile_sha256", "font",
                                 "tools", "scaled_style", "safe_area", "cues", "ass_serialization_version", "ass_timing_policy",
                                 "stream_mapping"), "render plan"))
+        if data["schema_version"] != SUBTITLE_RENDER_PLAN_SCHEMA_VERSION:
+            raise ValueError("unsupported rendering plan schema")
         data["inputs"] = {key: RenderArtifactEvidenceDTO.from_dict(item) for key, item in _keys(data["inputs"], tuple(_INPUT_TYPES), "inputs").items()}
         for name, dtype in (("input_media", RenderMediaDTO), ("profile", RenderProfileDTO), ("font", RenderFontIdentityDTO),
                             ("tools", RenderToolsDTO), ("scaled_style", RenderScaledStyleDTO), ("safe_area", RenderBoundsDTO),
@@ -1009,12 +1064,15 @@ class RenderSummaryDTO:
     ass_round_trip_passed: bool
     pixel_preflight_passed: bool
     output_media_passed: bool
+    display_merge_group_count: int = 0
 
     def __post_init__(self) -> None:
-        for name in ("cue_count", "four_line_cue_count", "warning_count", "error_count"):
+        for name in ("cue_count", "four_line_cue_count", "warning_count", "error_count", "display_merge_group_count"):
             _integer(getattr(self, name), name)
         if self.four_line_cue_count > self.cue_count:
             raise ValueError("four-line count must not exceed cue count")
+        if self.display_merge_group_count * 2 > self.cue_count:
+            raise ValueError("each merged display group must account for at least two cues")
         for name in ("chinese_line_counts", "english_line_counts"):
             counts = _array(getattr(self, name), name)
             if len(counts) != 2:
@@ -1039,13 +1097,15 @@ class RenderSummaryDTO:
                 "maximum_width": self.maximum_width, "maximum_height": self.maximum_height,
                 "warning_count": self.warning_count, "error_count": self.error_count,
                 "font_glyph_passed": self.font_glyph_passed, "ass_round_trip_passed": self.ass_round_trip_passed,
-                "pixel_preflight_passed": self.pixel_preflight_passed, "output_media_passed": self.output_media_passed}
+                "pixel_preflight_passed": self.pixel_preflight_passed, "output_media_passed": self.output_media_passed,
+                "display_merge_group_count": self.display_merge_group_count}
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RenderSummaryDTO":
         return cls(**_keys(data, ("cue_count", "chinese_line_counts", "english_line_counts", "four_line_cue_count",
                                  "maximum_width", "maximum_height", "warning_count", "error_count", "font_glyph_passed",
-                                 "ass_round_trip_passed", "pixel_preflight_passed", "output_media_passed"), "summary"))
+                                 "ass_round_trip_passed", "pixel_preflight_passed", "output_media_passed",
+                                 "display_merge_group_count"), "summary"))
 
     def validate_against_plan(self, plan: SubtitleRenderPlanDTO) -> None:
         _typed(plan, SubtitleRenderPlanDTO, "plan")
@@ -1056,6 +1116,8 @@ class RenderSummaryDTO:
         four_lines = sum(len(cue.chinese_lines) + len(cue.english_lines) == 4 for cue in plan.cues)
         maximum_width = max(line.width for cue in plan.cues for line in (*cue.chinese_lines, *cue.english_lines))
         maximum_height = max(cue.expected_bounds.bottom - cue.expected_bounds.top for cue in plan.cues)
+        if self.display_merge_group_count != sum(len(group) > 1 for group in chinese_display_groups(plan.cues)):
+            raise ValueError("summary merged display group count must match plan")
         if (self.cue_count, self.four_line_cue_count, self.maximum_width, self.maximum_height) != (len(plan.cues), four_lines, maximum_width, maximum_height):
             raise ValueError("summary counts and measured maximum dimensions must match plan")
 

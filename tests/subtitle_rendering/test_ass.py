@@ -2,11 +2,14 @@
 
 from itertools import product
 
+import pysubs2
 import pytest
 
+from archive_core.interfaces.rendering import chinese_margin_v
 from subtitle_rendering.infrastructure.ass import (
-    AssGenerationError, WORD_JOINER, escape_literal, unescape_literal,
+    AssGenerationError, Pysubs2AssCodec, WORD_JOINER, escape_literal, unescape_literal,
 )
+from tests.support.render_layout import display_merge_plan
 
 
 @pytest.mark.parametrize("text", (
@@ -58,3 +61,34 @@ def test_uncontrolled_body_syntax_is_rejected(text):
 def test_raw_source_control_characters_cannot_enter_ass(text):
     with pytest.raises(AssGenerationError):
         escape_literal(text)
+
+
+def test_shared_chinese_is_one_continuous_ass_event_with_a_fixed_two_line_margin():
+    plan, source = display_merge_plan()
+    codec = Pysubs2AssCodec()
+    data = codec.encode(plan, source)
+    codec.validate(data, plan, source)
+    parsed = pysubs2.SSAFile.from_string(data.decode(), "ass")
+    events = parsed.events
+    assert [(event.style, event.name, event.start, event.end) for event in events] == [
+        ("ZH", "c1", 100, 2130), ("EN", "c1", 100, 1220), ("EN", "c2", 1300, 2130),
+    ]
+    assert (events[0].text, events[0].marginv) == ("同意", chinese_margin_v(plan.scaled_style, 2))
+    assert events[1].text.count(r"\N") == 1
+    assert events[2].text == "Yes"
+    events[0].marginv = chinese_margin_v(plan.scaled_style, 1)
+    with pytest.raises(AssGenerationError):
+        codec.validate(parsed.to_string("ass").encode(), plan, source)
+
+
+@pytest.mark.parametrize("window, expected", (
+    ((1200, 1500), [("ZH", 0, 300), ("EN", 0, 20), ("EN", 100, 300)]),
+    ((1230, 1290), [("ZH", 0, 60)]),
+    ((1350, 2400), [("ZH", 0, 780), ("EN", 0, 780)]),
+))
+def test_clip_intersects_the_group_and_preserves_margin_even_without_two_line_english(window, expected):
+    plan, source = display_merge_plan()
+    data = Pysubs2AssCodec().encode_clip(plan, source, *window)
+    events = pysubs2.SSAFile.from_string(data.decode(), "ass").events
+    assert [(event.style, event.start, event.end) for event in events] == expected
+    assert events[0].marginv == chinese_margin_v(plan.scaled_style, 2)

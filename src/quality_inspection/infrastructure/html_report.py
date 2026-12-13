@@ -27,7 +27,11 @@ _KPI_LABELS = {
     "style_violation_total": "Style violations",
     "postprocess_rewritten_count": "Rewritten windows",
     "orphan_ending_ratio": "Orphan function-word endings",
+    "display_merge_pair_count": "Merged Chinese display pairs",
+    "display_merge_coverage_ratio": "English screens sharing Chinese",
+    "display_merge_fallback_count": "Pass 2 mechanical fallbacks",
 }
+_RATIO_KPIS = {"orphan_ending_ratio", "display_merge_coverage_ratio"}
 _DURATION_BUCKETS = ("<0.834s", "[0.834s, 2.0s)", "[2.0s, 4.0s)", "[4.0s, 7.0s]", ">7.0s")
 _CPS_BUCKETS = ("[0, 5)", "[5, 10)", "[10, 15)", "[15, 20)", "[20, 25)", "[25, 30)", ">=30")
 _CATEGORIES = {"A": "A 风险定向", "B": "B 观感连播", "full": "full"}
@@ -96,7 +100,7 @@ picker.addEventListener("change", () => {
     const current = report.kpis[key];
     const previous = baseline?.kpis?.[key];
     const delta = numeric(current) && numeric(previous) ? current - previous : null;
-    const ratio = key === "orphan_ending_ratio";
+    const ratio = badge.hasAttribute("data-kpi-ratio");
     badge.textContent = delta == null ? "—" :
       (delta > 0 ? "+" : "") + number(delta * (ratio ? 100 : 1)) + (ratio ? " pp" : "");
   }
@@ -186,12 +190,13 @@ def _overview(report: dict, deltas: dict) -> str:
                        for key, label in _FINGERPRINT_FIELDS.items())
     cards = []
     for key, value in report.get("kpis", {}).items():
-        ratio = key == "orphan_ending_ratio"
+        ratio = key in _RATIO_KPIS
         amount = _number(value, multiplier=100 if ratio else 1, suffix="%" if ratio else "")
         delta = _number(deltas.get(key), multiplier=100 if ratio else 1, suffix=" pp" if ratio else "", signed=True)
+        ratio_attribute = " data-kpi-ratio" if ratio else ""
         cards.append(
             f'<div class="kpi">{escape(_KPI_LABELS.get(key, key))}<strong>{amount}</strong>'
-            f'<span class="delta" data-kpi-delta="{escape(key)}" aria-label="Delta from historical baseline">{delta}</span></div>'
+            f'<span class="delta" data-kpi-delta="{escape(key)}"{ratio_attribute} aria-label="Delta from historical baseline">{delta}</span></div>'
         )
     return (
         f'<header><h1>Quality inspection · {_text(report.get("asset_id"))}</h1>'
@@ -354,8 +359,9 @@ def _postprocessing_diff(window: dict) -> str:
             )
             boundaries = f'<ul>{ranges}</ul>'
         columns.append(f'<div><h4>{phase.title()}</h4>{subtitles}{boundaries}</div>')
+    label = "ADR-0038 display merge" if window.get("pass") == 2 else "ADR-0034 postprocessing"
     return (
-        f'<details open><summary>ADR-0034 postprocessing · {_text(window.get("window_id"))}</summary>'
+        f'<details open><summary>{label} · {_text(window.get("window_id"))}</summary>'
         f'<div class="diff-pair">{"".join(columns)}</div></details>'
     )
 

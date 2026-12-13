@@ -64,6 +64,7 @@ def _summary(plan: SubtitleRenderPlanDTO | None, findings: tuple[RenderFindingDT
         max((cue.expected_bounds.bottom - cue.expected_bounds.top for cue in cues), default=0),
         sum(item.severity == "warning" for item in findings), sum(item.severity == "error" for item in findings),
         passed, passed, passed, passed,
+        display_merge_group_count=len({cue.chinese_display_group_id for cue in cues if cue.chinese_display_group_id is not None}),
     )
 
 

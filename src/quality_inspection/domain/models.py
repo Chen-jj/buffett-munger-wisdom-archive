@@ -40,6 +40,7 @@ class CueRecord:
     base_end_ms: int
     final_end_ms: int
     initial_chunk_ids: tuple[str, ...]
+    chinese_display_group_id: str | None = None
 
 
 @dataclass(frozen=True)

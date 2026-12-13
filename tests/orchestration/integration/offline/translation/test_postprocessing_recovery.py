@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.orchestration.integration.offline.translation.workflow_support import Clock, prepared, write
+from tests.orchestration.integration.offline.translation.workflow_support import Clock, OutOfRangeMeasurer, prepared, write
 from translation.domain import PermanentProviderError, ProviderIdentity, ProviderResponse, ProviderStatus
 from translation.interfaces import BilingualPostprocessingCommand, build_bilingual_postprocessing_handler
 
@@ -50,7 +50,10 @@ def _refine(chinese, chunk_id="k1"):
 
 
 def _handler(tmp_path, provider):
-    return build_bilingual_postprocessing_handler(output_root=str(tmp_path / "output"), provider=provider, clock=Clock())
+    return build_bilingual_postprocessing_handler(
+        output_root=str(tmp_path / "output"), provider=provider, clock=Clock(),
+        measurer_factory=lambda _: OutOfRangeMeasurer(),
+    )
 
 
 def _setup(tmp_path, provider, *, count=1):

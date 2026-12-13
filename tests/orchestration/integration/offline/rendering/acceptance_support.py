@@ -194,7 +194,7 @@ class LocalCase:
 
     asset_id = "cnbc:2000:sample"
 
-    def __init__(self, root):
+    def __init__(self, root, *, grouped=False):
         self.root = Path(root)
         self.workspace = build_asset_workspace(AssetId("cnbc", "2000", "sample"), str(root))
         self.workspace.mkdir(parents=True)
@@ -202,7 +202,7 @@ class LocalCase:
         self.codec, self.renderer, self.clock = Pysubs2AssCodec(), FakeRenderer(), FakeClock()
         self.segmenter, self.pixel_calls = RegexGraphemeSegmenter(), []
         self.outputs = {key: self.workspace / name for key, name in OUTPUT_NAMES.items()}
-        self.prepare()
+        self.prepare(grouped=grouped)
         self.input_paths = tuple(path for path in self.workspace.iterdir() if path.is_file())
         self.workflow = SubtitleRenderingWorkflow(
             artifacts=self.store, probe=self.probe, codec=self.codec, renderer=self.renderer,
@@ -281,10 +281,11 @@ class LocalCase:
                                          cue.expected_bounds, len(cue.chinese_lines) + len(cue.english_lines), True, True)
                      for cue in render_plan.cues)
 
-    def prepare(self):
+    def prepare(self, *, grouped):
         self.put("video.mp4", b"fake input video; no real tools in independent offline acceptance\n")
         self.put("audio.wav", b"fake input audio\n")
-        self.put("source_alignment.json", alignment())
+        source_alignment = alignment(grouped=grouped)
+        self.put("source_alignment.json", source_alignment)
         provider, audio_sha, records = {"name": "offline-fake", "version": "1"}, self.evidence("audio.wav")["sha256"], {}
         for name in ("vad", "raw_asr", "aligned_asr", "transcript_fusion"):
             common = {"audio_duration_ms": 3000, "cache_key": digest(name.encode())}
@@ -296,7 +297,7 @@ class LocalCase:
                         "language": "en", "task": "transcribe", "profile": "production", "segments": []}
             elif name == "aligned_asr":
                 data = {**common, **audio, "schema_version": "transcription.aligned-asr.v1", "language": "en",
-                        "raw_asr_sha256": records["raw_asr"]["sha256"], "words": acoustic_alignment_rows(alignment())}
+                        "raw_asr_sha256": records["raw_asr"]["sha256"], "words": acoustic_alignment_rows(source_alignment)}
             else:
                 data = {**common, "schema_version": "transcription.transcript-fusion.v3", "aligned_asr_sha256": records["aligned_asr"]["sha256"],
                         "chapters_sha256": None, "mode": "official", "normalization": {}, "matching": {}, "official_aligner": {},
@@ -306,7 +307,7 @@ class LocalCase:
                 "aligned_asr_sha256": records["aligned_asr"]["sha256"], "chapters_sha256": None}
             records[name] = {**self.evidence(name + ".json"), "path": str(self.workspace / (name + ".json")),
                              "cache_key": common["cache_key"], "status": "succeeded", "provenance": provenance}
-        counts = {"aligned": len(alignment().words), "interpolated": 0, "error": 0, "warning": 0}
+        counts = {"aligned": len(source_alignment.words), "interpolated": 0, "error": 0, "warning": 0}
         self.put("transcription_report.json", {"schema_version": "transcription.report.v1", "asset_id": self.asset_id,
                  "status": "succeeded", "counts": counts, "findings": [], "qa": [{"name": "public-contract", "passed": True, "detail": "passed"}]})
         self.put("transcription.log", b"offline successful transcription log\n")
@@ -324,7 +325,7 @@ class LocalCase:
             "workflow": {"status": "succeeded", "stage_order": stages, "completed_stages": stages, "cache_hits": [],
                          "inputs": {"chapters_sha256": None, "download_manifest_path": None},
                          "qa_policy": {"version": "transcription-qa.v1", "max_interpolated_word_ratio": 0.1, "require_non_empty_alignment": True}, "summary": counts}})
-        populate_current_chain(self)
+        populate_current_chain(self, grouped=grouped)
         self.assert_explicit_chain()
 
     def parsed_rendering(self):

@@ -1,4 +1,7 @@
 """Public composition and read-only verification for orchestration."""
+
+from pathlib import Path
+
 from .workflow import SubtitleRenderingCommand, SubtitleRenderingOutcome
 
 def build_subtitle_rendering_handler(**kwargs):
@@ -6,7 +9,23 @@ def build_subtitle_rendering_handler(**kwargs):
     return build(**kwargs)
 
 
-def verify_subtitle_rendering(command: SubtitleRenderingCommand, *, output_root="output"):
+def build_chinese_line_measurer(video_path: str | Path, *, config_path: str | Path | None = None,
+                                allow_download: bool = False):
+    """Bind exact Chinese line measurement to the measured output canvas."""
+    from subtitle_rendering.infrastructure.composition import build_chinese_line_measurer as build
+
+    return build(video_path, config_path=config_path, allow_download=allow_download)
+
+
+def subtitle_rendering_profile_sha256(*, config_path: str | Path | None = None) -> str:
+    """Read the configured profile identity without probing media or loading fonts."""
+    from subtitle_rendering.infrastructure.composition import load_render_profile
+
+    return load_render_profile(config_path).sha256
+
+
+def verify_subtitle_rendering(command: SubtitleRenderingCommand, *, output_root="output",
+                              config_path: str | Path | None = None):
     """Static content/evidence verification, without executing media tools or layout search."""
     from archive_core.application import build_asset_workspace
     from archive_core.domain import AssetId
@@ -26,6 +45,8 @@ def verify_subtitle_rendering(command: SubtitleRenderingCommand, *, output_root=
         plan = SubtitleRenderPlanDTO.from_dict(parse_json((workspace / "subtitle_rendering_plan.json").read_bytes()))
         report = SubtitleRenderReportDTO.from_dict(parse_json((workspace / "subtitle_rendering_report.json").read_bytes()))
         manifest.validate_against_plan_and_report(plan, report)
+        if plan.profile_sha256 != subtitle_rendering_profile_sha256(config_path=config_path):
+            raise ValueError("render profile differs from the current configuration")
         # This mode validates the recorded media contract, not a fresh tool probe.
         class RecordedMedia:
             def probe(self, path):

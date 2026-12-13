@@ -24,6 +24,15 @@ def test_both_chains_are_bound_to_the_exact_parsed_bytes():
         assert (item.sha256, item.size_bytes) == (case.store.sha256(item.path), case.store.size(item.path))
 
 
+def test_postprocessing_manifest_must_bind_video():
+    case = WorkflowCase()
+    manifest = case.read("bilingual_postprocessing_manifest.json")
+    manifest["inputs"].pop("video")
+    case.put("bilingual_postprocessing_manifest.json", manifest)
+    with pytest.raises(SubtitleInputError, match="missing upstream source binding"):
+        load(case)
+
+
 @pytest.mark.parametrize("name", NAMES)
 @pytest.mark.parametrize("change", ["missing", "malformed", "equal_size", "array"])
 def test_invalid_inputs_are_never_accepted_by_existence_or_size(name, change):

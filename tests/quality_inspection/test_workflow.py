@@ -75,7 +75,7 @@ class MemoryStore:
 class WorkflowCase:
     asset_id = "cnbc:2000:sample"
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, grouped=False):
         self.root = str(tmp_path / "output")
         self.workspace = build_asset_workspace(AssetId(*self.asset_id.split(":")), self.root)
         self.store = MemoryStore()
@@ -89,7 +89,7 @@ class WorkflowCase:
         self.audit_passed = True
         self.bad_clip_hash = False
         self.put("video.mp4", b"source media")
-        self.put("source_alignment.json", alignment().to_dict())
+        self.put("source_alignment.json", alignment(grouped=grouped).to_dict())
         self.put("transcription_manifest.json", {
             "schema_version": "transcription.audio-vad-asr-cache.v1",
             "asset": {"source": "cnbc", "group": "2000", "item": "sample"},
@@ -99,7 +99,7 @@ class WorkflowCase:
                 "audio": {"provenance": {"video_sha256": self.evidence("video.mp4")["sha256"]}},
             },
         })
-        populate_current_chain(self)
+        populate_current_chain(self, grouped=grouped)
         for filename, identity in zip(STAGE_MANIFESTS, (
             {"policy": {"version": "chunk.v15"}}, {"prompt_version": "prompt.v4"},
             {"version": "postprocessing.v4"},
@@ -256,6 +256,31 @@ def assert_published(case, result, *, redlines=PASS_REDLINES, r7_status="not_run
         assert manifest["outputs"][key] == {**case.evidence(filename), "path": filename}
     assert case.store.read_bytes(result.qc_report_html_path).startswith(b"<!doctype html>")
     return report, manifest
+
+
+def test_grouped_qc_reports_pass_one_and_pass_two_without_duplicating_chinese(tmp_path):
+    case = WorkflowCase(tmp_path, grouped=True)
+    payload = case.read("bilingual_postprocessing_report.json")
+    payload["windows"] = [{"window_id": "win1", "first_word_id": "w1", "last_word_id": "w3"}]
+    case.put("bilingual_postprocessing_report.json", payload)
+    case.resign_chain()
+
+    result = case.execute()
+    report, _ = assert_published(case, result)
+    assert report["kpis"]["display_merge_coverage_ratio"] == 1.0
+    assert report["kpis"]["display_merge_pair_count"] == 1
+    pass_one, pass_two = report["postprocessing_diffs"]
+    assert pass_one["window_id"] == "win1"
+    assert pass_one["after_chinese"] == pass_two["after_chinese"] == "我们确实同意"
+    assert pass_two["before_chinese"] == "我们 同意。确实。"
+    assert pass_two["before_english"] == pass_two["after_english"] == "We agree. Indeed."
+    assert pass_two["cue_ids"] == ["c1", "c2"]
+    assert (pass_two["start_ms"], pass_two["end_ms"], pass_two["changed"]) == (100, 2134, True)
+
+    case.calls.clear()
+    case.store.mutations.clear()
+    assert case.verify().status == "reused"
+    assert case.calls == case.store.mutations == []
 
 
 def test_pass_publishes_complete_report_and_static_verify_is_read_only(case):

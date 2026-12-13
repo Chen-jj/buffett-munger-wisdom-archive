@@ -10,79 +10,28 @@ from decimal import Decimal
 from statistics import median
 from unicodedata import normalize
 
+from archive_core.interfaces.bilingual import chinese_display_groups
+from archive_core.interfaces.subtitle_text import V6_STYLE_CODES, normalized_chinese_numbers, v6_style_violation_codes
 from archive_core.interfaces.bilingual_timing import chinese_half_units, empty_frame_count
 
 from .models import ConfigFingerprint, CueRecord, HistorySnapshot, PreflightCueMetric
 
 
-_HAN = r"[\u3007\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]"
-_ASCII_ALNUM = r"[A-Za-z0-9]"
-_STYLE_PATTERNS = {
-    "forbidden_dash": re.compile(r"—|--"),
-    "bad_ellipsis": re.compile(r"……|\.\.\.|⋯|^…[\s\S]"),
-    "trailing_forbidden_punct": re.compile(r"[。，、]$"),
-    "semicolon_used": re.compile(r"[；;]"),
-    "dangling_colon": re.compile(r"[：:]$"),
-    "stacked_punct": re.compile(r"[!?！？]{2}"),
-    "fullwidth_alnum": re.compile(r"[０-９Ａ-Ｚａ-ｚ％]"),
-    "cjk_latin_space": re.compile(rf"{_HAN}\s+{_ASCII_ALNUM}|{_ASCII_ALNUM}\s+{_HAN}"),
-    "wrong_middle_dot": re.compile(r"[・•]"),
-}
-_ASCII_PARENTHETICAL = re.compile(r"\([ -'*-~]*[A-Za-z0-9][ -'*-~]*\)")
-_ASCII_COMMA = re.compile(r"(?<=[A-Za-z0-9]),(?=\s*[A-Za-z0-9])")
-_ASCII_SENTENCE_PUNCT = re.compile(r"(?<=[A-Za-z])[?!]")
-_STYLE_CODES = (
-    "forbidden_dash", "bad_ellipsis", "trailing_forbidden_punct", "semicolon_used",
-    "dangling_colon", "stacked_punct", "halfwidth_punct", "fullwidth_alnum",
-    "cjk_latin_space", "wrong_middle_dot", "unclosed_cross_cue_quote",
-)
-
-
-def _has_halfwidth_punctuation(text: str) -> bool:
-    text = _ASCII_PARENTHETICAL.sub("A", text)
-    text = _ASCII_COMMA.sub("", text)
-    text = _ASCII_SENTENCE_PUNCT.sub("", text)
-    return any(character in text for character in ",()?!")
-
-
-def _cue_hit(cue: CueRecord, codes: list[str]) -> dict:
-    return {"cue_id": cue.cue_id, "start_ms": cue.start_ms,
-            "end_ms": cue.final_end_ms, "codes": codes}
+def _group_hit(group: tuple[CueRecord, ...], codes: list[str]) -> dict:
+    return {"cue_id": group[0].cue_id, "start_ms": group[0].start_ms,
+            "end_ms": group[-1].final_end_ms, "codes": codes}
 
 
 def scan_adr0033_style_violations(cues: tuple[CueRecord, ...]) -> dict:
-    """Count each style code once per affected cue, in input order."""
-    cue_codes = []
-    open_quotes = {"“": [], "《": []}
-    closing_quotes = {"”": "“", "》": "《"}
-    for index, cue in enumerate(cues):
-        chinese = cue.chinese_text.strip()
-        codes = {code for code, pattern in _STYLE_PATTERNS.items() if pattern.search(chinese)}
-        if _has_halfwidth_punctuation(chinese):
-            codes.add("halfwidth_punct")
-        for character in chinese:
-            if character in open_quotes:
-                open_quotes[character].append(index)
-            elif character in closing_quotes:
-                stack = open_quotes[closing_quotes[character]]
-                if stack:
-                    stack.pop()
-                else:
-                    codes.add("unclosed_cross_cue_quote")
-        cue_codes.append(codes)
-
-    for stack in open_quotes.values():
-        for index in stack:
-            cue_codes[index].add("unclosed_cross_cue_quote")
-
-    counts = dict.fromkeys(_STYLE_CODES, 0)
+    """Count each style code once per displayed Chinese line group."""
+    groups = chinese_display_groups(cues)
+    counts = dict.fromkeys(V6_STYLE_CODES, 0)
     hits = []
-    for cue, codes in zip(cues, cue_codes):
+    for group, codes in zip(groups, v6_style_violation_codes(group[0].chinese_text for group in groups)):
         if codes:
-            ordered_codes = [code for code in _STYLE_CODES if code in codes]
-            for code in ordered_codes:
+            for code in codes:
                 counts[code] += 1
-            hits.append(_cue_hit(cue, ordered_codes))
+            hits.append(_group_hit(group, list(codes)))
     return {"counts": counts, "hits": hits}
 
 
@@ -138,14 +87,6 @@ _NUMBER_EN = re.compile(
     re.IGNORECASE,
 )
 _NUMBER_EN_TOKEN = re.compile(rf"{_ARABIC_MAGNITUDE}|[a-z]+")
-_DIGITS_ZH = str.maketrans("零〇一二两三四五六七八九", "001223456789")
-_SMALL_SCALE_ZH = {"十": 10, "百": 100, "千": 1000}
-_DIGIT_RUN_ZH = "[零〇一二两三四五六七八九]+"
-_NUMBER_ZH_TOKEN = re.compile(rf"{_ARABIC_MAGNITUDE}|{_DIGIT_RUN_ZH}|[十百千万亿点半几]")
-_NUMBER_ZH = re.compile(
-    rf"(?P<percent>百分之\s*)?(?P<negative>零下负?|负|(?<![0-9零〇一二两三四五六七八九十百千万亿])-)?"
-    rf"(?P<value>(?:(?:{_ARABIC_MAGNITUDE})|[零〇一二两三四五六七八九十百千万亿点半几])+)(?P<suffix>\s*%)?",
-)
 
 
 def _english_value(expression: str) -> Decimal:
@@ -180,33 +121,6 @@ def _signed_english_value(match: re.Match) -> Decimal:
     return -value if match["negative"] else value
 
 
-def _chinese_value(expression: str) -> Decimal:
-    for scale, multiplier in (("亿", 10**8), ("万", 10**4)):
-        if scale in expression:
-            left, _, right = expression.rpartition(scale)
-            return (_chinese_value(left) if left else 1) * multiplier + _chinese_value(right)
-
-    if "点" in expression:
-        if expression[-1] in _SMALL_SCALE_ZH:
-            return _chinese_value(expression[:-1]) * _SMALL_SCALE_ZH[expression[-1]]
-        left, _, right = expression.partition("点")
-        digits = right.translate(_DIGITS_ZH)
-        if digits.isascii() and digits.isdecimal():
-            return _chinese_value(left) + Decimal("0." + digits)
-        raise ValueError("invalid Chinese decimal fraction")
-    if expression == "一半":
-        return Decimal("0.5")
-    total = Decimal(0)
-    pending = None
-    for token in _NUMBER_ZH_TOKEN.findall(expression):
-        if token in _SMALL_SCALE_ZH:
-            total += (1 if pending is None else pending) * _SMALL_SCALE_ZH[token]
-            pending = None
-        else:
-            pending = Decimal("0.5" if token == "半" else token.translate(_DIGITS_ZH).replace(",", ""))
-    return total + (pending or 0)
-
-
 def _format_numbers(values: set[tuple[Decimal, bool]]) -> list[str]:
     numbers = []
     for value, percent in sorted(values):
@@ -218,25 +132,17 @@ def _format_numbers(values: set[tuple[Decimal, bool]]) -> list[str]:
 
 
 def find_number_mismatch_cues(cues: tuple[CueRecord, ...]) -> list[dict]:
-    """Compare definite values and percentages as sets for each bilingual cue."""
+    """Compare definite values and percentages over each Chinese display window."""
     hits = []
-    for cue in cues:
+    for group in chinese_display_groups(cues):
+        english_text = " ".join(cue.english_text for cue in group)
         english = {
             (_signed_english_value(match), bool(match["percent"]))
-            for match in _NUMBER_EN.finditer(normalize("NFKC", cue.english_text))
+            for match in _NUMBER_EN.finditer(normalize("NFKC", english_text))
         }
-        chinese = set()
-        for match in _NUMBER_ZH.finditer(normalize("NFKC", cue.chinese_text)):
-            expression = match["value"]
-            if "几" in expression:
-                continue
-            try:
-                value = _chinese_value(expression)
-            except ValueError:
-                continue
-            chinese.add((-value if match["negative"] else value, bool(match["percent"] or match["suffix"])))
+        chinese = normalized_chinese_numbers(group[0].chinese_text)
         if english != chinese:
-            hits.append({**_cue_hit(cue, ["number_mismatch"]),
+            hits.append({**_group_hit(group, ["number_mismatch"]),
                          "english_numbers": _format_numbers(english),
                          "chinese_numbers": _format_numbers(chinese)})
     return hits
@@ -308,7 +214,12 @@ def compute_distributions_and_kpis(
         if duration_ms > 0:
             seconds = duration_ms / 1000
             english_cps.append(len(cue.english_text) / seconds)
-            chinese_cps.append(chinese_half_units(cue.chinese_text) / (2 * seconds))
+
+    display_groups = chinese_display_groups(cues)
+    for group in display_groups:
+        duration_ms = group[-1].final_end_ms - group[0].start_ms
+        if duration_ms > 0:
+            chinese_cps.append(chinese_half_units(group[0].chinese_text) * 500 / duration_ms)
 
     frame_timing = _FrameTiming(media_data.get("frame_timestamps_us"))
     frame_gaps = {"short_gap_count": 0, "unverified_gap_count": 0}
@@ -345,6 +256,16 @@ def compute_distributions_and_kpis(
     style = scan_adr0033_style_violations(cues)
     orphan = count_orphan_function_word_endings(cues)
     postprocessing = _postprocessing_counts(postprocessing_report)
+    display_merge = postprocessing_report.get("display_merge")
+    display_kpis = {}
+    if isinstance(display_merge, dict):
+        display_kpis = {
+            "display_merge_pair_count": display_merge.get("merged_pair_count", 0),
+            "display_merge_coverage_ratio": (
+                sum(len(group) for group in display_groups if len(group) > 1) / len(cues) if cues else 0.0
+            ),
+            "display_merge_fallback_count": display_merge.get("rejected_fallback_group_count", 0),
+        }
     return {
         "kpis": {
             "cue_count": len(cues),
@@ -358,6 +279,7 @@ def compute_distributions_and_kpis(
             "style_violation_total": sum(style["counts"].values()),
             "postprocess_rewritten_count": postprocessing["rewritten_count"],
             "orphan_ending_ratio": orphan["ratio"],
+            **display_kpis,
         },
         "distributions": {
             "english_duration": duration_histogram,

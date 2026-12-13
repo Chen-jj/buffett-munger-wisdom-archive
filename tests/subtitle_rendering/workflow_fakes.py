@@ -152,11 +152,11 @@ class WorkflowCase:
     workspace = "/archive/cnbc_2000_sample"
     asset_id = "cnbc:2000:sample"
 
-    def __init__(self, *, chapters=False, download=False):
+    def __init__(self, *, chapters=False, download=False, grouped=False):
         self.store, self.probe, self.fonts, self.codec, self.clock = Store(), Probe(), Fonts(), Codec(), Clock()
         self.renderer, self.segmenter, self.pixel_calls = Renderer(self.store), Segments(), []
         self.validation_calls = []
-        self.prepare(chapters=chapters, download=download)
+        self.prepare(chapters=chapters, download=download, grouped=grouped)
         self.workflow = SubtitleRenderingWorkflow(artifacts=self.store, probe=self.probe, codec=self.codec,
             renderer=self.renderer, font_factory=self.fonts, segmenter=self.segmenter, pixel_preflight=self.pixels,
             media_validator=self.validate_media, clock=self.clock, profile=RenderProfileDTO(), output_root=self.root)
@@ -178,10 +178,11 @@ class WorkflowCase:
         data = self.store.files[self.path(name)]
         return {"path": name, "size_bytes": len(data), "sha256": sha(data)}
 
-    def prepare(self, *, chapters, download):
+    def prepare(self, *, chapters, download, grouped):
         self.put("video.mp4", b"original complete video")
         self.put("audio.wav", b"canonical audio")
-        self.put("source_alignment.json", alignment().to_dict())
+        source_alignment = alignment(grouped=grouped)
+        self.put("source_alignment.json", source_alignment.to_dict())
         alignment_sha = self.evidence("source_alignment.json")["sha256"]
         chapter_sha = None
         if chapters:
@@ -200,7 +201,7 @@ class WorkflowCase:
                            "language": "en", "task": "transcribe", "profile": "production", "provider": providers, "config": config, "segments": []}
             elif name == "aligned_asr":
                 payload = {**common, "schema_version": "transcription.aligned-asr.v1", "audio_sha256": audio_sha, "raw_asr_sha256": records["raw_asr"]["sha256"],
-                           "language": "en", "provider": providers, "config": config, "words": acoustic_alignment_rows(alignment())}
+                           "language": "en", "provider": providers, "config": config, "words": acoustic_alignment_rows(source_alignment)}
             else:
                 payload = {**common, "schema_version": "transcription.transcript-fusion.v3", "aligned_asr_sha256": records["aligned_asr"]["sha256"],
                            "chapters_sha256": chapter_sha, "mode": "official", "normalization": {}, "matching": {}, "official_aligner": {},
@@ -230,7 +231,7 @@ class WorkflowCase:
         self.put("transcription_manifest.json", {"schema_version": "transcription.audio-vad-asr-cache.v1", "asset": {"source": "cnbc", "group": "2000", "item": "sample"},
             "records": records, "workflow": {"status": "succeeded", "stage_order": stages, "completed_stages": stages, "cache_hits": [],
             "inputs": {"chapters_sha256": chapter_sha, "download_manifest_path": download_path}, "qa_policy": {"version": "transcription-qa.v1", "require_non_empty_alignment": True, "max_interpolated_word_ratio": 0.1}, "summary": counts}})
-        populate_current_chain(self)
+        populate_current_chain(self, grouped=grouped)
 
     def resign_srt(self):
         data = self.read("srt_processing_manifest.json")

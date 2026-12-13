@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import PurePath
 
 import pytest
@@ -289,3 +290,40 @@ def test_over_budget_risk_is_pruned_to_reserve_three_body_clips():
 
 def test_continuous_selection_depends_on_asset_id():
     assert _sample(asset_id="item-a") != _sample(asset_id="item-b")
+
+
+def test_risk_and_continuous_clips_snap_outside_display_groups():
+    first_continuous = _sample()[0]
+    group_start = first_continuous.start_ms - 1000
+    cues = (
+        replace(_cue(1, group_start, 700, "甲" * 8), chinese_display_group_id="dg1"),
+        replace(_cue(2, group_start + 1100, 1200, "甲" * 8), chinese_display_group_id="dg1"),
+        _cue(3, 400_000, 1_000, "甲" * 5),
+    )
+    clips = _sample(cues=cues, alignment_sentences=(
+        {"start_ms": first_continuous.start_ms, "end_ms": first_continuous.end_ms},
+        {"start_ms": group_start + 600, "end_ms": group_start + 1000},
+    ), postprocessing_windows=[
+        {"cue_ids": ["c2"], "pass": 2, "triggers": ["display_merge"], "changed": True},
+    ])
+    group_end = cues[1].final_end_ms
+    for clip in clips:
+        assert not group_start < clip.start_ms < group_end
+        assert not group_start < clip.end_ms < group_end
+    [merge] = [clip for clip in clips if "display_merge" in clip.trigger_codes]
+    assert merge.start_ms <= group_start < group_end <= merge.end_ms
+    assert merge.cue_ids == ("c1", "c2")
+    fastest, = (clip for clip in clips if "highest_chinese_cps" in clip.trigger_codes)
+    assert fastest.cue_ids == ("c3",)
+    assert len([clip for clip in clips if clip.category == "B"]) == 3
+
+
+def test_postprocessing_sampling_reserves_a_slot_for_applied_pass_two():
+    cues = tuple(_cue(index, index * 60_000) for index in range(1, 4))
+    clips = _sample(cues=cues, postprocessing_windows=[
+        {"cue_ids": ["c1"], "triggers": ["T1"], "changed": True},
+        {"cue_ids": ["c2"], "triggers": ["T6"], "changed": True},
+        {"cue_ids": ["c3"], "triggers": ["display_merge"], "pass": 2, "changed": True},
+    ])
+    sampled_codes = {code for clip in clips for code in clip.trigger_codes}
+    assert sampled_codes == {"highest_chinese_cps", "T1", "display_merge"}

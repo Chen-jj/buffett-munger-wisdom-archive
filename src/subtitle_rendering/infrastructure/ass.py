@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import math
-
 import pysubs2
 
 from archive_core.interfaces import (
-    ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, RenderScaledStyleDTO, SubtitleRenderPlanDTO, project_ass_time_ms,
+    ASS_SERIALIZATION_VERSION, FinalBilingualDraftDTO, RenderCueDTO, SubtitleRenderPlanDTO, project_ass_time_ms,
 )
+from archive_core.interfaces.bilingual import chinese_display_groups
+from archive_core.interfaces.rendering import chinese_margin_v, english_margin_v
 
 
 WORD_JOINER = "\u2060"
@@ -50,18 +50,6 @@ def _color(value: str) -> pysubs2.Color:
     return pysubs2.Color(number & 255, (number >> 8) & 255, (number >> 16) & 255, (number >> 24) & 255)
 
 
-def english_margin_v(style: RenderScaledStyleDTO) -> int:
-    return style.vertical_margin + math.ceil(style.english_outline_width + style.shadow) + 1
-
-
-def english_line_pitch(style: RenderScaledStyleDTO) -> int:
-    return (2 * style.english_font_size * 115 + 100) // 200
-
-
-def chinese_margin_v(style: RenderScaledStyleDTO, english_line_count: int) -> int:
-    return english_margin_v(style) + english_line_count * english_line_pitch(style) + style.zh_en_gap
-
-
 def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO,
           window: tuple[int, int] | None = None) -> pysubs2.SSAFile:
     plan.validate_against_subtitle_plan(source)
@@ -89,27 +77,32 @@ def _file(plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO,
             marginl=style.horizontal_margin, marginr=style.horizontal_margin, marginv=english_margin_v(style),
         ),
     }
-    for cue, source_cue in zip(plan.cues, source.cues):
-        start_ms, end_ms = cue.ass_start_ms, cue.ass_end_ms
+
+    def emit(first: RenderCueDTO, last: RenderCueDTO, lines: tuple[str, ...], style_name: str, margin: int) -> None:
+        start_ms, end_ms = first.ass_start_ms, last.ass_end_ms
         if window is not None:
             clip_start, clip_end = window
-            start, end = max(cue.start_ms, clip_start), min(cue.end_ms, clip_end)
+            start, end = max(first.start_ms, clip_start), min(last.end_ms, clip_end)
             if end <= start:
-                continue
+                return
             start_ms = project_ass_time_ms(start - clip_start)
             end_ms = project_ass_time_ms(end - clip_start)
             if end_ms <= start_ms:
-                continue
+                return
         if end_ms > 35999990:
             raise AssGenerationError("The ASS timeline exceeds the supported serializer range.")
-        chinese, english = cue.visual_lines(source_cue)
         file.events.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
-                                           text=r"\N".join(escape_literal(line) for line in chinese),
-                                           style=CHINESE_STYLE_NAME, name=cue.id,
-                                           marginv=chinese_margin_v(style, len(english))))
-        file.events.append(pysubs2.SSAEvent(start=start_ms, end=end_ms,
-                                           text=r"\N".join(escape_literal(line) for line in english),
-                                           style=ENGLISH_STYLE_NAME, name=cue.id, marginv=0))
+                                           text=r"\N".join(escape_literal(line) for line in lines),
+                                           style=style_name, name=first.id, marginv=margin))
+
+    source_cues = {cue.id: cue for cue in source.cues}
+    for group in chinese_display_groups(plan.cues):
+        first, last = group[0], group[-1]
+        for cue in group:
+            chinese, english = cue.visual_lines(source_cues[cue.id])
+            if cue is first:
+                emit(first, last, chinese, CHINESE_STYLE_NAME, chinese_margin_v(style, first.chinese_margin_v_english_lines))
+            emit(cue, cue, english, ENGLISH_STYLE_NAME, 0)
     return file
 
 
@@ -129,7 +122,7 @@ class Pysubs2AssCodec:
 
     def encode_clip(self, plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO,
                     start_ms: int, end_ms: int) -> bytes:
-        """Encode overlapping cue rows at clip-relative ASS times."""
+        """Intersect display groups and English cues with a clip, retaining full-film geometry."""
         return _file(plan, source, (start_ms, end_ms)).to_string("ass").encode("utf-8")
 
     def validate(self, data: bytes, plan: SubtitleRenderPlanDTO, source: FinalBilingualDraftDTO) -> None:
@@ -142,18 +135,24 @@ class Pysubs2AssCodec:
                     or text != expected.to_string("ass")):
                 raise AssGenerationError("ASS bytes do not match the canonical serialization.")
             actual = pysubs2.SSAFile.from_string(text, "ass")
-            if actual.info != expected.info or actual.styles != expected.styles or len(actual.events) != 2 * len(plan.cues):
+            zh_events = [event for event in actual.events if event.style == CHINESE_STYLE_NAME]
+            en_events = [event for event in actual.events if event.style == ENGLISH_STYLE_NAME]
+            groups = chinese_display_groups(plan.cues)
+            if (actual.info != expected.info or actual.styles != expected.styles or len(zh_events) != len(groups)
+                    or len(en_events) != len(plan.cues) or len(actual.events) != len(expected.events)):
                 raise AssGenerationError("ASS header, style or event count did not survive round-trip.")
-            for index, (planned, original) in enumerate(zip(plan.cues, source.cues)):
-                zh_event, en_event = actual.events[2 * index], actual.events[2 * index + 1]
-                expected_zh, expected_en = expected.events[2 * index], expected.events[2 * index + 1]
-                if (zh_event != expected_zh or en_event != expected_en
-                        or zh_event.style != CHINESE_STYLE_NAME or en_event.style != ENGLISH_STYLE_NAME):
-                    raise AssGenerationError("ASS event identity, projected time or controls changed.")
+            if any(not event.equals(expected_event) for event, expected_event in zip(actual.events, expected.events)):
+                raise AssGenerationError("ASS event identity, projected time, margin or controls changed.")
+            source_cues = {cue.id: cue for cue in source.cues}
+            for zh_event, group in zip(zh_events, groups):
+                first = group[0]
                 chinese = tuple(unescape_literal(line) for line in zh_event.text.split(r"\N"))
+                if chinese != first.visual_lines(source_cues[first.id])[0]:
+                    raise AssGenerationError("ASS Chinese text or visual offsets changed during round-trip.")
+            for en_event, planned, original in zip(en_events, plan.cues, source.cues):
                 english = tuple(unescape_literal(line) for line in en_event.text.split(r"\N"))
-                if (chinese, english) != planned.visual_lines(original):
-                    raise AssGenerationError("ASS logical text or visual offsets changed during round-trip.")
+                if english != planned.visual_lines(original)[1]:
+                    raise AssGenerationError("ASS English text or visual offsets changed during round-trip.")
         except AssGenerationError:
             raise
         except (UnicodeError, ValueError, TypeError, KeyError) as error:

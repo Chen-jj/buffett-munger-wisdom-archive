@@ -62,6 +62,7 @@ def render_cues():
             tuple(RenderLineMetricsDTO(120, 30) for _ in range(count)),
             tuple(RenderLineMetricsDTO(80, 20) for _ in range(count)),
             RenderBoundsDTO(900, 800 if count == 2 else 840, 1020, 920),
+            chinese_margin_v_english_lines=count,
         ))
     return tuple(result)
 

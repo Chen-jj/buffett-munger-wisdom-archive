@@ -30,10 +30,13 @@ from .transcription import (
 )
 from .translation import SectionTitleTranslationDTO
 from .subtitle_text import (
+    V6_STYLE_CODES,
     character_boundaries,
     is_combining_mark,
     is_layout_whitespace,
     normalize_chinese_text,
+    normalized_chinese_numbers,
+    v6_style_violation_codes,
 )
 from .rendering import (
     ASS_SERIALIZATION_VERSION,
@@ -41,6 +44,9 @@ from .rendering import (
     RENDER_ERROR_CATEGORIES,
     RENDER_LAYOUT_VERSION,
     SAFETY_MARGIN_PRESETS,
+    chinese_margin_v,
+    english_line_pitch,
+    english_margin_v,
     target_canvas_dimensions,
     round_half_up_scaled,
     round_half_up_scaled_float,
@@ -82,6 +88,9 @@ __all__ = [
     "RENDER_ERROR_CATEGORIES",
     "RENDER_LAYOUT_VERSION",
     "SAFETY_MARGIN_PRESETS",
+    "chinese_margin_v",
+    "english_line_pitch",
+    "english_margin_v",
     "target_canvas_dimensions",
     "round_half_up_scaled",
     "round_half_up_scaled_float",
@@ -145,16 +154,19 @@ __all__ = [
     "is_combining_mark",
     "is_layout_whitespace",
     "normalize_chinese_text",
+    "normalized_chinese_numbers",
+    "V6_STYLE_CODES",
+    "v6_style_violation_codes",
 ]
 
 from .bilingual import (
     ArtifactEvidenceDTO, MediaBoundaryDTO, ProtectedSpanDTO, ReadingBudgetDTO,
     SourceChunkDTO, SourceChunkPlanDTO, ChunkTranslationDTO,
-    ChunkTranslationResultDTO, FinalCueDTO, OmittedCueDTO, FinalBilingualDraftDTO, StageManifestDTO,
+    ChunkTranslationResultDTO, FinalCueDTO, OmittedCueDTO, FinalBilingualDraftDTO, StageManifestDTO, chinese_display_groups,
 )
 from .bilingual_timing import (
     COUNTING_VERSION, FRAME_GAP_VERSION, chinese_half_units, english_characters,
     empty_frame_count, maximum_extension_ms,
 )
 
-__all__.append("SrtExportReportDTO")
+__all__.extend(("SrtExportReportDTO", "chinese_display_groups"))

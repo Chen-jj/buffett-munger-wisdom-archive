@@ -7,7 +7,7 @@ import warnings
 
 import pysubs2
 
-from archive_core.interfaces.bilingual import FinalBilingualDraftDTO
+from archive_core.interfaces.bilingual import FinalBilingualDraftDTO, chinese_display_groups
 from srt_processing.application.ports import SrtCue, SubtitleLanguage
 
 
@@ -28,7 +28,7 @@ class Pysubs2SrtCodec:
 
     @property
     def identity(self) -> dict:
-        return {"engine": "pysubs2-1.8.1", "serialization": "logical-lines.v1"}
+        return {"engine": "pysubs2-1.8.1", "serialization": "logical-lines-display-groups.v2"}
 
     def encode(self, plan: FinalBilingualDraftDTO, language: SubtitleLanguage) -> bytes:
         if not isinstance(plan, FinalBilingualDraftDTO):
@@ -38,17 +38,18 @@ class Pysubs2SrtCodec:
 
         expected: list[SrtCue] = []
         subtitles = pysubs2.SSAFile()
-        for position, cue in enumerate(plan.cues, 1):
-            english = cue.english_text
-            if language == "english":
-                text = english
-            elif language == "chinese":
+        groups = chinese_display_groups(plan.cues) if language == "chinese" else ((cue,) for cue in plan.cues)
+        for position, group in enumerate(groups, 1):
+            cue = group[0]
+            if language == "chinese":
                 text = cue.chinese_text
+            elif language == "english":
+                text = cue.english_text
             else:
-                text = cue.chinese_text + "\n" + english
-            expected.append(SrtCue(position, cue.start_ms, cue.end_ms, text))
+                text = cue.chinese_text + "\n" + cue.english_text
+            expected.append(SrtCue(position, cue.start_ms, group[-1].end_ms, text))
             # Preserve the fixed text-budget lines through pysubs2's internal separator.
-            event = pysubs2.SSAEvent(start=cue.start_ms, end=cue.end_ms)
+            event = pysubs2.SSAEvent(start=cue.start_ms, end=group[-1].end_ms)
             event.plaintext = text
             subtitles.append(event)
 

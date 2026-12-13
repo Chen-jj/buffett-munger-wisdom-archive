@@ -153,6 +153,9 @@ def test_history_scans_sibling_output_runs_read_only_and_prefers_qc_reports(tmp_
     _write_history_report(peer)
     _write_legacy_history(peer)
     _write_legacy_history(previous, completed_at=None)
+    _write_json(previous / "subtitle_rendering_plan.json", {
+        "schema_version": "subtitle-rendering.plan.v2", "asset_id": ASSET,
+    })
     _write_history_report(top_level)
     _write_history_report(output / "unrelated", asset_id="other:2000:sample")
     _write_history_report(output / "run-previous" / "too-deep" / "asset")
@@ -372,6 +375,19 @@ def test_html_report_distributions_clips_and_escaping(report_data):
     assert "touches-clip-end" not in first
     assert "ADR-0034 postprocessing ·" not in second
     assert "touches-clip-end" in full
+
+
+def test_html_report_formats_display_merge_coverage_as_percent_and_delta_as_pp(report_data):
+    report_data["kpis"].update(display_merge_coverage_ratio=0.35, display_merge_pair_count=2,
+                               display_merge_fallback_count=1)
+    report_data["history_snapshots"][0]["kpis"]["display_merge_coverage_ratio"] = 0.1
+    page = LocalHtmlReportRenderer().render(report_data)
+    assert "English screens sharing Chinese<strong>35%</strong>" in page
+    assert "Merged Chinese display pairs<strong>2</strong>" in page
+    assert "Pass 2 mechanical fallbacks<strong>1</strong>" in page
+    assert 'data-kpi-delta="display_merge_coverage_ratio" data-kpi-ratio' in page
+    assert ">+25 pp</span>" in page
+    assert 'badge.hasAttribute("data-kpi-ratio")' in page
 
 
 def test_html_report_without_history_or_findings():

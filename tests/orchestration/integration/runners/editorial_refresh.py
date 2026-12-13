@@ -13,13 +13,16 @@ import shutil
 
 from archive_core.application import build_asset_workspace
 from infrastructure.infrastructure.artifacts import write_json
+from orchestration.infrastructure.composition import (
+    build_configured_bilingual_postprocessing_handler as build_bilingual_postprocessing_handler,
+)
 from orchestration.interfaces import build_pipeline_handler
 from srt_processing.interfaces import SrtProcessingCommand, build_srt_processing_handler
 from srt_processing.interfaces.workflow import verify_srt_export
 from subtitle_rendering.interfaces import SubtitleRenderingCommand, build_subtitle_rendering_handler, verify_subtitle_rendering
 from translation.interfaces import (
     BilingualPostprocessingCommand, TranslationCommand,
-    build_bilingual_postprocessing_handler, build_translation_handler,
+    build_translation_handler,
 )
 from tests.orchestration.integration.gates import enabled
 from .full_fresh import (

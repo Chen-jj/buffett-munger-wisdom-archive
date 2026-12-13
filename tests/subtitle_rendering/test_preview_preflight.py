@@ -9,9 +9,11 @@ import pysubs2
 import pytest
 import yaml
 
+from archive_core.interfaces.rendering import chinese_margin_v, english_line_pitch
 from infrastructure.infrastructure.config import load_yaml_config
 from infrastructure.infrastructure.process import ProcessResult
 from subtitle_rendering.application.inputs import RenderingInputError
+from subtitle_rendering.domain.layout import scale_profile
 from subtitle_rendering.domain.models import profile_from_config
 from subtitle_rendering.infrastructure import fonts
 from subtitle_rendering.interfaces import (
@@ -62,12 +64,12 @@ def test_public_dtos_are_frozen_and_measurements_are_floats():
 
 
 @pytest.fixture
-def preflight_case(tmp_path, monkeypatch):
+def preflight_case(tmp_path, monkeypatch, request):
     output = (tmp_path / "archive").resolve()
     workspace = output / "cnbc_2000_sample"
     monkeypatch.setattr(WorkflowCase, "root", str(output))
     monkeypatch.setattr(WorkflowCase, "workspace", str(workspace))
-    chain = WorkflowCase()
+    chain = WorkflowCase(grouped=getattr(request, "param", False))
     workspace.mkdir(parents=True)
     for path, data in chain.store.files.items():
         Path(path).write_bytes(data)
@@ -80,14 +82,14 @@ def preflight_case(tmp_path, monkeypatch):
     monkeypatch.setattr(fonts, "TTCollection", lambda stream: SimpleNamespace(fonts=[font_face], close=lambda: None))
     monkeypatch.setattr(fonts.features, "check_feature", lambda name: True)
     monkeypatch.setattr(fonts.features, "version", lambda name: "test-" + name)
-    state = SimpleNamespace(wide_chinese=False, wide_glyph=None, tall_glyph=None)
+    state = SimpleNamespace(wide_chinese=False, wide_english=False, wide_glyph=None, tall_glyph=None)
 
     class MeasurementFont(FakeMeasurementFont):
         def getbbox(self, text):
             left, top, right, bottom = super().getbbox(text)
             if state.wide_chinese and any(ord(char) > 127 for char in text):
                 right = len(text) * 500
-            if state.wide_chinese and text.isascii() and " " in text:
+            if (state.wide_chinese or state.wide_english) and text.isascii() and " " in text:
                 right = len(text) * 130
             if state.wide_glyph and state.wide_glyph in text:
                 right = 1200
@@ -181,6 +183,26 @@ def test_preflight_measures_all_cues_and_verifies_full_ass_without_workspace_wri
         ("c2", "ZH", "确实。"), ("c2", "EN", "Indeed."),
     ]
     assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in case.workspace.iterdir()} == before
+
+
+@pytest.mark.parametrize("preflight_case", [True], indirect=True)
+def test_grouped_preflight_uses_the_same_two_line_reserve_on_both_screens(preflight_case):
+    case = preflight_case
+    case.wide_english = True
+    result = case.inspect()
+    assert result.r5_passed and result.r6_passed
+    first, second = result.cue_metrics
+    assert (first.chinese_line_count, second.chinese_line_count) == (1, 1)
+    assert (first.english_line_count, second.english_line_count) == (2, 1)
+    profile = profile_from_config(case.config["subtitle_rendering"])
+    style, _ = scale_profile(profile, 1280, 720)
+    english_height = style.english_font_size + 5 + 2 * style.english_outline_width + style.shadow
+    assert second.box_height == pytest.approx(first.box_height - english_height + english_line_pitch(style))
+    events = pysubs2.SSAFile.from_string(case.frame_evidence[0][1], "ass").events
+    assert [(event.style, event.start, event.end) for event in events] == [
+        ("ZH", 100, 2130), ("EN", 100, 1220), ("EN", 1300, 2130),
+    ]
+    assert events[0].marginv == chinese_margin_v(style, 2)
 
 
 def assert_cue_finding(finding, rule, code, cue_id, start_ms, end_ms):

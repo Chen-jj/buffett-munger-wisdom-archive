@@ -15,7 +15,8 @@ from archive_core.interfaces import (
     project_ass_time_ms, round_half_up_scaled, scale_render_style,
 )
 
-from archive_core.interfaces.rendering import has_forbidden_leading_ellipsis
+from archive_core.interfaces.bilingual import chinese_display_groups
+from archive_core.interfaces.rendering import english_line_pitch, visual_line_edge_punctuation_problems
 
 from .models import FontMeasurer, GraphemeSegmenter, LayoutError, VisualLayout
 
@@ -34,8 +35,6 @@ NUMERIC_UNITS = (
 )
 _STRONG_PUNCTUATION = frozenset("。！？!?；;.")
 _WEAK_PUNCTUATION = frozenset("，、,:：")
-_OPENING_PUNCTUATION = frozenset("（([［{｛〈《「『【〔〖〘〚“‘«‹")
-_CLOSING_PUNCTUATION = frozenset("）)]］}｝〉》」』】〕〗〙〛”’»›，。．、；：！？,.!?;:%％‰‱…")
 _LATIN_JOINERS = frozenset("'’ʼ-‐‑.")
 _NUMBER_RE = re.compile(r"[+＋\-−－]?[¥￥$€£₩₹₽]?[+＋\-−－]?\d+(?:[.,:．，：/／\-－]\d+)*(?:[eE][+＋\-−－]?\d+)?")
 _UNIT_NAMES = "|".join(re.escape(unit) for unit in sorted(NUMERIC_UNITS, key=lambda item: (-len(item), item)))
@@ -122,17 +121,9 @@ def candidate_break_offsets(text: str, language: str, segmenter: GraphemeSegment
 
 
 def _punctuation_problem_count(lines: tuple[str, ...], language: str) -> int:
-    count = 0
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            return len(lines) + 1
-        if stripped[0] == "…":
-            count += has_forbidden_leading_ellipsis(line, language, index)
-        else:
-            count += stripped[0] in _CLOSING_PUNCTUATION or unicodedata.category(stripped[0]) in ("Pe", "Pf")
-        count += stripped[-1] in _OPENING_PUNCTUATION or unicodedata.category(stripped[-1]) in ("Ps", "Pi")
-    return count
+    if any(not line.strip() for line in lines):
+        return len(lines) + 1
+    return sum(visual_line_edge_punctuation_problems(line, language, index) for index, line in enumerate(lines))
 
 
 def _boundary_penalty(text: str, offsets: tuple[int, ...]) -> int:
@@ -146,6 +137,7 @@ def _boundary_penalty(text: str, offsets: tuple[int, ...]) -> int:
 def choose_visual_layout(
     text: str, language: str, font_size: int, outline_width: float, shadow: float,
     safe_width: float, measurer: FontMeasurer, segmenter: GraphemeSegmenter,
+    *, one_line_only: bool = False,
 ) -> VisualLayout:
     if not isinstance(text, str) or not text.strip():
         raise LayoutError("Visual layout requires non-empty authoritative logical text.")
@@ -156,9 +148,9 @@ def choose_visual_layout(
     for value, name in ((outline_width, "outline_width"), (shadow, "shadow")):
         if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
             raise ValueError(f"{name} must be a finite non-negative number")
-    paths = ((), *((offset,) for offset in candidate_break_offsets(text, language, segmenter)))
+    paths = ((),) if one_line_only else ((), *((offset,) for offset in candidate_break_offsets(text, language, segmenter)))
     lexical = ()
-    if language == "chinese":
+    if language == "chinese" and not one_line_only:
         lexical = segmenter.lexical_boundaries(text)
         if (not isinstance(lexical, tuple) or not lexical or lexical[0] != 0 or lexical[-1] != len(text)
                 or any(type(value) is not int for value in lexical)
@@ -184,24 +176,47 @@ def choose_visual_layout(
                  sum((width - mean) ** 2 for width in widths), offsets)
         candidates.append((score, VisualLayout(offsets, metrics)))
     if not candidates:
+        if one_line_only:
+            raise LayoutError("Shared Chinese text cannot fit one visual line at the fixed font size.")
         raise LayoutError("Authoritative text cannot fit two visual lines at the fixed font size.")
     return min(candidates, key=lambda item: item[0])[1]
+
+
+def layout_english(
+    source_cue: FinalCueDTO, scaled_style: RenderScaledStyleDTO, safe_area: RenderBoundsDTO,
+    measurer: FontMeasurer, segmenter: GraphemeSegmenter,
+) -> VisualLayout:
+    return choose_visual_layout(source_cue.english_text, "english", scaled_style.english_font_size,
+                                scaled_style.english_outline_width, scaled_style.shadow,
+                                safe_area.right - safe_area.left, measurer, segmenter)
 
 
 def layout_cue(
     source_cue: FinalCueDTO, scaled_style: RenderScaledStyleDTO, safe_area: RenderBoundsDTO,
     measurer: FontMeasurer, segmenter: GraphemeSegmenter,
+    *, english: VisualLayout | None = None, max_en_lines: int | None = None,
 ) -> RenderCueDTO:
     if not isinstance(source_cue, FinalCueDTO) or not isinstance(scaled_style, RenderScaledStyleDTO) or not isinstance(safe_area, RenderBoundsDTO):
         raise ValueError("layout_cue requires typed source cue, scaled style and safe area")
     width = safe_area.right - safe_area.left
+    shared = source_cue.chinese_display_group_id is not None
     chinese = choose_visual_layout(source_cue.chinese_text, "chinese", scaled_style.chinese_font_size,
-                                   scaled_style.chinese_outline_width, scaled_style.shadow, width, measurer, segmenter)
-    english = choose_visual_layout(source_cue.english_text, "english", scaled_style.english_font_size,
-                                   scaled_style.english_outline_width, scaled_style.shadow, width, measurer, segmenter)
+                                   scaled_style.chinese_outline_width, scaled_style.shadow, width, measurer, segmenter,
+                                   one_line_only=shared)
+    if english is None:
+        english = layout_english(source_cue, scaled_style, safe_area, measurer, segmenter)
+    if shared and (chinese.break_offsets or max_en_lines is None):
+        raise LayoutError("Shared Chinese needs one line and the full group's maximum English line count.")
+    if max_en_lines is None:
+        max_en_lines = len(english.metrics)
+    if not len(english.metrics) <= max_en_lines <= scaled_style.maximum_english_lines:
+        raise LayoutError("The English line count exceeds the reserved group height.")
     metrics = (*chinese.metrics, *english.metrics)
-    block_width, block_height = max(metric.width for metric in metrics), sum(metric.height for metric in metrics) + scaled_style.zh_en_gap
-    if len(metrics) > scaled_style.maximum_total_lines or block_height > safe_area.bottom - safe_area.top:
+    empty_lines = max_en_lines - len(english.metrics)
+    block_width = max(metric.width for metric in metrics)
+    block_height = (sum(metric.height for metric in metrics) + scaled_style.zh_en_gap
+                    + empty_lines * english_line_pitch(scaled_style))
+    if len(metrics) + empty_lines > scaled_style.maximum_total_lines or block_height > safe_area.bottom - safe_area.top:
         raise LayoutError("The selected bilingual visual lines exceed the fixed safe height.")
     left = (scaled_style.play_res_x - block_width) / 2
     bounds = RenderBoundsDTO(left, safe_area.bottom - block_height, left + block_width, safe_area.bottom)
@@ -215,6 +230,8 @@ def layout_cue(
             hashlib.sha256(source_cue.chinese_text.encode("utf-8")).hexdigest(),
             hashlib.sha256(source_cue.english_text.encode("utf-8")).hexdigest(),
             chinese.break_offsets, english.break_offsets, chinese.metrics, english.metrics, bounds,
+            chinese_display_group_id=source_cue.chinese_display_group_id,
+            chinese_margin_v_english_lines=max_en_lines,
         )
     except ValueError as error:
         raise LayoutError("The authoritative cue has no valid ASS timing projection.") from error
@@ -235,10 +252,15 @@ def build_render_plan(
     if UNICODE_CLASSIFICATION_VERSION not in measurement_identities:
         raise ValueError("font measurement identity must bind the runtime Unicode classification version")
     style, safe = scale_profile(profile, input_media.video.width, input_media.video.height)
-    cues = tuple(layout_cue(cue, style, safe, measurer, segmenter) for cue in source_plan.cues)
+    cues = []
+    for group in chinese_display_groups(source_plan.cues):
+        english = tuple(layout_english(cue, style, safe, measurer, segmenter) for cue in group)
+        max_en_lines = max(len(layout.metrics) for layout in english)
+        cues.extend(layout_cue(cue, style, safe, measurer, segmenter, english=layout, max_en_lines=max_en_lines)
+                    for cue, layout in zip(group, english))
     try:
         result = SubtitleRenderPlanDTO(asset_id, inputs, input_media, profile, profile.sha256,
-                                       font, tools, style, safe, cues)
+                                       font, tools, style, safe, tuple(cues))
         result.validate_against_subtitle_plan(source_plan)
     except ValueError as error:
         raise LayoutError("The visual plan does not preserve a valid original/ASS media timeline.") from error

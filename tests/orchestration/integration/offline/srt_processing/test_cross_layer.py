@@ -1,3 +1,5 @@
+from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import pytest
@@ -23,6 +25,43 @@ def test_real_local_adapters_bind_both_chains_and_three_srt_projections(tmp_path
     before = case.snapshot()
     assert all(before[name] == value for name,value in original.items())
     assert case.handler.handle(case.command).status == "reused"
+    assert verify_srt_export(case.command, output_root=str(case.root)).status == "reused"
+    assert case.snapshot() == before
+
+
+def test_merged_chinese_exports_one_window_and_bilingual_preserves_english_screens(tmp_path):
+    case = LocalCase(tmp_path)
+    chinese = "我们都同意按最初制定的这个长期投资计划继续买入"
+    draft = replace(case.draft, cues=tuple(replace(cue, chinese_display_group_id="dg1", chinese_text=chinese)
+                                          for cue in case.draft.cues))
+    first, last = draft.cues
+    draft_bytes = json.dumps(draft.to_dict(), ensure_ascii=False).encode()
+    (case.workspace / "final_bilingual_draft.json").write_bytes(draft_bytes)
+    postprocessing = case.workspace / "bilingual_postprocessing_manifest.json"
+    manifest = json.loads(postprocessing.read_bytes())
+    manifest["outputs"]["final_bilingual_draft"].update(size_bytes=len(draft_bytes),
+                                                        sha256=hashlib.sha256(draft_bytes).hexdigest())
+    postprocessing.write_text(json.dumps(manifest), encoding="utf-8")
+    assert case.handler.handle(case.command).status == "succeeded"
+    codec = Pysubs2SrtCodec()
+    for language, expected in {
+        "chinese": [(first.start_ms, last.end_ms, chinese)],
+        "english": [(cue.start_ms, cue.end_ms, cue.english_text) for cue in draft.cues],
+        "bilingual": [(cue.start_ms, cue.end_ms, chinese + "\n" + cue.english_text) for cue in draft.cues],
+    }.items():
+        track = codec.decode((case.workspace / f"{language}.srt").read_bytes())
+        assert [(cue.start_ms, cue.end_ms, cue.text) for cue in track] == expected
+    report = json.loads((case.workspace / "srt_processing_report.json").read_bytes())
+    assert report["schema_version"] == "subtitle.export-report.v2"
+    assert report["summary"]["cue_count"] == 2
+    assert report["summary"]["chinese_group_count"] == 1
+    reading = [(item["code"], item["cue_id"], item["start_ms"], item["end_ms"])
+               for item in report["findings"] if item["code"].startswith("reading.chinese_")]
+    assert reading == [(code, first.id, first.start_ms, last.end_ms)
+                       for code in ("reading.chinese_cps", "reading.chinese_length")]
+    srt_manifest = StageManifestDTO.from_dict(json.loads((case.workspace / "srt_processing_manifest.json").read_bytes()))
+    assert srt_manifest.identity == {"codec": codec.identity, "projection": "authoritative-display-groups.v2"}
+    before = case.snapshot()
     assert verify_srt_export(case.command, output_root=str(case.root)).status == "reused"
     assert case.snapshot() == before
 

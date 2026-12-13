@@ -5,19 +5,23 @@ from __future__ import annotations
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
 from heapq import merge
+from itertools import groupby, pairwise
 from math import isfinite
+from operator import attrgetter
 from pathlib import Path
 import re
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Callable, Iterable, Mapping, TypeVar
 
-from .transcription import SourceAlignmentDTO, reconstruct_sentence_text
+from .transcription import BoundarySource, SourceAlignmentDTO, SpeakerLabelSource, reconstruct_sentence_text
 from .translation import SectionTitleTranslationDTO
 from .bilingual_timing import COUNTING_VERSION, maximum_extension_ms
 
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _WORD = re.compile(r"w[1-9][0-9]*")
+_DISPLAY_GROUP = re.compile(r"dg[1-9][0-9]*")
+_Cue = TypeVar("_Cue")
 _STAGES = frozenset({"acquisition", "media_download", "media_derivation", "transcription", "source_chunking", "translation", "bilingual_postprocessing", "srt_export", "subtitle_rendering"})
 
 
@@ -231,6 +235,8 @@ def _validate_ranges(
     items: tuple[SourceChunkDTO | FinalCueDTO | OmittedCueDTO, ...],
     alignment: SourceAlignmentDTO,
     duration_ms: int,
+    *,
+    display_groups: tuple[tuple[FinalCueDTO, ...], ...] = (),
 ) -> None:
     position = 0
     word_positions = {word.id: index for index, word in enumerate(alignment.words)}
@@ -276,6 +282,29 @@ def _validate_ranges(
         position += len(words)
     if position != len(alignment.words):
         raise ValueError("source word coverage is incomplete")
+    for group in display_groups:
+        if len(group) == 1:
+            continue
+        sentence_ids = tuple(dict.fromkeys(sentence_id for cue in group for sentence_id in cue.sentence_ids))
+        sentences = tuple(source_sentences[sentence_id] for sentence_id in sentence_ids)
+        if len({section_for_sentence.get(sentence_id) for sentence_id in sentence_ids}) > 1:
+            raise ValueError("Chinese display group cannot cross section boundaries")
+        if any(left.boundary_source == BoundarySource.SPEAKER_CHANGE
+               for left, _ in pairwise(sentences)):
+            raise ValueError("Chinese display group cannot cross a speaker change")
+        if len({sentence.speaker_label for sentence in sentences} - {None}) > 1:
+            raise ValueError("Chinese display group cannot bridge different known speakers")
+        grouped = [(i, sentence) for i, sentence in enumerate(sentences) if sentence.speaker_group is not None]
+        official = {SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED}
+        for (i, left), (j, right) in pairwise(grouped):
+            same_official = (left.speaker_label == right.speaker_label and left.speaker_label is not None
+                             and left.speaker_label_source in official and right.speaker_label_source in official)
+            if left.speaker_group != right.speaker_group and (
+                not same_official or any(sentence.speaker_label is None for sentence in sentences[i + 1:j])
+            ):
+                raise ValueError("Chinese display group cannot bridge different speaker groups")
+        if any(not 0 <= right.start_ms - left.end_ms < 500 for left, right in pairwise(sentences)):
+            raise ValueError("Chinese display group must preserve a continuous source sentence chain")
 
 
 @dataclass(frozen=True)
@@ -401,12 +430,14 @@ class FinalCueDTO(_Contract):
     base_end_ms: int
     final_end_ms: int
     initial_chunk_ids: tuple[str, ...]
+    chinese_display_group_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or re.fullmatch(r"c[1-9][0-9]*", self.id) is None:
             raise ValueError("cue ID must use c1..cN")
         _range_fields(self)
         _logical(self.chinese_text, "chinese_text")
+        _validate_display_group_id(self.chinese_display_group_id)
         _int(self.final_end_ms, "final_end_ms", 1)
         if not self.base_end_ms <= self.final_end_ms <= self.base_end_ms + 500:
             raise ValueError("final end may only extend source end by at most 500ms")
@@ -423,6 +454,33 @@ class FinalCueDTO(_Contract):
     @classmethod
     def from_dict(cls, data: object) -> FinalCueDTO:
         return cls(**_keys(data, cls))
+
+
+def _validate_display_group_id(group_id: object) -> None:
+    if group_id is not None and (not isinstance(group_id, str) or _DISPLAY_GROUP.fullmatch(group_id) is None):
+        raise ValueError("Chinese display group ID must use dg1..dgN or null")
+
+
+def chinese_display_groups(
+    cues: Iterable[_Cue],
+    *,
+    get_group_id: Callable[[_Cue], str | None] = attrgetter("chinese_display_group_id"),
+) -> tuple[tuple[_Cue, ...], ...]:
+    """Partition consecutive screens into numbered display groups and singletons."""
+    groups = []
+    next_id = 1
+    for group_id, members in groupby(cues, key=get_group_id):
+        if group_id is None:
+            groups.extend((member,) for member in members)
+            continue
+        group = tuple(members)
+        if group_id != f"dg{next_id}":
+            raise ValueError("Chinese display group IDs must be contiguous and use dg1..dgN in order")
+        if len(group) < 2:
+            raise ValueError("Chinese display group must contain at least two consecutive cues")
+        groups.append(group)
+        next_id += 1
+    return tuple(groups)
 
 
 @dataclass(frozen=True)
@@ -468,11 +526,11 @@ class FinalBilingualDraftDTO(_Contract):
     cues: tuple[FinalCueDTO, ...]
     section_titles: tuple[SectionTitleTranslationDTO, ...]
     diagnostics: tuple[Mapping[str, Any], ...]
-    schema_version: str = "subtitle.final-draft.v1"
+    schema_version: str = "subtitle.final-draft.v2"
     omitted_cues: tuple[OmittedCueDTO, ...] = ()
 
     def __post_init__(self) -> None:
-        if self.schema_version != "subtitle.final-draft.v1":
+        if self.schema_version != "subtitle.final-draft.v2":
             raise ValueError("unsupported final draft schema")
         _text(self.asset_id, "asset_id")
         for name in ("source_alignment_sha256", "source_chunks_sha256", "translation_result_sha256"):
@@ -493,6 +551,20 @@ class FinalBilingualDraftDTO(_Contract):
             if cue.id != f"c{position}" or cue.start_ms < previous_end or cue.end_ms > self.media.duration_ms:
                 raise ValueError("final cues must be ordered, non-overlapping and within media")
             previous_end = cue.end_ms
+        for group in chinese_display_groups(self.cues):
+            if len(group) == 1:
+                continue
+            if any(int(right.word_ids[0][1:]) != int(left.word_ids[-1][1:]) + 1
+                   for left, right in pairwise(group)):
+                raise ValueError("Chinese display group word IDs must be adjacent and cannot cross omissions")
+            if any(cue.chinese_text != group[0].chinese_text for cue in group[1:]):
+                raise ValueError("Chinese display group must have identical Chinese text")
+            if group[-1].final_end_ms - group[0].start_ms > 7000:
+                raise ValueError("Chinese display group cannot exceed 7000 ms")
+            sentence_ids = tuple(dict.fromkeys(sentence_id for cue in group for sentence_id in cue.sentence_ids))
+            if (any(re.fullmatch(r"s[1-9][0-9]*", sentence_id) is None for sentence_id in sentence_ids)
+                    or any(int(right[1:]) != int(left[1:]) + 1 for left, right in pairwise(sentence_ids))):
+                raise ValueError("Chinese display group must preserve a continuous source sentence chain")
         if self.omitted_cues:
             rendered_words = {word_id for cue in self.cues for word_id in cue.word_ids}
             previous_word = 0
@@ -512,7 +584,7 @@ class FinalBilingualDraftDTO(_Contract):
             raise ValueError("final draft must preserve initial section titles")
         # Preserve each sequence's order while merging by the alignment's w1..wN IDs.
         items = tuple(merge(self.cues, self.omitted_cues, key=lambda item: int(item.word_ids[0][1:])))
-        _validate_ranges(items, alignment, self.media.duration_ms)
+        _validate_ranges(items, alignment, self.media.duration_ms, display_groups=chinese_display_groups(self.cues))
         for position, cue in enumerate(self.cues):
             next_start = self.cues[position + 1].start_ms if position + 1 < len(self.cues) else None
             if cue.extension_ms > maximum_extension_ms(self.media, cue.start_ms, cue.base_end_ms, next_start):
@@ -529,9 +601,9 @@ class FinalBilingualDraftDTO(_Contract):
 
     @classmethod
     def from_dict(cls, data: object) -> FinalBilingualDraftDTO:
-        if isinstance(data, Mapping) and "omitted_cues" not in data:
-            data = {**data, "omitted_cues": ()}
         data = _keys(data, cls)
+        if data["schema_version"] != "subtitle.final-draft.v2":
+            raise ValueError("unsupported final draft schema")
         if not isinstance(data["omitted_cues"], (list, tuple)):
             raise ValueError("omitted_cues must be an array")
         data["omitted_cues"] = tuple(OmittedCueDTO.from_dict(item) for item in data["omitted_cues"])

@@ -53,7 +53,8 @@ def test_ass_event_roundtrip_preserves_malicious_or_plaintext_source(text):
     source = replace(source, cues=(first, source.cues[1]))
     plan = render_plan()
     first_render = replace(plan.cues[0], english_text_sha256=hashlib.sha256(text.encode()).hexdigest(),
-                           english_break_offsets=(), english_lines=(plan.cues[0].english_lines[0],))
+                           english_break_offsets=(), english_lines=(plan.cues[0].english_lines[0],),
+                           chinese_margin_v_english_lines=1)
     plan = replace(plan, cues=(first_render, plan.cues[1]))
     data = Pysubs2AssCodec().encode(plan, source)
     parsed = pysubs2.SSAFile.from_string(data.decode(), "ass")

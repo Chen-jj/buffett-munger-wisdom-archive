@@ -17,6 +17,42 @@ def cue(index=1, english="A subtitle", chinese="字幕", *, start=0, duration=10
                      start, start + duration, start + duration, (f"k{index}",))
 
 
+def test_grouped_style_scan_counts_a_cross_screen_open_quote_once():
+    shared = "他问“已经改了吗"
+    cues = (
+        replace(cue(1, chinese=shared), chinese_display_group_id="dg1"),
+        replace(cue(2, chinese=shared, start=1300), chinese_display_group_id="dg1"),
+        cue(3, chinese="他说改过了”", start=2500),
+    )
+    assert scan_adr0033_style_violations(cues)["hits"] == []
+
+    deformed = tuple(replace(item, chinese_text=item.chinese_text + "；") if item.chinese_display_group_id else item
+                     for item in cues)
+    hits = scan_adr0033_style_violations(deformed)["hits"]
+    assert hits == [{"cue_id": "c1", "start_ms": 0, "end_ms": 2300, "codes": ["semicolon_used"]}]
+
+
+def test_grouped_numbers_and_chinese_cps_use_the_entire_display_window():
+    shared = "约390万户和5%的增长"
+    cues = (
+        replace(cue(1, english="About 3.9", chinese=shared, duration=800), chinese_display_group_id="dg1"),
+        replace(cue(2, english="million homes and a 5% increase", chinese=shared, start=1100, duration=900),
+                chinese_display_group_id="dg1"),
+    )
+    assert find_number_mismatch_cues(cues) == []
+    [hit] = find_number_mismatch_cues((cues[0], replace(cues[1], english_text="million homes and a 7% increase")))
+    assert (hit["cue_id"], hit["start_ms"], hit["end_ms"]) == ("c1", 0, 2000)
+    assert hit["english_numbers"] == ["7%", "3900000"]
+    stats = compute_distributions_and_kpis(cues, {"duration_ms": 3000}, (), {
+        "display_merge": {"merged_pair_count": 1, "rejected_fallback_group_count": 2},
+    })
+    assert sum(stats["distributions"]["chinese_cps"]["histogram"].values()) == 1
+    assert sum(stats["distributions"]["english_cps"]["histogram"].values()) == 2
+    assert stats["kpis"]["display_merge_pair_count"] == 1
+    assert stats["kpis"]["display_merge_coverage_ratio"] == 1
+    assert stats["kpis"]["display_merge_fallback_count"] == 2
+
+
 @pytest.mark.parametrize(("chinese", "code"), [
     ("这一句——还有", "forbidden_dash"),
     ("这一句—还有", "forbidden_dash"),
