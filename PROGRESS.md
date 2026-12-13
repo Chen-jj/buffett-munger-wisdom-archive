@@ -1,9 +1,10 @@
 # 当前交接
 
-最近核对 **2026-12-12（Asia/Shanghai）**。
+最近核对 **2026-12-13（Asia/Shanghai）**。
 
 ## 待复核
 
+- **ADR-0038 全片真实流程待另行授权。** 在新输出根复用已核验的上游输入和本机精确字体，运行 Pass 1 与 Pass 2、预览和全片烧录，并验证同进程与新进程复用的模型调用数、正式工件写入数均为零。检查 `qc_report.html` 的 R1–R6 和成片后的 R7，抽看跨屏常驻中文与 2→1 行英文切换，连播并核听原声，分别记录技术验收、语义同步和出版质量。 [ADR-0038](docs/archive/decisions/0038-single-line-chinese-display-merge.md)
 - **整片语义同步和出版质量待复核。** NB-12 的 c69「每天」提前 4.042 秒，c66/c69「8 盎司装」窄化计量口径，c162 双破折号跨行。负责人审读 97 源句、抽查 18 帧，未连播全片、核听或签字。旧短片基线在上次盘点时未找到，继续对照前需找回可验证的基线或确认替代输入。
 - **ADR-0034 全片真实流程待复核。** 已有两场离线干跑和 CNBC v15 Part 1 的三章真实后处理切片证据。全片后处理、烧录及原声核听需要本轮授权。 [ADR-0034](docs/archive/decisions/0034-conditional-bilingual-postprocessing-judge-refiner.md)
 - 英文分块合块取舍和相关核听见 [英文分块评分与救援](docs/archive/decisions/0023-chunking-speaker-change-guard.md#相邻完整句合块验收)。尚未验收的融合留出样例和 `The—` 长词区间见 [融合与句界证据](docs/archive/decisions/0017-sentence-boundary-evidence.md)。
@@ -16,6 +17,9 @@
 - **V2 TODO**：面向任意领域视频的下一代语义断句（LLM/轻量模型边界亲和度 + 确定性 DP 全局求解），待 V1 闭环及跨语料留出集建立后评估启动。 [V2 TODO](docs/todos/v2-todo.md)
 
 ## 最近验证
+
+- **ADR-0038（`837adfe`）已归档并通过离线验收。** 后处理启用最终稿 v2 和报告 v5，包含 Pass 2 像素与文本硬闸、批次断点续跑和展示组排时复算。SRT 导出报告使用 v2，独立中文按组导出，英文和双语逐屏导出。渲染计划和 ASS 序列化使用 v3，中文按组常驻，英文逐屏更新。质检按组校验时间、来源和单行布局，抽检切片保留完整展示组。历史比对继续读取 `quality_inspection.report.v1`，现行质检清单标记新的规则版本。 [ADR-0038](docs/archive/decisions/0038-single-line-chinese-display-merge.md)
+- 负责人在仓库根运行 `.venv/bin/python -m pytest tests/ -q -m "not live"`，**4,044 通过、1 项受控本地媒体回放跳过、6 项 live 排除**。仅导出 ADR-0038 实施暂存树复跑，**4,041 通过、1 项跳过、6 项排除**。架构边界测试单独运行 33 项通过。系统沙箱限制外网访问及对四个冻结目录的写入后复跑全量，结果一致。合成输入经生产编排完成 Pass 2、三轨 SRT 和 QC，R1–R6 全通过。同进程和独立进程只读验证均为零正式工件写入，独立进程禁止外部进程和网络调用。渲染离线用例覆盖 16:9 与 4:3 测量、英文从 2 行切到 1 行时的中文位置、像素中点帧和跨屏 ASS 裁剪。 [编排交接测试](tests/orchestration/integration/offline/test_display_merge_handoff.py) · [批次恢复测试](tests/orchestration/integration/offline/translation/test_display_merge_workflow.py) · [像素校验测试](tests/orchestration/integration/offline/rendering/test_pixel.py)
 
 - **ADR-0036（`eeecad7`）与 ADR-0037（`25aca60`）已归档。** 只读质检、硬红线拦截、成片后 R7 刷新及 `prepare`／`render`／`verify` 两段式交接通过离线验收。离线 editable 安装和两种 CLI 帮助入口通过，仓库根非 live 测试 3,962 通过、1 跳过、6 排除，架构边界测试 33 通过。受控真片端到端验收及音画复核尚未执行，待另行授权。 [ADR-0036](docs/archive/decisions/0036-tiered-qc-and-holdout-acceptance.md) · [ADR-0037](docs/archive/decisions/0037-thin-cli-for-qc-and-render-handoff.md)
 
