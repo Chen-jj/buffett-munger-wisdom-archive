@@ -395,3 +395,11 @@ def test_html_report_without_history_or_findings():
     assert "Overall redlines PASS" in page
     assert "Redline findings" not in page
     assert '<select id="history-baseline" disabled><option>No historical runs</option></select>' in page
+
+
+def test_html_report_shows_an_escaped_preview_error():
+    page = LocalHtmlReportRenderer().render({
+        "asset_id": ASSET, "preview_error": 'Cannot fit <subtitle> & text.',
+    })
+    assert "Preview unavailable. Cannot fit &lt;subtitle&gt; &amp; text." in page
+    assert not _ReportHTML(page).attrs_for("video")

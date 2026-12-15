@@ -508,6 +508,21 @@ def test_renderer_evidence_is_checked_before_publishing(case):
     assert all(action != "publish" for action, _ in case.store.mutations)
 
 
+def test_failed_layout_still_publishes_the_report_if_preview_cannot_render(case, monkeypatch):
+    case.cue_metrics = (replace(case.cue_metrics[0], within_safe_area=False), case.cue_metrics[1])
+
+    def fail_preview(**kwargs):
+        raise ValueError("Authoritative text cannot fit.")
+
+    monkeypatch.setattr(case.workflow, "clip_renderer", fail_preview)
+    result = case.execute()
+    report = case.store.read_json(result.qc_report_json_path)
+    assert result.writes == 3 and result.redlines["R6"] == "FAIL"
+    assert report["clips"] == []
+    assert report["preview_error"] == "Authoritative text cannot fit."
+    assert case.verify() == replace(result, status="reused", writes=0)
+
+
 def test_parse_srt_keeps_empty_text_and_cue_numbers_for_redline_checks():
     data = ("\ufeff1\r\n00:00:01,125 --> 00:00:03,000\r\n中文\r\nEnglish\r\n\r\n"
             "3\r\n00:00:02,000 --> 00:00:02,000\r\n\r\n").encode("utf-8")

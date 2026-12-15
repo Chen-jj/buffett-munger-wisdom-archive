@@ -215,7 +215,14 @@ class QualityInspectionWorkflow:
             )
             staging = self._staging(workspace)
             category = "clip_render_failed"
-            clips = self._render_clips(staging, candidates, inputs.cues, render_args)
+            preview_error = None
+            try:
+                clips = self._render_clips(staging, candidates, inputs.cues, render_args)
+            except ValueError as error:
+                if preflight.r5_passed and preflight.r6_passed:
+                    raise
+                clips = []
+                preview_error = str(error)
 
             category = "publication_failed"
             report = {
@@ -224,6 +231,8 @@ class QualityInspectionWorkflow:
                 "comparison_summary": comparison, "history_snapshots": [asdict(snapshot) for snapshot in history],
                 "clips": clips, "postprocessing_diffs": inputs.postprocessing_diffs,
             }
+            if preview_error is not None:
+                report["preview_error"] = preview_error
             manifest = {
                 "schema_version": _MANIFEST_SCHEMA, "stage": "quality_inspection", "status": "succeeded",
                 **{key: report[key] for key in _SHARED_FIELDS}, "inputs": inputs.evidence,
@@ -407,7 +416,11 @@ class QualityInspectionWorkflow:
                 raise ValueError("Inconsistent R7 audit evidence.")
             clips = report["clips"]
             clip_outputs = {clip["clip_id"]: self._clip_evidence(clip) for clip in clips}
-            if (not isinstance(clips, list) or not clips or len(clip_outputs) != len(clips)
+            preview_error = report.get("preview_error")
+            if (not isinstance(clips, list) or len(clip_outputs) != len(clips)
+                    or (not clips and (not isinstance(preview_error, str)
+                                       or all(redlines[rule] == "PASS" for rule in ("R5", "R6"))))
+                    or (clips and preview_error is not None)
                     or len({entry["path"] for entry in clip_outputs.values()}) != len(clips)
                     or outputs.keys() != report_paths.keys() | clip_outputs.keys()
                     or any(outputs[key] != entry for key, entry in clip_outputs.items())):

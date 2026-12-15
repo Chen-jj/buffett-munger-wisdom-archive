@@ -404,6 +404,8 @@ class LocalHtmlReportRenderer:
                          == (baseline["run_label"], baseline["workspace_path"], baseline["completed_at"])), None)
         clips = "".join(_clip_card(clip, report_data.get("postprocessing_diffs", []))
                         for clip in report_data.get("clips", []))
+        if report_data.get("preview_error"):
+            clips = f'<p>Preview unavailable. {_text(report_data["preview_error"])}</p>'
         embedded = _json(report_data).replace("<", r"\u003c").replace("://", r":\/\/")
         return (
             '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
