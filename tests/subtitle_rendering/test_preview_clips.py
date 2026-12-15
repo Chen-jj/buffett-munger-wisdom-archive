@@ -121,7 +121,8 @@ def test_single_clip_reuses_render_settings_and_atomically_publishes(preview_cas
         "-vf", "scale=-2:720:flags=lanczos:in_range=auto:out_range=tv,ass=filename=clip.ass:fontsdir="
         + str(case.font_path.parent.resolve()),
         "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-c:v", "libx264", "-crf", "18",
-        "-preset", "medium", "-pix_fmt", "yuv420p", "-color_range", "tv", "-c:a", "copy",
+        "-preset", "medium", "-pix_fmt", "yuv420p", "-color_range", "tv",
+        "-bsf:v", "h264_metadata=video_full_range_flag=0", "-c:a", "copy",
         "-fps_mode:v", "passthrough", "-map_metadata", "0", "-map_chapters", "0", "-movflags", "+faststart",
         "-n", str(render.path),
     )

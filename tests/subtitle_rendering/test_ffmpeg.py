@@ -48,7 +48,8 @@ def test_canonical_argv_preserves_all_audio_metadata_and_software_profile():
                                      output_path="/staging/video.mp4", profile=RenderProfileDTO(), mapping=RenderStreamMappingDTO())
     assert command == ("/exact/ffmpeg", "-nostdin", "-i", "/source/video.mp4", "-vf", "scale=in_range=auto:out_range=tv,ass=filename=bilingual.ass:fontsdir=/font",
                        "-map", "0:v:0", "-map", "0:a?", "-sn", "-dn", "-c:v", "libx264", "-crf", "18", "-preset", "medium",
-                       "-pix_fmt", "yuv420p", "-color_range", "tv", "-c:a", "copy", "-fps_mode:v", "passthrough", "-map_metadata", "0",
+                       "-pix_fmt", "yuv420p", "-color_range", "tv", "-bsf:v", "h264_metadata=video_full_range_flag=0",
+                       "-c:a", "copy", "-fps_mode:v", "passthrough", "-map_metadata", "0",
                        "-map_chapters", "0", "-movflags", "+faststart", "-n", "/staging/video.mp4")
     assert not process.calls
     assert not any(option in command for option in ("-y", "-shortest", "-ss", "-t", "h264_videotoolbox"))

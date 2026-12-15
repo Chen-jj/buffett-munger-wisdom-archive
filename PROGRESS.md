@@ -19,6 +19,7 @@
 ## 最近验证
 
 - **跨屏中文开引号。** 同一原文句拆成相邻两屏时，开引号随引文放在后一屏。回归覆盖同句连续和跨句两种情况。
+- **H.264 色彩范围。** 烧录和预览显式写入 limited-range 标记。此前 2020 两段成片实测为 `color_range=tv`，音轨散列和时长与原片一致。
 
 - **ADR-0038（`837adfe`）已归档并通过离线验收。** 后处理启用最终稿 v2 和报告 v5，包含 Pass 2 像素与文本硬闸、批次断点续跑和展示组排时复算。SRT 导出报告使用 v2，独立中文按组导出，英文和双语逐屏导出。渲染计划和 ASS 序列化使用 v3，中文按组常驻，英文逐屏更新。质检按组校验时间、来源和单行布局，抽检切片保留完整展示组。历史比对继续读取 `quality_inspection.report.v1`，现行质检清单标记新的规则版本。 [ADR-0038](docs/archive/decisions/0038-single-line-chinese-display-merge.md)
 - 负责人在仓库根运行 `.venv/bin/python -m pytest tests/ -q -m "not live"`，**4,044 通过、1 项受控本地媒体回放跳过、6 项 live 排除**。仅导出 ADR-0038 实施暂存树复跑，**4,041 通过、1 项跳过、6 项排除**。架构边界测试单独运行 33 项通过。系统沙箱限制外网访问及对四个冻结目录的写入后复跑全量，结果一致。合成输入经生产编排完成 Pass 2、三轨 SRT 和 QC，R1–R6 全通过。同进程和独立进程只读验证均为零正式工件写入，独立进程禁止外部进程和网络调用。渲染离线用例覆盖 16:9 与 4:3 测量、英文从 2 行切到 1 行时的中文位置、像素中点帧和跨屏 ASS 裁剪。 [编排交接测试](tests/orchestration/integration/offline/test_display_merge_handoff.py) · [批次恢复测试](tests/orchestration/integration/offline/translation/test_display_merge_workflow.py) · [像素校验测试](tests/orchestration/integration/offline/rendering/test_pixel.py)

@@ -55,7 +55,10 @@ def _render_output_arguments(*, video_path: str, ass_path: str, fonts_dir: str, 
         vf = f"scale=in_range=auto:out_range={encoder.color_range},{ass_filter}"
     return ("-vf", vf, "-map", mapping.video_selector, "-map", mapping.audio_selector, "-sn", "-dn",
             "-c:v", encoder.video_codec, "-crf", str(encoder.crf), "-preset", encoder.preset,
-            "-pix_fmt", encoder.pixel_format, "-color_range", encoder.color_range, "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
+            "-pix_fmt", encoder.pixel_format, "-color_range", encoder.color_range,
+            # Explicitly signal limited range even when x264 omits the default VUI flag.
+            "-bsf:v", "h264_metadata=video_full_range_flag=0",
+            "-c:a", "copy", "-fps_mode:v", mapping.fps_mode,
             "-map_metadata", mapping.map_metadata, "-map_chapters", mapping.map_chapters,
             "-movflags", encoder.movflags, "-n", str(output_path))
 
