@@ -18,6 +18,7 @@ from archive_core.interfaces.transcription import BoundarySource, SpeakerLabelSo
 from .planning import TERM_MATCH_VERSION, matched_glossary, sentence_groups
 
 POSTPROCESSING_VERSION = "conditional-bilingual-postprocessing.v1"
+QUOTE_BOUNDARY_POLICY_VERSION = "opening-quote-next-cue.v1"
 REVIEW_MODE_CONDITIONAL_LOCAL = "conditional_local"
 REVIEW_MODE_POLISHED_FULL = "polished_full"
 PERMISSION_ADJUST_BOUNDARY = "adjust_boundary"
@@ -48,6 +49,27 @@ class Group:
     chinese: str
     initial_chunk_ids: tuple[str, ...]
     chinese_display_group_id: str | None = None
+
+
+def attach_opening_quotes(groups, alignment):
+    """Place an opening quote with its text at an adjacent split-sentence boundary."""
+    sentence_starts = {sentence.first_word_id for sentence in alignment.sentences}
+    groups = list(groups)
+    for index in range(len(groups) - 1):
+        current, following = groups[index:index + 2]
+        text = current.chinese.rstrip()
+        quote = text[-1:]
+        next_word = following.word_ids[0]
+        if (
+            quote not in ("“", "‘")
+            or not text[:-1].strip()
+            or next_word in sentence_starts
+            or int(next_word[1:]) != int(current.word_ids[-1][1:]) + 1
+        ):
+            continue
+        groups[index] = replace(current, chinese=text[:-1].rstrip())
+        groups[index + 1] = replace(following, chinese=quote + following.chinese.lstrip())
+    return tuple(groups)
 
 
 @dataclass(frozen=True)

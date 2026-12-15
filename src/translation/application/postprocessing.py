@@ -24,8 +24,9 @@ from translation.domain.display_merge import (
 from translation.domain.planning import TERM_MATCH_VERSION
 from translation.domain.postprocessing import (
     Group, PERMISSION_ADJUST_BOUNDARY, PERMISSION_OMIT, PERMISSION_REVISE_NEXT_TEXT,
-    PERMISSION_REVISE_TEXT, POSTPROCESSING_VERSION, REVIEW_MODE_CONDITIONAL_LOCAL, REVIEW_MODE_POLISHED_FULL,
-    build_judge_payload, build_refiner_payload, direct_omit_window, final_cues, judge_prompt, judge_schema,
+    PERMISSION_REVISE_TEXT, POSTPROCESSING_VERSION, QUOTE_BOUNDARY_POLICY_VERSION,
+    REVIEW_MODE_CONDITIONAL_LOCAL, REVIEW_MODE_POLISHED_FULL,
+    attach_opening_quotes, build_judge_payload, build_refiner_payload, direct_omit_window, final_cues, judge_prompt, judge_schema,
     omitted_cues, parse_and_validate_refiner_output, parse_judge_decision, plan_postprocessing_scope,
     postprocessing_policy_spec, refiner_mode_for_decision, refiner_prompt, refiner_schema, trial,
 )
@@ -132,7 +133,8 @@ class BilingualPostprocessingWorkflow:
             raise TranslationInputError("polished_review must be boolean")
         review_mode = REVIEW_MODE_POLISHED_FULL if polished_review else REVIEW_MODE_CONDITIONAL_LOCAL
         policy_spec = postprocessing_policy_spec(review_mode=review_mode)
-        draft_policy = dict(policy_spec, display_merge_policy_version=PASS2_POLICY_VERSION)
+        draft_policy = dict(policy_spec, display_merge_policy_version=PASS2_POLICY_VERSION,
+                            quote_boundary_policy_version=QUOTE_BOUNDARY_POLICY_VERSION)
         workspace = build_asset_workspace(parse_asset(asset_id), self.output_root).absolute()
         alignment, chunks, inputs = load_source_inputs(
             asset_id, workspace, transcription_manifest_path, source_chunking_manifest_path,
@@ -200,6 +202,7 @@ class BilingualPostprocessingWorkflow:
             }
             display_merge_identity = {
                 "display_merge_policy_version": PASS2_POLICY_VERSION,
+                "quote_boundary_policy_version": QUOTE_BOUNDARY_POLICY_VERSION,
                 "display_merge_prompt_sha256": canonical_json_sha256({
                     "prompt": display_merge_prompt(), "schema": display_merge_schema(),
                 }),
@@ -324,7 +327,7 @@ class BilingualPostprocessingWorkflow:
 
         identity.update(display_merge_identity, measurer_identity=measurer_identity, measurer_safe_width_px=safe_width)
         final_groups, display_merge_report, batch_reuses = self._display_merge(
-            final_groups, alignment, chunks, glossary, measurer, identity, input_evidence,
+            attach_opening_quotes(final_groups, alignment), alignment, chunks, glossary, measurer, identity, input_evidence,
         )
         calls += display_merge_report["provider_calls"]
         reused += batch_reuses

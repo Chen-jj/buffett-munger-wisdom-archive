@@ -13,7 +13,7 @@ from archive_core.interfaces.bilingual_timing import chinese_half_units
 from tests.translation.chunk_support import source
 from translation.domain import GlossaryEntry, TranslationGlossary
 from translation.domain.postprocessing import (
-    Group, build_judge_payload, build_refiner_payload, final_cues, judge_prompt,
+    Group, attach_opening_quotes, build_judge_payload, build_refiner_payload, final_cues, judge_prompt,
     judge_schema, merge_allowed, parse_and_validate_refiner_output,
     parse_judge_decision, plan_postprocessing_scope, postprocessing_policy_spec, trial,
 )
@@ -93,6 +93,16 @@ def assert_trigger(plan, code, permissions, details):
     assert window.permissions == permissions
     assert window.chunk_triggers == ({"code": code, "chunk_id": "k1", **details},)
     return window
+
+
+@pytest.mark.parametrize("owners,expected", [
+    ((1, 1), ("他说：", "“计划开始”")),
+    ((1, 2), ("他说：“", "计划开始”")),
+])
+def test_opening_quote_follows_the_quoted_text_in_a_split_sentence(owners, expected):
+    alignment, _, groups = case(("He said", "Start."), chinese=("他说：“", "计划开始”"), owners=owners)
+    updated = attach_opening_quotes(groups, alignment)
+    assert updated == tuple(replace(group, chinese=text) for group, text in zip(groups, expected, strict=True))
 
 
 @pytest.mark.parametrize("base,expected", [(833, 834), (834, 834), (1000, 1334),
