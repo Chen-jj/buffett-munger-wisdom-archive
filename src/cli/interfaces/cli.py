@@ -60,6 +60,7 @@ def _config_path(raw):
 
 def _build_parser():
     parser = argparse.ArgumentParser(prog="python -m cli", description="Run or inspect the archive pipeline.")
+    parser.set_defaults(video_cache=None, no_video_cache=False)
     commands = parser.add_subparsers(dest="subcommand", required=True)
     for name, description in (
         ("prepare", "Prepare media and run quality inspection."),
@@ -74,6 +75,10 @@ def _build_parser():
         command.add_argument("--locator", required=name == "prepare")
         command.add_argument("--model-bundle", type=_resolved_path, metavar="DIR")
         command.add_argument("--download-height", type=_positive_int)
+        if name == "prepare":
+            cache = command.add_mutually_exclusive_group()
+            cache.add_argument("--video-cache", type=_resolved_path, metavar="DIR", help="Use this local video cache.")
+            cache.add_argument("--no-video-cache", action="store_true", help="Disable local video cache reads and writes.")
         if name != "verify":
             command.add_argument("--dry-run", action="store_true", help="Show the execution plan.")
             command.add_argument("--open", action="store_true", help="Open the QC report in a browser.")
@@ -139,6 +144,8 @@ def _build_command(args):
         model_bundle_path=str(model_bundle) if model_bundle is not None else None,
         download_height=height,
         start_stage=None,
+        video_cache_dir=str(args.video_cache) if args.video_cache is not None else None,
+        disable_video_cache=args.no_video_cache,
     )
 
 

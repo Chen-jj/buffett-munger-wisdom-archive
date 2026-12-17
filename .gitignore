@@ -4,6 +4,7 @@ __pycache__/
 *.pyc
 log/
 output/
+cache/
 webapp/app.db
 legacy-weapp/app.db
 .trae/

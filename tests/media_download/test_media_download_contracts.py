@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -36,6 +37,8 @@ from media_download.infrastructure import (
     YtDlpDownloader,
 )
 import media_download.infrastructure.resolver as resolver_module
+from media_download.infrastructure import video_cache
+from media_download.interfaces import InvalidVideoCacheError
 
 
 FIXTURES = Path(__file__).parents[1] / "fixtures"
@@ -492,6 +495,154 @@ def test_domain_validators_reject_bad_policy_and_input() -> None:
         DownloadInput(_asset_id(), "media-ref")
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_bare_video_cache_skips_resolution_and_keeps_manifest_schema(tmp_path, symlink):
+    media = MediaRef("page_url", "https://buffett.cnbc.com/video/example.html")
+    input = _input(media)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    entry = cache / f"{build_asset_workspace(input.asset_id, Path('.')).name}.mp4"
+    source = tmp_path / "source.mp4" if symlink else entry
+    source.write_bytes(b"local video")
+    if symlink:
+        entry.symlink_to(source)
+    resolver, downloader = FakeResolver(), FakeDownloader()
+    service = _service(tmp_path, resolver, downloader=downloader, cache_dir=cache)
+
+    result = service.execute(input)
+
+    assert result.plan.action is DownloadAction.USE_CACHE
+    assert result.plan.cache_path == str(entry)
+    assert result.plan.should_download is False
+    assert resolver.inputs == downloader.plans == []
+    output = Path(result.plan.output_path)
+    assert output.samefile(source) and not output.is_symlink()
+    manifest = json.loads(Path(result.manifest_path).read_text())
+    assert manifest["schema_version"] == MANIFEST_SCHEMA
+    assert manifest["media"] == {
+        "kind": media.kind, "ref_value": media.value, "resolved_url": media.value,
+    }
+    assert manifest["download"]["downloader"] == {"name": "local-cache", "version": "1"}
+    assert manifest["download"]["status"] == "downloaded"
+    assert manifest["download"]["format"] == result.plan.policy.format_selector
+    assert manifest["artifact"]["checksum"]["value"] == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("cross_device", [False, True])
+def test_backfill_then_reuse_atomically_across_output_roots(tmp_path, monkeypatch, cross_device):
+    if cross_device:
+        def cross_device_link(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        monkeypatch.setattr(video_cache.os, "link", cross_device_link)
+    publications = []
+    replace_file = video_cache.os.replace
+
+    def track_publication(source, target):
+        if Path(target).suffix == ".mp4":
+            assert Path(source).parent == Path(target).parent
+            assert Path(source).read_bytes() == b"downloaded video"
+            assert not Path(target).exists()
+            publications.append(Path(target))
+        replace_file(source, target)
+
+    monkeypatch.setattr(video_cache.os, "replace", track_publication)
+    input = _input(MediaRef("page_url", "https://buffett.cnbc.com/video/example.html"))
+    cache = tmp_path / "cache"
+    resolver, downloader = FakeResolver(), FakeDownloader()
+    first = _service(tmp_path / "first", resolver, downloader=downloader, cache_dir=cache)
+    second = _service(tmp_path / "second", resolver, downloader=downloader, cache_dir=cache)
+
+    assert not cache.exists()
+    downloaded = first.execute(input)
+    assert downloaded.plan.action is DownloadAction.DOWNLOAD
+    entry, = cache.iterdir()
+    assert entry.read_bytes() == downloader.payload
+    assert entry.samefile(downloaded.plan.output_path) == (not cross_device)
+    reused = second.execute(input)
+    assert reused.plan.action is DownloadAction.USE_CACHE
+    output = Path(reused.plan.output_path)
+    assert output.read_bytes() == downloader.payload
+    assert output.samefile(entry) == (not cross_device)
+    assert set(output.parent.iterdir()) == {output, Path(reused.manifest_path)}
+    assert publications == [entry, output]
+    assert len(resolver.inputs) == len(downloader.plans) == 1
+
+
+def test_interrupted_copy_leaves_no_partial_cached_video_in_workspace(tmp_path, monkeypatch):
+    def cross_device_link(*args, **kwargs):
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    def interrupted_copy(source, target):
+        target.write(source.read(3))
+        raise OSError(errno.ENOSPC, "disk full")
+
+    monkeypatch.setattr(video_cache.os, "link", cross_device_link)
+    monkeypatch.setattr(video_cache, "copyfileobj", interrupted_copy)
+    input = _input(MediaRef("page_url", "https://buffett.cnbc.com/video/example.html"))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    entry = cache / f"{build_asset_workspace(input.asset_id, Path('.')).name}.mp4"
+    entry.write_bytes(b"cached video")
+    resolver, downloader = FakeResolver(), FakeDownloader()
+    service = _service(tmp_path, resolver, downloader=downloader, cache_dir=cache)
+
+    with pytest.raises(OSError, match="disk full"):
+        service.execute(input)
+
+    assert list(build_asset_workspace(input.asset_id, service.output_root).iterdir()) == []
+    assert entry.read_bytes() == b"cached video"
+    assert resolver.inputs == downloader.plans == []
+
+
+@pytest.mark.parametrize(
+    ("kind", "reason"),
+    [
+        ("empty", "empty file"),
+        ("broken_link", "No such file"),
+        ("directory", "not a regular file"),
+        ("unreadable", "no read permission"),
+    ],
+)
+def test_invalid_local_cache_blocks_before_remote_work(tmp_path, kind, reason):
+    input = _input(MediaRef("page_url", "https://buffett.cnbc.com/video/example.html"))
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    entry = cache / f"{build_asset_workspace(input.asset_id, Path('.')).name}.mp4"
+    if kind == "empty":
+        entry.touch()
+    elif kind == "broken_link":
+        entry.symlink_to(cache / "missing.mp4")
+    elif kind == "directory":
+        entry.mkdir()
+    else:
+        entry.write_bytes(b"inaccessible")
+        entry.chmod(0)
+    resolver, downloader = FakeResolver(), FakeDownloader()
+    service = _service(tmp_path, resolver, downloader=downloader, cache_dir=cache)
+
+    with pytest.raises(InvalidVideoCacheError, match=reason) as error:
+        service.execute(input)
+
+    assert str(entry) in str(error.value)
+    assert resolver.inputs == downloader.plans == []
+    assert not Path(service.output_root).exists()
+
+
+def test_existing_workspace_takes_priority_over_invalid_cache(tmp_path):
+    input = _input(MediaRef("page_url", "https://buffett.cnbc.com/video/example.html"))
+    resolver, downloader = FakeResolver(), FakeDownloader()
+    first = _service(tmp_path, resolver, downloader=downloader)
+    result = first.execute(input)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / f"{Path(result.plan.output_path).parent.name}.mp4").touch()
+    second = _service(tmp_path, resolver, downloader=downloader, cache_dir=cache)
+
+    assert second.execute(input).plan.action is DownloadAction.SKIP
+    assert len(resolver.inputs) == len(downloader.plans) == 1
+
+
 def _asset_id() -> AssetId:
     return AssetId("youtube", "", "dQw4w9WgXcQ")
 
@@ -507,6 +658,7 @@ def _service(
     downloader=None,
     checksum=None,
     artifacts=None,
+    cache_dir=None,
 ) -> DownloadAssetVideoService:
     registry = ResolverRegistry()
     registry.register(resolver)
@@ -516,6 +668,7 @@ def _service(
         checksum=checksum or Sha256ChecksumCalculator(),
         artifacts=artifacts or LocalDownloadArtifactStore(),
         output_root=str(tmp_path / "output"),
+        video_cache=video_cache.LocalVideoCacheDirectory(cache_dir) if cache_dir else None,
     )
 
 

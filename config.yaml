@@ -32,6 +32,7 @@ download:
   format: "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
   rate_limit: null            # 限速，如 "5M"
   retries: 3
+  cache_dir: "cache/videos"   # 相对于配置文件目录。设为 null 关闭缓存
 
 # 固定双语烧录配置（ADR-0035）
 subtitle_rendering:

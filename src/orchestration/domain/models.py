@@ -39,6 +39,8 @@ class PipelineCommand:
     model_bundle_path: str | None = None
     download_height: int | None = None
     start_stage: str | None = None
+    video_cache_dir: str | None = None
+    disable_video_cache: bool = False
 
     def __post_init__(self):
         if not isinstance(self.asset_id, AssetId) or not isinstance(self.source_asset_id, AssetId):
@@ -70,6 +72,10 @@ class PipelineCommand:
                 "resume_run_id": self.resume_run_id, "model_bundle_path": self.model_bundle_path, "download_height": self.download_height}
         if self.start_stage is not None:
             data["start_stage"] = self.start_stage
+        if self.video_cache_dir is not None:
+            data["video_cache_dir"] = self.video_cache_dir
+        if self.disable_video_cache:
+            data["disable_video_cache"] = self.disable_video_cache
         return data
 
     def input_identity(self):

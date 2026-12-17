@@ -1,6 +1,6 @@
 """The only production cross-module composition; import public interfaces only."""
 
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from functools import partial
 from pathlib import Path
 
@@ -95,7 +95,10 @@ class ProductionStage:
         if self.name == "acquisition":
             return build_acquisition_handler(output_root=root)
         if self.name == "media_download":
-            return build_download_handler(output_root=root, process_runner=process_runner)
+            return build_download_handler(
+                output_root=root, process_runner=process_runner, config_path=self.config_path,
+                video_cache_dir=command.video_cache_dir, disable_video_cache=command.disable_video_cache,
+            )
         if self.name == "media_derivation":
             return build_media_derivation_handler(output_root=root, process_runner=process_runner)
         if self.name == "transcription":
@@ -130,7 +133,16 @@ class ProductionStage:
             partial = any((workspace / filename).exists() for filename in _PARTIAL_OUTPUTS.get(self.name, ()))
             if self.name == "quality_inspection" and not partial:
                 partial = any(path.is_file() for path in (workspace / "qc/clips").rglob("*"))
-            return StageInspection("conflict" if partial else "absent", reason="partial stage outputs without a successful manifest" if partial else "")
+            if partial:
+                return StageInspection("conflict", reason="partial stage outputs without a successful manifest")
+            if self.name == "media_download" and self.name in command.allowed_actions and not command.disable_video_cache:
+                try:
+                    cache_path = self._handler(command).inspect_cache(self._command(command))
+                except Exception as error:
+                    return StageInspection("conflict", reason=f"{self.name}: {error}")
+                if cache_path is not None:
+                    return StageInspection("absent", reason=f"local video cache hit: {cache_path}")
+            return StageInspection("absent")
         try:
             if self.name == "media_download" and command.selection is None and not (workspace / "media_boundary.json").exists():
                 build_download_handler(output_root=command.output_root).verify(DownloadCommand(command.source_asset_id, height=command.download_height))
@@ -288,6 +300,7 @@ def _changed_artifacts(before, after):
 def inspect_workspace_stages_impl(command: PipelineCommand, *, runtime=None,
                                   translation_config_path=None) -> WorkspaceVerificationSummary:
     """Inspect all requested stages independently without acquiring locks."""
+    command = replace(command, disable_video_cache=True)
     entries = []
     qc = {}
     rendered_video_path = None

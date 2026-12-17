@@ -141,8 +141,11 @@ def test_invalid_asset_ids(raw, tmp_path, pipeline):
     [
         ("prepare", ["--dry-run"]),
         ("prepare", ["--locator", "  ", "--dry-run"]),
+        ("prepare", ["--locator", "source", "--dry-run", "--video-cache", "cache", "--no-video-cache"]),
         ("render", ["--dry-run"]),
+        ("render", ["--locator", "source", "--dry-run", "--video-cache", "cache"]),
         ("verify", ["--locator", "  "]),
+        ("verify", ["--locator", "source", "--no-video-cache"]),
         ("render", ["--locator", "source", "--download-height", "0", "--dry-run"]),
         ("render", ["--locator", "source", "--download-height", "1.5", "--dry-run"]),
         ("verify", ["--locator", "source", "--config", "missing.yaml"]),
@@ -152,6 +155,17 @@ def test_invalid_arguments_do_not_execute(command, options, tmp_path, pipeline):
     assert invoke(command, *options, output_root=tmp_path) == 2
     pipeline.build.assert_not_called()
     pipeline.inspect.assert_not_called()
+
+
+@pytest.mark.parametrize("disabled", [False, True])
+def test_prepare_passes_video_cache_option_to_orchestration(disabled, tmp_path, monkeypatch, pipeline):
+    monkeypatch.chdir(tmp_path)
+    options = ["--no-video-cache"] if disabled else ["--video-cache", "custom-cache"]
+    assert invoke("prepare", "--locator", "source", "--dry-run", *options) == 0
+    command = pipeline.service.plan_asset.call_args.args[0]
+    assert command.video_cache_dir == (None if disabled else str(tmp_path / "custom-cache"))
+    assert command.disable_video_cache is disabled
+    assert not (tmp_path / "custom-cache").exists()
 
 
 @pytest.fixture

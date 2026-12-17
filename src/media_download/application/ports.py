@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from archive_core.domain import AssetId
 from media_download.domain import (
     DownloadInput,
     DownloadedArtifact,
@@ -11,6 +12,23 @@ from media_download.domain import (
     DownloadPlan,
     MediaRef,
 )
+
+
+class InvalidVideoCacheError(ValueError):
+    """A cache path is present but cannot serve a video."""
+
+
+class LocalVideoCache(Protocol):
+    """Find and transfer cached source videos."""
+
+    def find(self, asset_id: AssetId, height: int | None) -> str | None:
+        """Return an available entry or raise InvalidVideoCacheError."""
+
+    def materialize(self, cache_path: str, output_path: str) -> None:
+        """Use an existing cache entry to create the workspace video."""
+
+    def backfill(self, asset_id: AssetId, height: int | None, output_path: str) -> None:
+        """Publish the downloaded workspace video to the cache."""
 
 
 class MediaUrlResolver(Protocol):

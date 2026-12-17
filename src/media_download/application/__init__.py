@@ -8,6 +8,8 @@ from .download import (
 from .ports import (
     ChecksumCalculator,
     DownloadArtifactStore,
+    InvalidVideoCacheError,
+    LocalVideoCache,
     MediaDownloader,
     MediaUrlResolver,
     ResolverRegistry,
@@ -21,6 +23,8 @@ __all__ = [
     "DownloadAssetVideoService",
     "DownloadExecutionResult",
     "ExistingDownloadConflict",
+    "InvalidVideoCacheError",
+    "LocalVideoCache",
     "MediaDownloader",
     "MediaUrlResolver",
     "ResolverRegistry",

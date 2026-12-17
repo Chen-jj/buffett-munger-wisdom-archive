@@ -18,6 +18,7 @@ MediaRefKind = Literal["page_url", "direct_url", "embed_id"]
 class DownloadAction(str, Enum):
     DOWNLOAD = "download"
     SKIP = "skip"
+    USE_CACHE = "use_cache"
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class DownloadPolicy:
     resume: bool = True
     dry_run: bool = False
     overwrite: bool = False
+    height: int | None = None
 
     def __post_init__(self) -> None:
         if not self.format_selector:
@@ -95,6 +97,8 @@ class DownloadPolicy:
             raise ValueError("retries must be non-negative")
         if not self.merge_output_format:
             raise ValueError("merge_output_format must not be empty")
+        if self.height is not None and (type(self.height) is not int or self.height <= 0):
+            raise ValueError("download height must be a positive integer")
 
 
 @dataclass(frozen=True)
@@ -109,6 +113,7 @@ class DownloadPlan:
     policy: DownloadPolicy
     action: DownloadAction
     reason: str
+    cache_path: str | None = None
 
     @property
     def should_download(self) -> bool:

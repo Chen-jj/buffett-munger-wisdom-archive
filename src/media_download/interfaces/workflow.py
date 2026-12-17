@@ -40,9 +40,13 @@ class MediaDerivationCommand:
         object.__setattr__(self, "chapter_numbers", tuple(self.chapter_numbers))
 
 
-def build_download_handler(*, output_root="output", service=None, process_runner=None):
+def build_download_handler(*, output_root="output", service=None, process_runner=None,
+                           config_path=None, video_cache_dir=None, disable_video_cache=False):
     from media_download.infrastructure.composition import LocalDownloadHandler
-    return LocalDownloadHandler(output_root=output_root, service=service, process_runner=process_runner)
+    return LocalDownloadHandler(
+        output_root=output_root, service=service, process_runner=process_runner,
+        config_path=config_path, video_cache_dir=video_cache_dir, disable_video_cache=disable_video_cache,
+    )
 
 
 def build_media_derivation_handler(*, output_root="output", process_runner=None):

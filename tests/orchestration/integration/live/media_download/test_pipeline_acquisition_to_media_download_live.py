@@ -148,7 +148,9 @@ def test_cnbc_2000_crawl_feeds_download_service_end_to_end(tmp_path: Path) -> No
     output_root = tmp_path / "output"
     acquisition = build_acquisition_handler(output_root=output_root)
     downloader = StubDownloader()
-    handler = build_download_handler(output_root=output_root, service=_download_service(output_root, downloader))
+    handler = build_download_handler(
+        output_root=output_root, service=_download_service(output_root, downloader), disable_video_cache=True,
+    )
     for item in ("morning", "afternoon"):
         asset_id = AssetId("cnbc", "2000", item)
         assert acquisition.handle(AcquisitionCommand(asset_id, "cnbc:2000")).status == "succeeded"
@@ -256,7 +258,9 @@ def test_youtube_video_crawl_feeds_download_service_end_to_end(
 
     # --- download execution with stubbed downloader ---
     downloader = StubDownloader()
-    handler = build_download_handler(output_root=output_root, service=_download_service(output_root, downloader))
+    handler = build_download_handler(
+        output_root=output_root, service=_download_service(output_root, downloader), disable_video_cache=True,
+    )
     execution = handler.handle(DownloadCommand(asset_id))
 
     assert execution.plan.action == DownloadAction.DOWNLOAD

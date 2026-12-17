@@ -20,6 +20,7 @@ from media_download.domain import (
 from .ports import (
     ChecksumCalculator,
     DownloadArtifactStore,
+    LocalVideoCache,
     MediaDownloader,
     ResolverRegistry,
 )
@@ -58,6 +59,7 @@ class DownloadAssetVideoService:
     checksum: ChecksumCalculator
     artifacts: DownloadArtifactStore
     output_root: str = "output"
+    video_cache: LocalVideoCache | None = None
 
     def plan(
         self,
@@ -97,6 +99,24 @@ class DownloadAssetVideoService:
                 artifact,
             )
 
+        if self.video_cache is not None and not selected_policy.overwrite:
+            cache_path = self.video_cache.find(input.asset_id, selected_policy.height)
+            if cache_path is not None:
+                return (
+                    DownloadPlan(
+                        asset_id=input.asset_id,
+                        media_ref=input.media_ref,
+                        media_url=input.media_ref.value,
+                        output_path=output_path,
+                        manifest_path=manifest_path,
+                        policy=selected_policy,
+                        action=DownloadAction.USE_CACHE,
+                        reason=f"local video cache hit: {cache_path}",
+                        cache_path=cache_path,
+                    ),
+                    None,
+                )
+
         media_url = self.resolver_registry.select(input).resolve(input)
         reason = "dry-run" if selected_policy.dry_run else "download required"
         return (
@@ -134,9 +154,23 @@ class DownloadAssetVideoService:
                 manifest_path=plan.manifest_path,
             )
 
-        downloader_result = self.downloader.download(plan)
+        if plan.action == DownloadAction.USE_CACHE:
+            if self.video_cache is None or plan.cache_path is None:
+                raise RuntimeError("planned local video cache entry is missing")
+            self.video_cache.materialize(plan.cache_path, plan.output_path)
+            downloader_result = DownloaderResult(
+                downloader_name="local-cache",
+                downloader_version="1",
+                command=(),
+                format_selector=plan.policy.format_selector,
+            )
+        else:
+            downloader_result = self.downloader.download(plan)
+
         artifact = self._artifact_from_download(plan, downloader_result)
         manifest_path = self.artifacts.write_manifest(plan.manifest_path, artifact)
+        if plan.action == DownloadAction.DOWNLOAD and self.video_cache is not None:
+            self.video_cache.backfill(plan.asset_id, plan.policy.height, plan.output_path)
         return DownloadExecutionResult(
             plan=plan,
             artifact=artifact,

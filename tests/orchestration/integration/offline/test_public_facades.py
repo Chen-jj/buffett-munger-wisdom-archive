@@ -91,7 +91,7 @@ def prepare(tmp_path):
     resolver.register(DirectUrlResolver())
     downloader = Downloader()
     service = DownloadAssetVideoService(resolver, downloader, Sha256ChecksumCalculator(), LocalDownloadArtifactStore(), str(tmp_path))
-    download = build_download_handler(output_root=tmp_path, service=service)
+    download = build_download_handler(output_root=tmp_path, service=service, disable_video_cache=True)
     download.handle(DownloadCommand(PARENT))
     return acquisition, command, registry, download, downloader
 

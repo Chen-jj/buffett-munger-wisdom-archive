@@ -62,6 +62,8 @@ class PipelineService:
                 action, reason = "blocked", "stage execution budget exhausted"
             else:
                 action, reason = "execute", "missing current stage evidence; authorized execution"
+                if inspection.reason:
+                    reason = f"{reason}; {inspection.reason}"
                 execution_count += 1
             blocked = blocked or action == "blocked"
             plans.append(StagePlan(name, action, reason, inspection.evidence))
