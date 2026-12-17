@@ -8,6 +8,13 @@ import re
 import unicodedata
 from typing import Mapping
 
+from archive_core.domain import (
+    RENDER_DOMAIN_SUFFIXES,
+    is_adjacent_english_number_unit,
+    is_cohesive_dot_pair,
+    is_non_terminal_period,
+    word_lexical_surface,
+)
 from archive_core.interfaces import (
     RenderArtifactEvidenceDTO, RenderBoundsDTO, RenderCueDTO, RenderFontIdentityDTO,
     RenderLineMetricsDTO, RenderMediaDTO, RenderProfileDTO, RenderScaledStyleDTO,
@@ -35,7 +42,31 @@ NUMERIC_UNITS = (
 )
 _STRONG_PUNCTUATION = frozenset("。！？!?；;.")
 _WEAK_PUNCTUATION = frozenset("，、,:：")
+_CLOSING_WRAPPER_PUNCTUATION = "”’\"')）】]》」』"
+_MIDDLE_DOTS = frozenset("·・‧")
+_EXTREME_IMBALANCE_RATIO = 0.15
+_ENGLISH_CLAUSE_STARTERS = frozenset({
+    "and", "but", "or", "nor", "so", "yet",
+    "because", "although", "though", "while", "whereas",
+    "when", "whenever", "where", "wherever",
+    "which", "who", "whom", "whose", "that",
+    "if", "unless", "until", "since", "before", "after", "whether",
+})
+_ENGLISH_DANGLING_WORDS = frozenset({
+    "a", "an", "the",
+    "my", "your", "his", "her", "its", "our", "their", "this", "these", "those",
+    "to", "of", "in", "on", "at", "for", "from", "with", "by", "into", "onto", "upon", "about", "as",
+})
 _LATIN_JOINERS = frozenset("'’ʼ-‐‑.")
+_LATIN_CHAR = r"A-Za-z\u00C0-\u024F\u1E00-\u1EFF"
+_LATIN_TOKEN_BODY = rf"[{_LATIN_CHAR}0-9'\u2019\u02bc\-\u2010\u2011.]"
+_TRAILING_DOT_TOKEN_RE = re.compile(
+    rf"(?:(?P<prev>[{_LATIN_CHAR}0-9](?:{_LATIN_TOKEN_BODY}*[{_LATIN_CHAR}0-9.])?)\s+)?"
+    rf"(?P<token>[{_LATIN_CHAR}0-9](?:{_LATIN_TOKEN_BODY}*[{_LATIN_CHAR}0-9])?\.)$"
+)
+_LEADING_TOKEN_RE = re.compile(
+    rf"^[(\[\{{\"'“‘]*(?P<token>[{_LATIN_CHAR}0-9](?:{_LATIN_TOKEN_BODY}*[{_LATIN_CHAR}0-9.])?[,;:?!]*)"
+)
 _NUMBER_RE = re.compile(r"[+＋\-−－]?[¥￥$€£₩₹₽]?[+＋\-−－]?\d+(?:[.,:．，：/／\-－]\d+)*(?:[eE][+＋\-−－]?\d+)?")
 _UNIT_NAMES = "|".join(re.escape(unit) for unit in sorted(NUMERIC_UNITS, key=lambda item: (-len(item), item)))
 _UNIT_RE = re.compile(r"(?:" + _UNIT_NAMES + r"|[十百千万亿兆]+(?:" + _UNIT_NAMES + r")?)")
@@ -112,7 +143,8 @@ def candidate_break_offsets(text: str, language: str, segmenter: GraphemeSegment
     if language == "chinese":
         protected = protected_spans(text)
         return tuple(offset for offset in boundaries[1:-1]
-                     if not any(start < offset < end for start, end in protected))
+                     if not text[offset].isspace()
+                     and not any(start < offset < end for start, end in protected))
     if language == "english":
         # Break before the next word, retaining existing whitespace at the prior line's end.
         return tuple(offset for offset in boundaries[1:-1]
@@ -126,11 +158,83 @@ def _punctuation_problem_count(lines: tuple[str, ...], language: str) -> int:
     return sum(visual_line_edge_punctuation_problems(line, language, index) for index, line in enumerate(lines))
 
 
-def _boundary_penalty(text: str, offsets: tuple[int, ...]) -> int:
+def _adjacent_dot_tokens(left_slice: str, right_slice: str) -> tuple[str | None, str, str]:
+    if not left_slice.endswith(".") or left_slice.endswith("..."):
+        return None, "", ""
+    left_match = _TRAILING_DOT_TOKEN_RE.search(left_slice)
+    if left_match is None:
+        return None, "", ""
+    right_match = _LEADING_TOKEN_RE.match(right_slice)
+    if right_match is not None:
+        right_token = right_match.group("token")
+    elif right_slice and unicodedata.category(right_slice[0]).startswith(("L", "N")):
+        right_token = right_slice[0]
+    else:
+        right_token = ""
+    return left_match.group("prev"), left_match.group("token"), right_token
+
+
+def _cohesive_penalty(text: str, offsets: tuple[int, ...], language: str) -> int:
     penalty = 0
     for offset in offsets:
-        previous = text[:offset].rstrip()[-1:]
-        penalty += 0 if previous in _STRONG_PUNCTUATION else 1 if previous in _WEAK_PUNCTUATION else 2
+        left_slice = text[:offset].rstrip()
+        right_slice = text[offset:].lstrip()
+        prev_token, left_token, right_token = _adjacent_dot_tokens(left_slice, right_slice)
+        if left_token and right_token and is_cohesive_dot_pair(
+            left_token,
+            right_token,
+            previous_word=prev_token,
+            domain_suffixes=RENDER_DOMAIN_SUFFIXES,
+        ):
+            penalty += 2
+            continue
+        if language == "chinese" and (text[offset] in _MIDDLE_DOTS or text[offset - 1] in _MIDDLE_DOTS):
+            penalty += 2
+            continue
+        if language == "english":
+            left_words = left_slice.split()
+            right_words = right_slice.split()
+            if left_words and right_words and is_adjacent_english_number_unit(left_words[-1], right_words[0]):
+                penalty += 2
+                continue
+            if left_words and left_words[-1].lstrip("\"'“‘([{").casefold() in _ENGLISH_DANGLING_WORDS:
+                penalty += 1
+    return penalty
+
+
+def _boundary_penalty(
+    text: str,
+    offsets: tuple[int, ...],
+    language: str,
+    *,
+    extreme_imbalance: bool = False,
+) -> int:
+    penalty = 0
+    for offset in offsets:
+        left_slice = text[:offset].rstrip()
+        right_slice = text[offset:].lstrip()
+        unwrapped_left = left_slice.rstrip(_CLOSING_WRAPPER_PUNCTUATION)
+        previous = unwrapped_left[-1:]
+        if previous == ".":
+            if not unwrapped_left.endswith("..."):
+                _, left_token, right_token = _adjacent_dot_tokens(unwrapped_left, right_slice)
+                if not (left_token and is_non_terminal_period(
+                    left_token,
+                    right_token,
+                    domain_suffixes=RENDER_DOMAIN_SUFFIXES,
+                )):
+                    continue
+        elif previous in _STRONG_PUNCTUATION:
+            continue
+        elif previous in _WEAK_PUNCTUATION:
+            penalty += 3 if extreme_imbalance else 1
+            continue
+        if language == "english" and not extreme_imbalance:
+            right_words = right_slice.split()
+            if right_words and word_lexical_surface(right_words[0]).rstrip(",;:?!").casefold() in _ENGLISH_CLAUSE_STARTERS:
+                penalty += 2
+                continue
+        penalty += 3
     return penalty
 
 
@@ -170,10 +274,13 @@ def choose_visual_layout(
         if overflow_count:
             continue
         widths = tuple(metric.width for metric in metrics)
-        mean = sum(widths) / len(widths)
+        total_width = sum(widths)
+        mean = total_width / len(widths)
+        extreme_imbalance = len(widths) > 1 and (min(widths) / total_width) < _EXTREME_IMBALANCE_RATIO
         lexical_penalty = sum(offset not in lexical for offset in offsets) if language == "chinese" else 0
-        score = (overflow_count, _boundary_penalty(text, offsets), lexical_penalty, problems, max(widths),
-                 sum((width - mean) ** 2 for width in widths), offsets)
+        score = (overflow_count, len(offsets), _cohesive_penalty(text, offsets, language),
+                 _boundary_penalty(text, offsets, language, extreme_imbalance=extreme_imbalance),
+                 lexical_penalty, problems, max(widths), sum((width - mean) ** 2 for width in widths), offsets)
         candidates.append((score, VisualLayout(offsets, metrics)))
     if not candidates:
         if one_line_only:

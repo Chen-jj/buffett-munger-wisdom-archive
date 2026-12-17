@@ -22,7 +22,7 @@ from .bilingual import FinalCueDTO, FinalBilingualDraftDTO, _validate_display_gr
 SUBTITLE_RENDER_PLAN_SCHEMA_VERSION = "subtitle-rendering.plan.v3"
 SUBTITLE_RENDER_REPORT_SCHEMA_VERSION = "subtitle-rendering.report.v2"
 SUBTITLE_RENDER_MANIFEST_SCHEMA_VERSION = "subtitle-rendering.manifest.v2"
-RENDER_LAYOUT_VERSION = "pixel-wrap.v5"
+RENDER_LAYOUT_VERSION = "pixel-wrap.v6"
 SAFETY_MARGIN_PRESETS = MappingProxyType({
     "cnbc-archive-16x9": MappingProxyType({"horizontal_margin": 144, "vertical_margin": 124}),
     "clean-16x9": MappingProxyType({"horizontal_margin": 144, "vertical_margin": 68}),

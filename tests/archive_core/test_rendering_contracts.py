@@ -398,8 +398,8 @@ def test_public_plan_only_permits_ellipsis_at_authoritative_chinese_cue_start(la
 
 def test_new_ellipsis_policy_rejects_previous_layout_identity():
     profile = RenderProfileDTO().to_dict()
-    assert profile["layout_version"] == RENDER_LAYOUT_VERSION == "pixel-wrap.v5"
-    profile["layout_version"] = "pixel-wrap.v4"
+    assert profile["layout_version"] == RENDER_LAYOUT_VERSION == "pixel-wrap.v6"
+    profile["layout_version"] = "pixel-wrap.v5"
     with pytest.raises(ValueError, match="rendering profile identity"):
         RenderProfileDTO.from_dict(profile)
 
