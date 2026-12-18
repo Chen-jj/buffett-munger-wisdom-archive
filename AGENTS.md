@@ -7,4 +7,5 @@
 - 通用规则从共同根因及可重用证据推导。冻结反例用于复现，禁止按资产、样例 ID 或原文做特判。验收需覆盖同类未见样例、既有保好样例及可用基线。
 - 保持单套现行生产链路。恢复旧 schema、兼容分支或引入云持久化、后台 worker、数据库、Web 框架须有具体已确认需求。
 - 分别判定技术验收、语义同步和出版质量。新增运行时语义门禁须有已确认的行为变更。
-- 交接更新 `PROGRESS.md` 的未决事项和证据。Git 提交或推送由负责人在本轮获准后执行；格式为 `type([module]): English summary`，类型限 `feat`、`fix`、`chore`、`refactor`。
+- 需要了解当前交接时，可查阅 `PROGRESS.md`。
+- Git 提交或推送由负责人在本轮获准后执行；格式为 `type([module]): English summary`，类型限 `feat`、`fix`、`chore`、`refactor`。
