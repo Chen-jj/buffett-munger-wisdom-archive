@@ -2,7 +2,7 @@
 
 2026-12-21（Asia/Shanghai）。**状态：提议草案（Proposed，不纳入 ADR-0044 实施范围，待独立评审获准后再动下游模块）。**
 
-> 关联文档：[ADR-0044](./0044-local-asr-fusion-arbiter-and-pre-chunking-gate.md)（上游双路 ASR 自动裁判与切块前核听闸门）、[ADR-0043](./0043-semantic-chunking-pause-guardrails-and-downstream-hardening.md)（语义切块与下游 `annotations` 消费）、[ADR-0041](./0041-cursor-style-qc-and-local-review-webui.md)（本地交互审片台）。
+> 关联文档：[ADR-0044](../archive/decisions/0044-local-asr-fusion-arbiter-and-pre-chunking-gate.md)（上游双路 ASR 自动裁判与切块前核听闸门）、[ADR-0043](./0043-semantic-chunking-pause-guardrails-and-downstream-hardening.md)（语义切块与下游 `annotations` 消费）、[ADR-0041](./0041-cursor-style-qc-and-local-review-webui.md)（本地交互审片台）。
 
 ---
 
