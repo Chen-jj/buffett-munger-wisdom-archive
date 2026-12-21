@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import json
 from pathlib import Path
@@ -10,8 +10,13 @@ from typing import Any, Mapping
 
 from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId, ArtifactType, canonical_filename
-from archive_core.interfaces import StructuredTranscriptDTO
+from archive_core.interfaces import (
+    FusionReviewDecisionsDTO,
+    FusionReviewPacketDTO,
+    StructuredTranscriptDTO,
+)
 from transcription.domain import (
+    AlignedAsrArtifact,
     AlignmentTimingSource,
     AsrConfig,
     ForcedAlignmentConfig,
@@ -19,9 +24,11 @@ from transcription.domain import (
     NormalizationPolicy,
     OfficialAlignmentConfig,
     SentenceBoundaryPolicy,
+    TranscriptFusionArtifact,
     TranscriptionQaPolicy,
     VadConfig,
 )
+from transcription.domain.arbiter import FusionArbiterConfig
 
 from .alignment import ForcedAlignmentPolicy, ForcedAlignmentResult, ForcedAlignmentService
 from .audio_asr import (
@@ -38,7 +45,9 @@ from .fusion import (
     TranscriptFusionPolicy,
     TranscriptFusionResult,
     TranscriptFusionService,
+    identity_fusion_words,
 )
+from .fusion_review import apply_fusion_review_decisions
 from .observability import (
     EventCode,
     EventSeverity,
@@ -112,6 +121,7 @@ class TranscriptionWorkflowInput:
     download_manifest_path: str
     chapters_sha256: str | None = None
     overwrite: bool = False
+    review_gate_mode: str = "pause"
 
     def __post_init__(self) -> None:
         if not isinstance(self.asset_id, AssetId):
@@ -125,6 +135,21 @@ class TranscriptionWorkflowInput:
             raise ValueError("chapters_sha256 must be a non-empty string or null")
         if not isinstance(self.overwrite, bool):
             raise ValueError("overwrite must be a bool")
+        if self.review_gate_mode not in {"pause", "auto", "auto_apply_arbiter"}:
+            raise ValueError("review_gate_mode must be pause, auto, or auto_apply_arbiter")
+
+
+@dataclass(frozen=True)
+class TranscriptionFusionStageOutcome:
+    status: WorkflowStatus
+    manifest_path: str
+    fusion_path: str | None
+    review_packet_path: str | None
+    gate_passed: bool
+    gate_reason: str
+    pending_review_count: int
+    cache_hits: tuple[str, ...]
+    report: TranscriptionReport
 
 
 @dataclass(frozen=True)
@@ -218,6 +243,246 @@ class TranscriptionWorkflow:
         self.config = config
         self.output_root = output_root
 
+    def execute_fusion(
+        self, request: TranscriptionWorkflowInput
+    ) -> TranscriptionFusionStageOutcome:
+        """Execute explicit stage 1: audio_vad_asr -> forced_alignment -> official_transcript_fusion + review packet."""
+        self.events.reset()
+        paths = self._paths(request.asset_id)
+        completed: list[str] = []
+        cache_hits: list[str] = []
+        self.events.emit(
+            TranscriptionEvent(
+                asset_id=request.asset_id.value,
+                stage=WORKFLOW_STAGE_NAME,
+                code=EventCode.STAGE_STARTED,
+                severity=EventSeverity.INFO,
+                action="run_transcription_fusion",
+                reason="transcription_fusion stage requested",
+                details={"review_gate_mode": request.review_gate_mode},
+            )
+        )
+        try:
+            source = self._load_download_input(request)
+            official = self._load_official_input(request, paths["chapters"])
+
+            audio = self.audio_vad_asr.execute(
+                source,
+                vad_config=self.config.vad,
+                asr_config=self.config.asr,
+                policy=AudioVadAsrPolicy(overwrite=request.overwrite),
+            )
+            completed.append(WORKFLOW_STAGE_ORDER[0])
+            cache_hits.extend(audio.cache_hits)
+
+            aligned = self.forced_alignment.execute(
+                audio,
+                config=self.config.alignment,
+                policy=ForcedAlignmentPolicy(overwrite=request.overwrite),
+            )
+            completed.append(WORKFLOW_STAGE_ORDER[1])
+            if aligned.cache_hit:
+                cache_hits.append("aligned_asr")
+            self._evaluate_alignment_qa(aligned)
+
+            fusion = self.transcript_fusion.execute(
+                aligned,
+                official=official,
+                normalization=self.config.normalization,
+                matching=self.config.matching,
+                official_alignment_config=(
+                    self.config.official_alignment if official is not None else None
+                ),
+                policy=TranscriptFusionPolicy(overwrite=request.overwrite),
+            )
+            completed.append(WORKFLOW_STAGE_ORDER[2])
+            if fusion.cache_hit:
+                cache_hits.append("transcript_fusion")
+
+            gate_passed, gate_reason, pending_count = self._evaluate_fusion_gate(
+                request, paths, fusion
+            )
+            report = self.events.finalize_success()
+            manifest = self._load_transcription_manifest(paths["manifest"], request.asset_id)
+            workflow_state = dict(manifest.workflow or {})
+            workflow_state["fusion_stage"] = {
+                "status": WorkflowStatus.SUCCEEDED.value,
+                "completed_stages": list(completed),
+                "cache_hits": list(cache_hits),
+                "inputs": {
+                    "download_manifest_path": request.download_manifest_path,
+                    "chapters_sha256": request.chapters_sha256,
+                },
+                "review_gate_mode": request.review_gate_mode,
+                "gate_passed": gate_passed,
+                "gate_reason": gate_reason,
+                "pending_review_count": pending_count,
+            }
+            manifest.workflow = workflow_state
+            self.artifacts.write_json(paths["manifest"], manifest.to_dict(), overwrite=True)
+            return TranscriptionFusionStageOutcome(
+                status=WorkflowStatus.SUCCEEDED,
+                manifest_path=paths["manifest"],
+                fusion_path=fusion.path,
+                review_packet_path=fusion.review_packet_path,
+                gate_passed=gate_passed,
+                gate_reason=gate_reason,
+                pending_review_count=pending_count,
+                cache_hits=tuple(cache_hits),
+                report=report,
+            )
+        except Exception as error:
+            report = self.events.finalize_failure(error)
+            self._persist_failure(paths, request, completed, cache_hits, report)
+            raise
+
+    def execute_source_alignment(
+        self, request: TranscriptionWorkflowInput
+    ) -> TranscriptionWorkflowOutcome:
+        """Execute explicit stage 2: apply human pre-chunking decisions (if any) + editorial + sentence boundaries."""
+        return self.execute(request)
+
+    def _evaluate_fusion_gate(
+        self,
+        request: TranscriptionWorkflowInput,
+        paths: Mapping[str, str],
+        fusion: TranscriptFusionResult,
+    ) -> tuple[bool, str, int]:
+        if request.review_gate_mode in {"auto", "auto_apply_arbiter"}:
+            return True, "", 0
+        packet = fusion.review_packet
+        if packet is None or not packet.items:
+            return True, "", 0
+        decisions_path = paths["fusion_review_decisions"]
+        packet_path = fusion.review_packet_path
+        if packet_path and self.artifacts.exists(decisions_path):
+            try:
+                packet_sha = self.checksum.sha256(packet_path)
+                decisions = FusionReviewDecisionsDTO.from_dict(self.artifacts.read_json(decisions_path))
+                if (
+                    decisions.asset_id == request.asset_id.value
+                    and decisions.packet_sha256 == packet_sha
+                ):
+                    decided_ids = {d.item_id for d in decisions.decisions}
+                    required_ids = {
+                        item.item_id for item in packet.items if item.actual_listening_required
+                    }
+                    remaining = len(required_ids - decided_ids)
+                    if remaining == 0 or (decisions.signoff is not None and decisions.signoff.decision == "approved"):
+                        return True, "", 0
+                    return (
+                        False,
+                        f"transcription_fusion has {remaining} pending pre-chunking listening items; run review --mode pre_chunking",
+                        remaining,
+                    )
+            except Exception:
+                pass
+        pending = sum(1 for item in packet.items if item.actual_listening_required)
+        if pending == 0:
+            return True, "", 0
+        return (
+            False,
+            f"transcription_fusion has {pending} pending pre-chunking listening items; run review --mode pre_chunking",
+            pending,
+        )
+
+    def _apply_bound_fusion_review_decisions(
+        self,
+        request: TranscriptionWorkflowInput,
+        paths: Mapping[str, str],
+        aligned: ForcedAlignmentResult,
+        fusion: TranscriptFusionResult,
+    ) -> TranscriptFusionResult:
+        """If valid bound fusion_review_decisions.json exists, apply human listening edits with audit evidence."""
+        decisions_path = paths["fusion_review_decisions"]
+        packet_path = fusion.review_packet_path or paths["fusion_review_packet"]
+        if not (self.artifacts.exists(decisions_path) and self.artifacts.exists(packet_path)):
+            return fusion
+        try:
+            packet = FusionReviewPacketDTO.from_dict(self.artifacts.read_json(packet_path))
+            decisions = FusionReviewDecisionsDTO.from_dict(self.artifacts.read_json(decisions_path))
+            packet_sha = self.checksum.sha256(packet_path)
+        except Exception:
+            return fusion
+        if (
+            decisions.asset_id != request.asset_id.value
+            or decisions.packet_sha256 != packet_sha
+            or decisions.aligned_asr_sha256 != self.checksum.sha256(aligned.path)
+            or not decisions.decisions
+        ):
+            return fusion
+
+        audio_path = paths["audio"]
+        official_tokens = fusion.artifact.official_tokens if fusion.artifact is not None else ()
+        excl_off = fusion.artifact.excluded_official if fusion.artifact is not None else ()
+        excl_asr = fusion.artifact.excluded_asr if fusion.artifact is not None else ()
+        updated_words, updated_excl_off, updated_excl_asr, applied = apply_fusion_review_decisions(
+            fusion.words,
+            aligned_words=aligned.artifact.words,
+            official_tokens=official_tokens,
+            excluded_official=excl_off,
+            excluded_asr=excl_asr,
+            packet=packet,
+            decisions=decisions,
+            audio_path=audio_path,
+            audio_duration_ms=aligned.artifact.audio_duration_ms,
+            official_aligner=self.transcript_fusion.official_aligner,
+            official_alignment_config=self.config.official_alignment,
+        )
+        if not applied:
+            return fusion
+
+        for item, dec in applied:
+            self.events.emit(
+                TranscriptionEvent(
+                    asset_id=request.asset_id.value,
+                    stage=WORKFLOW_STAGE_NAME,
+                    code=EventCode.FUSION_REVIEW_APPLIED,
+                    severity=EventSeverity.INFO,
+                    action=f"human_review_{dec.action}",
+                    reason=dec.note or "human pre-chunking listening decision applied",
+                    related_ids={
+                        "item_id": item.item_id,
+                        "asr_word_ids": ",".join(item.asr_word_ids) or "none",
+                        "official_word_ids": ",".join(item.official_token_ids) or "none",
+                    },
+                    source_text=item.whisper_text or item.official_text or None,
+                    result_text=dec.custom_text or (item.official_text if dec.action == "adopt_official" else item.whisper_text) or None,
+                    start_ms=item.start_ms,
+                    end_ms=item.end_ms,
+                    details={"actual_listening_evidence": dec.actual_listening_evidence},
+                )
+            )
+
+        manifest = self._load_transcription_manifest(paths["manifest"], request.asset_id)
+        decisions_sha = self.checksum.sha256(decisions_path)
+        manifest.records["fusion_review_decisions"] = CacheRecord(
+            path=decisions_path,
+            size_bytes=self.artifacts.size(decisions_path),
+            sha256=decisions_sha,
+            cache_key=_cache_key("fusion_review_decisions.v1", {"packet_sha256": packet_sha, "decisions_sha256": decisions_sha}),
+            provenance={"applied_count": len(applied), "actual_listening_evidence": True},
+        )
+        if fusion.artifact is not None and fusion.path is not None:
+            revised_artifact = replace(
+                fusion.artifact,
+                words=updated_words,
+                excluded_official=updated_excl_off,
+                excluded_asr=updated_excl_asr,
+            )
+            self.artifacts.write_json(fusion.path, revised_artifact.to_dict(), overwrite=True)
+            fusion_record = manifest.records.get("transcript_fusion")
+            if fusion_record is not None:
+                manifest.records["transcript_fusion"] = replace(
+                    fusion_record,
+                    size_bytes=self.artifacts.size(fusion.path),
+                    sha256=self.checksum.sha256(fusion.path),
+                )
+            self.artifacts.write_json(paths["manifest"], manifest.to_dict(), overwrite=True)
+            return replace(fusion, words=updated_words, artifact=revised_artifact, cache_hit=False)
+        self.artifacts.write_json(paths["manifest"], manifest.to_dict(), overwrite=True)
+        return replace(fusion, words=updated_words, cache_hit=False)
+
     def execute(
         self, request: TranscriptionWorkflowInput
     ) -> TranscriptionWorkflowOutcome:
@@ -269,6 +534,7 @@ class TranscriptionWorkflow:
                 ),
                 policy=TranscriptFusionPolicy(overwrite=request.overwrite),
             )
+            fusion = self._apply_bound_fusion_review_decisions(request, paths, aligned, fusion)
             completed.append(WORKFLOW_STAGE_ORDER[2])
             if fusion.cache_hit:
                 cache_hits.append("transcript_fusion")
@@ -579,8 +845,15 @@ class TranscriptionWorkflow:
     def _paths(self, asset_id: AssetId) -> dict[str, str]:
         workspace = build_asset_workspace(asset_id, self.output_root)
         return {
+            "audio": str(workspace / canonical_filename(ArtifactType.SOURCE_AUDIO)),
             "download_manifest": str(workspace / "download_manifest.json"),
             "chapters": str(workspace / canonical_filename(ArtifactType.CHAPTERS)),
+            "fusion_review_packet": str(
+                workspace / canonical_filename(ArtifactType.FUSION_REVIEW_PACKET)
+            ),
+            "fusion_review_decisions": str(
+                workspace / canonical_filename(ArtifactType.FUSION_REVIEW_DECISIONS)
+            ),
             "source_alignment": str(
                 workspace / canonical_filename(ArtifactType.SOURCE_ALIGNMENT)
             ),

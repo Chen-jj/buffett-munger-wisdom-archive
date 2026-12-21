@@ -105,13 +105,22 @@ def test_production_imports_respect_architecture_boundaries():
         ("cli/__main__.py", "import orchestration.interfaces", False),
         ("cli/application/workflow.py", "import orchestration.interfaces", False),
         ("quality_inspection/domain/redlines.py", "import subtitle_rendering.interfaces", False),
+        ("quality_inspection/domain/redlines.py", "import webui.interfaces", False),
+        ("webui/domain/session.py", "import quality_inspection.interfaces", False),
+        ("webui/domain/session.py", "import orchestration.interfaces", False),
+        ("webui/domain/session.py", "from .. import infrastructure as adapters", False),
+        ("webui/application/service.py", "import srt_processing.interfaces", False),
+        ("webui/domain/session.py", "from archive_core.interfaces import review", True),
+        (CLI_ENTRYPOINT, "import webui.interfaces", False),
         (COMPOSITION, "import quality_inspection.interfaces", True),
+        (COMPOSITION, "import webui.interfaces", True),
     ],
 )
 def test_static_import_forms_enforce_the_boundary(path, source, expected):
     packages = {
         "acquisition", "archive_core", "cli", "infrastructure", "media_download", "orchestration",
         "quality_inspection", "srt_processing", "subtitle_rendering", "transcription", "translation",
+        "webui",
     }
     path = Path(path)
     [(_, target)] = imported_paths(path, source)

@@ -61,39 +61,119 @@ _CURRENCY_SYMBOL_BY_NAME = {
     name: symbol for symbol, names in _CURRENCY_NAMES.items() for name in names
 }
 _OFFICIAL_LEXICAL_PATTERN = re.compile(
+    rf"(?<!\w)(?:[A-Za-z]\.){{2,}}|"
     rf"(?<!\w)(?:{_PERCENT_PATTERN}|{_AMOUNT_PATTERN}|{_ORDINAL_PATTERN}|"
     rf"{_DECADE_PATTERN}|{_SLASH_DATE_PATTERN}|{_FRACTION_PATTERN})(?![\w/])|"
     rf"{_LEXICAL_OR_PUNCTUATION_RE.pattern}",
     re.IGNORECASE,
 )
 _CONTRACTIONS = {
+    "ain't": ("is", "not"),
     "can't": ("can", "not"),
     "cannot": ("can", "not"),
     "couldn't": ("could", "not"),
     "didn't": ("did", "not"),
     "doesn't": ("does", "not"),
     "don't": ("do", "not"),
+    "gonna": ("going", "to"),
+    "gotta": ("got", "to"),
     "hadn't": ("had", "not"),
     "hasn't": ("has", "not"),
     "haven't": ("have", "not"),
+    "he'd": ("he", "would"),
     "he'll": ("he", "will"),
+    "he's": ("he", "is"),
+    "here's": ("here", "is"),
+    "i'd": ("i", "would"),
     "i'll": ("i", "will"),
     "i'm": ("i", "am"),
+    "i've": ("i", "have"),
     "isn't": ("is", "not"),
+    "it'd": ("it", "would"),
+    "it'll": ("it", "will"),
     "it's": ("it", "is"),
+    "kinda": ("kind", "of"),
+    "let's": ("let", "us"),
+    "o.k.": ("ok",),
+    "okay": ("ok",),
+    "she'd": ("she", "would"),
+    "she'll": ("she", "will"),
+    "she's": ("she", "is"),
     "shouldn't": ("should", "not"),
+    "sorta": ("sort", "of"),
+    "that'll": ("that", "will"),
+    "that's": ("that", "is"),
+    "there'll": ("there", "will"),
+    "there's": ("there", "is"),
+    "they'd": ("they", "would"),
     "they'll": ("they", "will"),
+    "they're": ("they", "are"),
+    "they've": ("they", "have"),
+    "wanna": ("want", "to"),
     "wasn't": ("was", "not"),
+    "we'd": ("we", "would"),
     "we'll": ("we", "will"),
     "we're": ("we", "are"),
     "we've": ("we", "have"),
     "weren't": ("were", "not"),
+    "what's": ("what", "is"),
+    "where's": ("where", "is"),
+    "who's": ("who", "is"),
     "won't": ("will", "not"),
     "wouldn't": ("would", "not"),
+    "you'd": ("you", "would"),
     "you'll": ("you", "will"),
     "you're": ("you", "are"),
     "you've": ("you", "have"),
 }
+_ORDINAL_WORDS = {
+    "first": "1st",
+    "second": "2nd",
+    "third": "3rd",
+    "fourth": "4th",
+    "fifth": "5th",
+    "sixth": "6th",
+    "seventh": "7th",
+    "eighth": "8th",
+    "ninth": "9th",
+    "tenth": "10th",
+    "eleventh": "11th",
+    "twelfth": "12th",
+    "thirteenth": "13th",
+    "fourteenth": "14th",
+    "fifteenth": "15th",
+    "sixteenth": "16th",
+    "seventeenth": "17th",
+    "eighteenth": "18th",
+    "nineteenth": "19th",
+    "twentieth": "20th",
+    "thirtieth": "30th",
+    "fortieth": "40th",
+    "fiftieth": "50th",
+    "sixtieth": "60th",
+    "seventieth": "70th",
+    "eightieth": "80th",
+    "ninetieth": "90th",
+}
+_ORDINAL_NUMBER_TO_SPOKEN = {
+    1: ("first",), 2: ("second",), 3: ("third",), 4: ("fourth",), 5: ("fifth",),
+    6: ("sixth",), 7: ("seventh",), 8: ("eighth",), 9: ("ninth",), 10: ("tenth",),
+    11: ("eleventh",), 12: ("twelfth",), 13: ("thirteenth",), 14: ("fourteenth",),
+    15: ("fifteenth",), 16: ("sixteenth",), 17: ("seventeenth",), 18: ("eighteenth",),
+    19: ("nineteenth",), 20: ("twentieth",), 30: ("thirtieth",), 40: ("fortieth",),
+    50: ("fiftieth",), 60: ("sixtieth",), 70: ("seventieth",), 80: ("eightieth",),
+    90: ("ninetieth",),
+}
+_DECADE_PLURALS = {
+    0: "hundreds", 10: "tens", 20: "twenties", 30: "thirties", 40: "forties",
+    50: "fifties", 60: "sixties", 70: "seventies", 80: "eighties", 90: "nineties",
+}
+_SPACED_INITIALISM_RE = re.compile(r"\b([A-Za-z])\.(?:\s+([A-Za-z])\.){1,3}")
+_SPACED_FORM_CODE_RE = re.compile(r"\b(\d{1,3})-\s+([A-Z])\b")
+_SPACED_THOUSANDS_RE = re.compile(r"\b(\d{1,3}),\s+(\d{3})\b")
+_DIRTY_CHEVRON_RE = re.compile(r"(?<!\w)[<>]+['’\"]?(?!\w)")
+_EMPTY_QUOTES_RE = re.compile(r'(?<!\w)(?:""|“”|\'\'|‘‘’’)(?!\w)')
+_LIST_MARKER_RE = re.compile(r"^(?:\d{1,2}|[a-z]|[ivx]{1,4})$", re.IGNORECASE)
 _ONES = (
     "zero",
     "one",
@@ -363,7 +443,9 @@ def normalize_token(
 def _integer_words(value: int, *, year_style: bool = False) -> tuple[str, ...]:
     if value < 0 or value >= 10**15:
         return (str(value),)
-    if year_style and 1100 <= value <= 1999:
+    if year_style and 1100 <= value <= 2099 and value != 2000:
+        if 2001 <= value <= 2009:
+            return ("two", "thousand") + _under_thousand(value - 2000)
         first, second = divmod(value, 100)
         suffix = _under_thousand(second) if second else ("hundred",)
         return _under_thousand(first) + suffix
@@ -678,6 +760,233 @@ def fusion_candidate_readings(surface: str, *, implicit_currency: bool = False) 
     return tuple(variants)
 
 
+def spoken_equivalence_units(surfaces: Sequence[str]) -> tuple[str, ...]:
+    """Normalize arbitrary English text spans into canonical spoken-form units for ITN-invariant comparison.
+
+    Handles money ($1.5 million <-> one point five million dollars), percents (3% <-> three percent),
+    years (2020 <-> twenty twenty / two thousand twenty), ordinals (3rd <-> third), decades (1790s <-> seventeen nineties),
+    contractions (it'll <-> it will), okay/ok, hyphenation, and spaced abbreviations.
+    """
+    cleaned_surfaces = [
+        _clean_official_surface(surface) for surface in surfaces if isinstance(surface, str) and surface.strip()
+    ]
+    if not cleaned_surfaces:
+        return ()
+
+    # Try full-span money equivalence first (e.g. "$1.5 million" vs "one point five million dollars").
+    money = parse_money_amount(cleaned_surfaces)
+    if money is not None:
+        decimal = _exact_decimal(money.value) or str(float(money.value))
+        singular, plural = _CURRENCY_NAMES[money.currency]
+        unit = singular if money.value == 1 else plural
+        return _decimal_words(decimal) + (unit,)
+
+    units: list[str] = []
+    policy = NormalizationPolicy()
+    idx = 0
+    while idx < len(cleaned_surfaces):
+        # Check multi-word money span starting here
+        matched_money = False
+        for end in range(min(len(cleaned_surfaces), idx + 8), idx, -1):
+            span_money = parse_money_amount(cleaned_surfaces[idx:end])
+            if span_money is not None:
+                decimal = _exact_decimal(span_money.value) or str(float(span_money.value))
+                singular, plural = _CURRENCY_NAMES[span_money.currency]
+                unit = singular if span_money.value == 1 else plural
+                units.extend(_decimal_words(decimal))
+                units.append(unit)
+                idx = end
+                matched_money = True
+                break
+        if matched_money:
+            continue
+
+        surface = cleaned_surfaces[idx]
+        body = unicodedata.normalize("NFKC", surface).casefold().replace("’", "'").strip(_QUANTITY_PUNCTUATION)
+        # Mixed fraction like "9 1/2" or "1/2" -> "nine and a half" / "a half"
+        frac_match = re.fullmatch(r"(?:(\d{1,4})\s+)?1/(2|4)", body)
+        if frac_match:
+            whole_s, denom_s = frac_match.group(1), frac_match.group(2)
+            frac_word = "half" if denom_s == "2" else "quarter"
+            if whole_s:
+                units.extend(_integer_words(int(whole_s)))
+                units.extend(("and", "a", frac_word))
+            else:
+                units.extend(("a", frac_word))
+            idx += 1
+            continue
+        # Two-token mixed fraction: ["9", "1/2"] -> "nine and a half"
+        if (
+            re.fullmatch(r"\d{1,4}", body)
+            and idx + 1 < len(cleaned_surfaces)
+            and re.fullmatch(r"1/(2|4)", cleaned_surfaces[idx + 1].strip(_QUANTITY_PUNCTUATION))
+        ):
+            denom_s = cleaned_surfaces[idx + 1].strip(_QUANTITY_PUNCTUATION).split("/")[1]
+            frac_word = "half" if denom_s == "2" else "quarter"
+            units.extend(_integer_words(int(body)))
+            units.extend(("and", "a", frac_word))
+            idx += 2
+            continue
+        # Decade like 1790s or '90s
+        decade_match = re.fullmatch(r"'?(\d{2,4})'?s", body)
+        if decade_match:
+            digits = decade_match.group(1)
+            val = int(digits)
+            if len(digits) == 4 and 1100 <= val <= 2099:
+                century, rem = divmod(val, 100)
+                if rem in _DECADE_PLURALS:
+                    units.extend(_under_thousand(century))
+                    units.append(_DECADE_PLURALS[rem])
+                    idx += 1
+                    continue
+            elif val in _DECADE_PLURALS:
+                units.append(_DECADE_PLURALS[val])
+                idx += 1
+                continue
+        # Ordinal like 3rd, 21st
+        ord_match = re.fullmatch(r"(\d{1,3})(?:st|nd|rd|th)", body)
+        if ord_match:
+            val = int(ord_match.group(1))
+            if val in _ORDINAL_NUMBER_TO_SPOKEN:
+                units.extend(_ORDINAL_NUMBER_TO_SPOKEN[val])
+                idx += 1
+                continue
+            if 21 <= val <= 99:
+                tens, ones = divmod(val, 10)
+                if ones in _ORDINAL_NUMBER_TO_SPOKEN:
+                    units.append(_TENS[tens])
+                    units.extend(_ORDINAL_NUMBER_TO_SPOKEN[ones])
+                    idx += 1
+                    continue
+        # Standalone year like 2020 <-> two thousand twenty <-> twenty twenty
+        if re.fullmatch(r"20[1-9]\d", body):
+            val = int(body)
+            units.extend(_integer_words(val, year_style=True))
+            idx += 1
+            continue
+        # Spoken "two thousand twenty" -> unify with "twenty twenty"
+        if (
+            body == "two"
+            and idx + 2 < len(cleaned_surfaces)
+            and cleaned_surfaces[idx + 1].strip(_QUANTITY_PUNCTUATION).casefold() == "thousand"
+        ):
+            nxt = cleaned_surfaces[idx + 2].strip(_QUANTITY_PUNCTUATION).casefold()
+            if nxt in _CARDINALS and 10 <= _CARDINALS[nxt] <= 99:
+                year_val = 2000 + _CARDINALS[nxt]
+                # Check optional ones digit (e.g. "two thousand twenty one")
+                if (
+                    _CARDINALS[nxt] >= 20
+                    and _CARDINALS[nxt] % 10 == 0
+                    and idx + 3 < len(cleaned_surfaces)
+                ):
+                    nxt2 = cleaned_surfaces[idx + 3].strip(_QUANTITY_PUNCTUATION).casefold()
+                    if nxt2 in _ONES[1:10]:
+                        year_val += _CARDINALS[nxt2]
+                        units.extend(_integer_words(year_val, year_style=True))
+                        idx += 4
+                        continue
+                units.extend(_integer_words(year_val, year_style=True))
+                idx += 3
+                continue
+        try:
+            tok_units = normalize_token(surface, policy)
+            for u in tok_units:
+                if u.startswith("ordinal:"):
+                    sub_m = re.fullmatch(r"ordinal:(\d{1,3})(?:st|nd|rd|th)", u)
+                    if sub_m:
+                        v = int(sub_m.group(1))
+                        if v in _ORDINAL_NUMBER_TO_SPOKEN:
+                            units.extend(_ORDINAL_NUMBER_TO_SPOKEN[v])
+                            continue
+                        if 21 <= v <= 99 and v % 10 in _ORDINAL_NUMBER_TO_SPOKEN:
+                            units.append(_TENS[v // 10])
+                            units.extend(_ORDINAL_NUMBER_TO_SPOKEN[v % 10])
+                            continue
+                elif u.startswith("decade:"):
+                    digits = u.removeprefix("decade:")
+                    v = int(digits)
+                    if len(digits) == 4 and 1100 <= v <= 2099 and v % 100 in _DECADE_PLURALS:
+                        units.extend(_under_thousand(v // 100))
+                        units.append(_DECADE_PLURALS[v % 100])
+                        continue
+                    if v in _DECADE_PLURALS:
+                        units.append(_DECADE_PLURALS[v])
+                        continue
+                units.append(u)
+        except ValueError:
+            pass
+        idx += 1
+    return tuple(_canonical_number_words(units))
+
+
+def _clean_official_surface(text: str) -> str:
+    """Clean stenographer spacing splits (U. S., 10- Q) and non-spoken dirty symbols (>, <, empty quotes)."""
+    cleaned = _SPACED_INITIALISM_RE.sub(lambda m: re.sub(r"\s+", "", m.group(0)), text)
+    cleaned = _SPACED_FORM_CODE_RE.sub(r"\1-\2", cleaned)
+    cleaned = _SPACED_THOUSANDS_RE.sub(r"\1,\2", cleaned)
+    cleaned = _DIRTY_CHEVRON_RE.sub(" ", cleaned)
+    cleaned = _EMPTY_QUOTES_RE.sub(" ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _extract_balanced_asides(text: str) -> list[tuple[str, bool, str | None]]:
+    """Stage-1 lexical tagging of strictly balanced, non-nested, <=15-word parentheticals/brackets.
+
+    Returns segments of `(segment_text, is_candidate_aside, aside_group_id)`.
+    If an unclosed or nested delimiter is seen, tagging is abandoned for that span so spoken text is never swallowed.
+    """
+    pairs = {"(": ")", "[": "]"}
+    closers = {")", "]"}
+    result: list[tuple[str, bool, str | None]] = []
+    pos = 0
+    length = len(text)
+    group_counter = 0
+    while pos < length:
+        next_open = -1
+        for i in range(pos, length):
+            if text[i] in pairs:
+                next_open = i
+                break
+        if next_open < 0:
+            tail = text[pos:]
+            if tail.strip():
+                result.append((tail, False, None))
+            break
+        if next_open > pos:
+            before = text[pos:next_open]
+            if before.strip():
+                result.append((before, False, None))
+        opener = text[next_open]
+        expected_closer = pairs[opener]
+        close_pos = -1
+        nested = False
+        for j in range(next_open + 1, length):
+            ch = text[j]
+            if ch in pairs:
+                nested = True
+                break
+            if ch in closers:
+                if ch == expected_closer:
+                    close_pos = j
+                break
+        if nested or close_pos < 0:
+            # Unclosed or nested delimiter: abandon aside tagging for the remainder to avoid swallowing spoken text.
+            rest = text[next_open:]
+            if rest.strip():
+                result.append((rest, False, None))
+            break
+        inner = text[next_open + 1 : close_pos].strip()
+        words = [w for w in re.split(r"\s+", inner) if any(c.isalnum() for c in w)]
+        is_list_marker = bool(_LIST_MARKER_RE.fullmatch(inner))
+        if 1 <= len(words) <= 15 and not is_list_marker:
+            group_counter += 1
+            result.append((text[next_open : close_pos + 1], True, f"aside{group_counter}"))
+        else:
+            result.append((text[next_open : close_pos + 1], False, None))
+        pos = close_pos + 1
+    return result
+
+
 @dataclass(frozen=True)
 class OfficialTranscriptToken:
     id: str
@@ -688,6 +997,8 @@ class OfficialTranscriptToken:
     paragraph_index: int
     speaker_label: str | None
     speaker_label_source: SpeakerLabelSource | None = None
+    candidate_aside: bool = False
+    aside_group_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.id, "id")
@@ -710,6 +1021,8 @@ class OfficialTranscriptToken:
             raise ValueError("speaker_label_source must be a SpeakerLabelSource for a known speaker")
         if self.speaker_label_source is SpeakerLabelSource.ACOUSTIC:
             raise ValueError("official tokens require official speaker evidence")
+        if not isinstance(self.candidate_aside, bool):
+            raise ValueError("candidate_aside must be a bool")
 
     def to_dict(self) -> dict[str, Any]:
         data = {
@@ -723,6 +1036,10 @@ class OfficialTranscriptToken:
         }
         if self.speaker_label_source is not None:
             data["speaker_label_source"] = self.speaker_label_source.value
+        if self.candidate_aside:
+            data["candidate_aside"] = True
+        if self.aside_group_id is not None:
+            data["aside_group_id"] = self.aside_group_id
         return data
 
     @classmethod
@@ -740,6 +1057,8 @@ class OfficialTranscriptToken:
             speaker_label_source=(
                 SpeakerLabelSource(speaker_label_source) if speaker_label_source is not None else None
             ),
+            candidate_aside=bool(data.get("candidate_aside", False)),
+            aside_group_id=data.get("aside_group_id"),
         )
 
 
@@ -810,6 +1129,7 @@ def same_official_person(
 class IgnoredContentKind(str, Enum):
     CHAPTER_TITLE = "chapter_title"
     STAGE_DIRECTION = "stage_direction"
+    EDITORIAL_ASIDE = "editorial_aside"
 
 
 @dataclass(frozen=True)
@@ -868,21 +1188,32 @@ def build_official_tokens(
             )
         for paragraph_index, paragraph in enumerate(chapter.paragraphs, start=1):
             inline_directions = tuple(match.group() for match in _INLINE_STAGE_DIRECTION.finditer(paragraph.text))
-            spoken_text = _INLINE_STAGE_DIRECTION.sub(" ", paragraph.text).strip()
+            spoken_text = _clean_official_surface(_INLINE_STAGE_DIRECTION.sub(" ", paragraph.text).strip())
             if spoken_text:
-                for surface in tokenize_surface_text(spoken_text, lexical_pattern=_OFFICIAL_LEXICAL_PATTERN):
-                    tokens.append(
-                        OfficialTranscriptToken(
-                            id=f"ot{len(tokens) + 1}",
-                            text=surface,
-                            normalized=normalize_token(surface, policy),
-                            chapter_index=chapter_index,
-                            chapter_number=chapter.number,
-                            paragraph_index=paragraph_index,
-                            speaker_label=paragraph.speaker_label,
-                            speaker_label_source=paragraph.speaker_label_source,
-                        )
+                for seg_text, is_aside, group_id in _extract_balanced_asides(spoken_text):
+                    seg_clean = seg_text.strip()
+                    if not seg_clean or not any(ch.isalnum() for ch in seg_clean):
+                        continue
+                    scoped_group = (
+                        f"ch{chapter_index}_p{paragraph_index}_{group_id}"
+                        if is_aside and group_id is not None
+                        else None
                     )
+                    for surface in tokenize_surface_text(seg_clean, lexical_pattern=_OFFICIAL_LEXICAL_PATTERN):
+                        tokens.append(
+                            OfficialTranscriptToken(
+                                id=f"ot{len(tokens) + 1}",
+                                text=surface,
+                                normalized=normalize_token(surface, policy),
+                                chapter_index=chapter_index,
+                                chapter_number=chapter.number,
+                                paragraph_index=paragraph_index,
+                                speaker_label=paragraph.speaker_label,
+                                speaker_label_source=paragraph.speaker_label_source,
+                                candidate_aside=is_aside,
+                                aside_group_id=scoped_group,
+                            )
+                        )
             ignored.extend(
                 IgnoredOfficialContent(
                     IgnoredContentKind.STAGE_DIRECTION,
@@ -1359,8 +1690,8 @@ class TranscriptFusionArtifact:
         }
         asr_expected, official_expected = cardinalities[word.match_type]
         if word.match_type is MatchType.SUBSTITUTION:
-            if (not word.asr_word_ids or not word.official_token_ids
-                    or word.text_source is not TextSource.OFFICIAL_TRANSCRIPT
+            if (not word.asr_word_ids or (not word.official_token_ids and word.text_source is not TextSource.HUMAN_VERIFIED)
+                    or word.text_source not in {TextSource.OFFICIAL_TRANSCRIPT, TextSource.HUMAN_VERIFIED}
                     or word.timing_source is TimingSource.MERGED_ACOUSTIC_ALIGNMENT):
                 raise ValueError("substitution requires provenance from both sources")
             return
@@ -1372,6 +1703,10 @@ class TranscriptFusionArtifact:
             valid_official = len(word.official_token_ids) > 1
         else:
             valid_official = len(word.official_token_ids) == official_expected
+        if word.text_source is TextSource.HUMAN_VERIFIED:
+            if not word.asr_word_ids and not word.official_token_ids:
+                raise ValueError("human verified word requires source provenance")
+            return
         if not valid_asr or not valid_official:
             raise ValueError("fusion mapping IDs do not match match_type cardinality")
         expected_text_source = {
@@ -1391,9 +1726,9 @@ class TranscriptFusionArtifact:
             raise ValueError("grouping multiple ASR words requires merged acoustic timing")
         if (
             word.match_type is MatchType.OFFICIAL_ONLY
-            and word.timing_source is not TimingSource.ACOUSTIC_ALIGNMENT
+            and word.timing_source not in {TimingSource.ACOUSTIC_ALIGNMENT, TimingSource.INTERPOLATED}
         ):
-            raise ValueError("official_only requires acoustic timing")
+            raise ValueError("official_only requires acoustic or interpolated timing")
 
     def _validate_official_coverage(self) -> None:
         token_ids = [token.id for token in self.official_tokens]

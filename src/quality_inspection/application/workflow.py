@@ -1,4 +1,4 @@
-"""Run QC, verify frozen evidence, and refresh the rendered-media audit."""
+"""Run dual-track QC (R1-R13, D1-D6, O1-O3, M1), verify frozen evidence, and refresh R7 (ADR-0041)."""
 
 from __future__ import annotations
 
@@ -9,20 +9,30 @@ from pathlib import Path
 import re
 from typing import Literal
 
+from archive_core.interfaces.review import compute_review_metrics_snapshot
 from quality_inspection.domain.models import ConfigFingerprint, PreflightCueMetric, RedlineFinding
 from quality_inspection.domain.redlines import (
+    ALL_REDLINE_IDS,
+    CONTENT_REDLINE_IDS,
+    ENGINEERING_REDLINE_IDS,
     build_redline_summary,
     evaluate_r1_source_integrity,
     evaluate_r2_timeline,
     evaluate_r3_speaker_chapter_isolation,
     evaluate_r4_bilingual_contract,
     evaluate_r6_from_preflight,
+    evaluate_r8_zh_untranslated_ascii,
+    evaluate_r9_dirty_source_artifact,
+    evaluate_r10_large_official_drop,
+    evaluate_r11_severe_internal_pause,
+    evaluate_r12_verified_number_mismatch,
+    evaluate_r13_pass1_refiner_fallback,
 )
-from quality_inspection.domain.sampling import select_preview_clips
+from quality_inspection.domain.sampling import build_review_queue, select_preview_clips
 from quality_inspection.domain.statistics import (
+    build_health_funnel,
     compute_distributions_and_kpis,
     compute_history_comparison,
-    find_number_mismatch_cues,
 )
 
 from .inputs import (
@@ -33,6 +43,7 @@ from .inputs import (
     QualityInspectionInputError,
     evidence_matches,
     input_artifact_paths,
+    load_bound_review_decisions,
     load_qc_inputs,
     resolve_qc_workspace,
 )
@@ -49,8 +60,8 @@ from .ports import (
 
 
 _MANIFEST_SCHEMA = "quality_inspection.manifest.v1"
-_REPORT_SCHEMA = "quality_inspection.report.v1"
-_QC_VERSION = "v2"
+_REPORT_SCHEMA = "quality_inspection.report.v2"
+_QC_VERSION = "v3"
 _REPORT_PATHS = {"qc_report_json": QC_REPORT_JSON, "qc_report_html": QC_REPORT_HTML}
 _SHARED_FIELDS = ("asset_id", "completed_at", "hard_redline_passed", "redlines", "r7_status", "comparison_summary")
 _R7_STATES = {"not_run": "NOT_RUN", "passed": "PASS", "failed": "FAIL"}
@@ -76,6 +87,8 @@ class QualityInspectionRunResult:
     clip_count: int
     finding_count: int
     writes: int
+    gate_status: str = "READY"
+    unresolved_s0_count: int = 0
 
 
 def _json_bytes(value: dict) -> bytes:
@@ -119,6 +132,99 @@ def _preflight_findings(rule_id: str, passed: bool, findings: tuple[RedlineFindi
     return findings
 
 
+def _reconcile_review_decisions_for_report(
+    workspace: Path,
+    artifacts: QualityArtifactStore,
+    manifest: dict,
+    report: dict,
+) -> dict:
+    """Reconcile a SHA-256-bound `review_decisions.json` read-only onto a verified report."""
+    draft_sha = manifest.get("inputs", {}).get("final_bilingual_draft", {}).get("sha256")
+    report_sha = manifest.get("outputs", {}).get("qc_report_json", {}).get("sha256")
+    if not draft_sha or not report_sha:
+        return report
+    review = load_bound_review_decisions(
+        workspace,
+        artifacts,
+        asset_id=report["asset_id"],
+        final_bilingual_draft_sha256=draft_sha,
+        qc_report_sha256=report_sha,
+    )
+    if review is None:
+        return report
+
+    raw_redlines = dict(report.get("raw_redlines") or report["redlines"])
+    effective_redlines = dict(raw_redlines)
+    resolved_targets = review.resolved_s0_targets()
+    resolved_cards = {item.card_id for item in review.decisions if item.resolves_s0_redline}
+    card_by_id = {
+        str(card["card_id"]): card
+        for card in (report.get("review_queue", {}).get("all_cards") or ())
+        if isinstance(card, Mapping) and "card_id" in card
+    }
+
+    findings = report.get("findings") or ()
+    unresolved_s0 = 0
+    for rule_id in ENGINEERING_REDLINE_IDS:
+        if raw_redlines.get(rule_id) == "FAIL":
+            unresolved_s0 += max(1, sum(1 for f in findings if f.get("rule_id") == rule_id))
+    if raw_redlines.get("R7") == "FAIL":
+        unresolved_s0 += max(1, sum(1 for f in findings if f.get("rule_id") == "R7"))
+
+    for rule_id in CONTENT_REDLINE_IDS:
+        rule_findings = [f for f in findings if f.get("rule_id") == rule_id]
+        if not rule_findings:
+            effective_redlines[rule_id] = "PASS"
+            continue
+        remaining = 0
+        for f in rule_findings:
+            cid = f.get("cue_id")
+            details = f.get("details") if isinstance(f.get("details"), Mapping) else {}
+            detail_cids = [c for c in (details.get("cue_ids") or ()) if isinstance(c, str)]
+            matched = (
+                (rule_id, cid) in resolved_targets
+                or (rule_id, None) in resolved_targets
+                or any((rule_id, dcid) in resolved_targets for dcid in detail_cids)
+            )
+            if not matched:
+                for card_id_key in resolved_cards:
+                    card = card_by_id.get(card_id_key)
+                    if card and rule_id in (card.get("rule_ids") or ()) and (
+                        cid is None or cid in (card.get("cue_ids") or ())
+                    ):
+                        matched = True
+                        break
+            if not matched:
+                remaining += 1
+        unresolved_s0 += remaining
+        effective_redlines[rule_id] = "FAIL" if remaining > 0 else "WAIVED"
+
+    hard_passed = "FAIL" not in effective_redlines.values()
+    s1_lint_total = int(report.get("s1_lint", {}).get("total", 0))
+    if not hard_passed:
+        gate_status = "BLOCKED"
+    elif review.signoff is not None and review.signoff.decision == "approved":
+        gate_status = "READY"
+    elif s1_lint_total > 0 or any(v == "WAIVED" for v in effective_redlines.values()):
+        gate_status = "REVIEW_NEEDED"
+    else:
+        gate_status = "READY"
+
+    cards = report.get("review_queue", {}).get("all_cards") or ()
+    auto_s0 = [f for f in findings if f.get("rule_id") != "R7"]
+    metrics_snapshot = compute_review_metrics_snapshot(cards, review.decisions, auto_s0)
+
+    return {
+        **report,
+        "redlines": effective_redlines,
+        "hard_redline_passed": hard_passed,
+        "unresolved_s0_count": unresolved_s0,
+        "gate_status": gate_status,
+        "review_metrics": metrics_snapshot,
+        "review_decisions_bound": True,
+    }
+
+
 def _result(workspace: Path, report: dict, *, reused: bool, writes: int) -> QualityInspectionRunResult:
     return QualityInspectionRunResult(
         status="reused" if reused else "succeeded",
@@ -133,6 +239,8 @@ def _result(workspace: Path, report: dict, *, reused: bool, writes: int) -> Qual
         clip_count=len(report["clips"]),
         finding_count=len(report["findings"]),
         writes=writes,
+        gate_status=report.get("gate_status", "READY" if report["hard_redline_passed"] else "BLOCKED"),
+        unresolved_s0_count=int(report.get("unresolved_s0_count", 0)),
     )
 
 
@@ -153,7 +261,8 @@ class QualityInspectionWorkflow:
         self.output_root = output_root
 
     def execute(
-        self, *, asset_id: str, srt_processing_manifest_path: str, overwrite: bool = False,
+        self, *, asset_id: str, srt_processing_manifest_path: str,
+        overwrite: bool = False, render_clips: bool = True,
     ) -> QualityInspectionRunResult:
         workspace = self._workspace(asset_id, srt_processing_manifest_path)
         render_args = {
@@ -170,7 +279,8 @@ class QualityInspectionWorkflow:
                 if self.render_preflight is not None and profile_hash is not None:
                     if _profile_hash(self.render_preflight(**render_args)) != profile_hash:
                         raise ValueError("Rendering profile differs from the published QC profile.")
-                return _result(workspace, report, reused=True, writes=0)
+                reconciled = _reconcile_review_decisions_for_report(workspace, self.artifacts, manifest, report)
+                return _result(workspace, reconciled, reused=True, writes=0)
 
             category = "input_invalid"
             inputs = load_qc_inputs(asset_id, srt_processing_manifest_path, self.artifacts, self.output_root)
@@ -195,52 +305,124 @@ class QualityInspectionWorkflow:
                                               cue.cue_id for cue in inputs.cues if cue.chinese_display_group_id is not None
                                           ),
                                       ))
+
+            # ADR-0041 R8-R13 deterministic content & timing S0 redlines
+            r8 = evaluate_r8_zh_untranslated_ascii(inputs.cues)
+            r9 = evaluate_r9_dirty_source_artifact(inputs.cues)
+            r10 = evaluate_r10_large_official_drop(
+                inputs.fusion_data, inputs.cues, confirmed_drop_keys=inputs.confirmed_official_drops,
+            )
+            r11, s1_pause_signals = evaluate_r11_severe_internal_pause(inputs.alignment_data, inputs.cues)
+            r12 = evaluate_r12_verified_number_mismatch(inputs.cues)
+            r13 = evaluate_r13_pass1_refiner_fallback(inputs.postprocessing_report, inputs.postprocessing_diffs)
+
             profile_hash = _profile_hash(preflight)
             fingerprint = asdict(ConfigFingerprint(
                 inputs.chunking_version, inputs.translation_prompt_version, inputs.postprocessing_version,
                 preflight.profile_summary,
             ))
-            summary = build_redline_summary(r1, r2, r3, r4, r5, r6)
 
             category = "publication_failed"
-            stats = compute_distributions_and_kpis(inputs.cues, inputs.media_data, metrics,
-                                                   inputs.postprocessing_report, inputs.srt_report)
+            initial_chunk_count = len(inputs.chunks_data.get("chunks") or ())
+            stats = compute_distributions_and_kpis(
+                inputs.cues, inputs.media_data, metrics, inputs.postprocessing_report, inputs.srt_report,
+                fusion_data=inputs.fusion_data, initial_chunk_count=initial_chunk_count,
+            )
+            summary = build_redline_summary(
+                r1, r2, r3, r4, r5, r6,
+                r8_findings=r8, r9_findings=r9, r10_findings=r10,
+                r11_findings=r11, r12_findings=r12, r13_findings=r13,
+                s1_lint_count=stats["s1_lint"]["total"],
+            )
+            health_funnel = build_health_funnel(
+                direct_metrics=stats["direct_metrics"],
+                outcome_metrics=stats["outcome_metrics"],
+                redlines=summary["redlines"],
+                findings=summary["findings"],
+                s1_lint=stats["s1_lint"],
+                s1_pause_signals=s1_pause_signals,
+            )
+            review_queue = build_review_queue(
+                asset_id=asset_id,
+                duration_ms=inputs.duration_ms,
+                cues=inputs.cues,
+                alignment_sentences=inputs.sentences,
+                cue_metrics=metrics,
+                findings=summary["findings"],
+                s1_lint_findings=stats["s1_lint"]["findings"],
+                s1_pause_signals=s1_pause_signals,
+                fusion_data=inputs.fusion_data,
+                aligned_asr_data=inputs.aligned_asr_data,
+                postprocessing_report=inputs.postprocessing_report,
+                postprocessing_diffs=inputs.postprocessing_diffs,
+            )
+            review_metrics = compute_review_metrics_snapshot(
+                review_queue["all_cards"], (), [f for f in summary["findings"] if f.get("rule_id") != "R7"],
+            )
             history = self.history_scanner.scan(asset_id=asset_id, output_root=self.output_root,
                                                 current_workspace=str(workspace))
             comparison = compute_history_comparison(stats["kpis"], stats["distributions"], fingerprint, history)
-            candidates = select_preview_clips(
-                asset_id=asset_id, duration_ms=inputs.duration_ms, cues=inputs.cues, alignment_sentences=inputs.sentences,
-                cue_metrics=metrics, style_hits=stats["distributions"]["style_violations"]["hits"],
-                number_mismatch_hits=find_number_mismatch_cues(inputs.cues), postprocessing_windows=inputs.postprocessing_diffs,
-            )
+
             staging = self._staging(workspace)
             category = "clip_render_failed"
             preview_error = None
-            try:
-                clips = self._render_clips(staging, candidates, inputs.cues, render_args)
-            except ValueError as error:
-                if preflight.r5_passed and preflight.r6_passed:
-                    raise
+            clips_skipped = False
+            if render_clips:
+                candidates = select_preview_clips(
+                    asset_id=asset_id, duration_ms=inputs.duration_ms, cues=inputs.cues,
+                    alignment_sentences=inputs.sentences, cue_metrics=metrics,
+                    style_hits=stats["s1_lint"]["hits"], number_mismatch_hits=[],
+                    postprocessing_windows=inputs.postprocessing_diffs,
+                    review_queue=review_queue,
+                )
+                try:
+                    clips = self._render_clips(staging, candidates, inputs.cues, render_args)
+                except ValueError as error:
+                    if preflight.r5_passed and preflight.r6_passed:
+                        raise
+                    clips = []
+                    preview_error = str(error)
+            else:
                 clips = []
-                preview_error = str(error)
+                clips_skipped = True
 
             category = "publication_failed"
             report = {
-                "schema_version": _REPORT_SCHEMA, "asset_id": asset_id, "completed_at": self.clock.now_utc(),
-                **summary, "r7_status": "not_run", "r7_audit": None, "config_fingerprint": fingerprint, **stats,
-                "comparison_summary": comparison, "history_snapshots": [asdict(snapshot) for snapshot in history],
-                "clips": clips, "postprocessing_diffs": inputs.postprocessing_diffs,
+                "schema_version": _REPORT_SCHEMA,
+                "asset_id": asset_id,
+                "completed_at": self.clock.now_utc(),
+                **summary,
+                "r7_status": "not_run",
+                "r7_audit": None,
+                "config_fingerprint": fingerprint,
+                **stats,
+                "health_funnel": health_funnel,
+                "review_queue": review_queue,
+                "review_metrics": review_metrics,
+                "s1_pause_signals": [sig.to_dict() for sig in s1_pause_signals],
+                "comparison_summary": comparison,
+                "history_snapshots": [asdict(snapshot) for snapshot in history],
+                "clips": clips,
+                "postprocessing_diffs": inputs.postprocessing_diffs,
+                "using_reviewed_draft": inputs.using_reviewed_draft,
             }
             if preview_error is not None:
                 report["preview_error"] = preview_error
+            if clips_skipped:
+                report["clips_skipped"] = True
             manifest = {
-                "schema_version": _MANIFEST_SCHEMA, "stage": "quality_inspection", "status": "succeeded",
-                **{key: report[key] for key in _SHARED_FIELDS}, "inputs": inputs.evidence,
+                "schema_version": _MANIFEST_SCHEMA,
+                "stage": "quality_inspection",
+                "status": "succeeded",
+                **{key: report[key] for key in _SHARED_FIELDS},
+                "gate_status": report["gate_status"],
+                "unresolved_s0_count": report["unresolved_s0_count"],
+                "inputs": inputs.evidence,
                 "outputs": {clip["clip_id"]: self._clip_evidence(clip) for clip in clips},
                 "identity": {"qc_version": _QC_VERSION, "profile_sha256": profile_hash, "config_fingerprint": fingerprint},
                 "qc_report_html_path": str(workspace / QC_REPORT_HTML),
             }
-            staged = self._stage_publication(staging, manifest, report, publish_clips=True)
+            staged = self._stage_publication(staging, manifest, report, publish_clips=bool(clips))
             category = "input_invalid"
             if not evidence_matches(self.artifacts, inputs.evidence):
                 raise ValueError("Upstream evidence changed during quality inspection.")
@@ -255,8 +437,9 @@ class QualityInspectionWorkflow:
 
     def verify(self, *, asset_id: str, srt_processing_manifest_path: str) -> QualityInspectionRunResult:
         workspace = self._workspace(asset_id, srt_processing_manifest_path)
-        _, report = self._verified(workspace, asset_id)
-        return _result(workspace, report, reused=True, writes=0)
+        manifest, report = self._verified(workspace, asset_id)
+        reconciled = _reconcile_review_decisions_for_report(workspace, self.artifacts, manifest, report)
+        return _result(workspace, reconciled, reused=True, writes=0)
 
     def refresh_r7(
         self, *, asset_id: str, srt_processing_manifest_path: str, rendered_video_path: str,
@@ -271,13 +454,18 @@ class QualityInspectionWorkflow:
                 raise ValueError("Inconsistent R7 audit status.")
             audit_findings = [finding.to_dict() for finding in _findings("R7", audit.findings)]
             redlines = {**report["redlines"], "R7": _R7_STATES[audit.r7_status]}
+            raw_redlines = {**(report.get("raw_redlines") or report["redlines"]), "R7": _R7_STATES[audit.r7_status]}
             audit_data = {key: getattr(audit, key) for key in (
                 "r7_passed", "r7_status", "color_range", "pixel_format", "audio_hash_match", "audio_duration_match",
                 "source_audio_sha256", "rendered_audio_sha256",
             )}
             audit_data.update(findings=audit_findings, rendered_video_path=str(audit.rendered_video_path))
             updated = {
-                **report, "r7_status": audit.r7_status, "r7_audit": audit_data, "redlines": redlines,
+                **report,
+                "r7_status": audit.r7_status,
+                "r7_audit": audit_data,
+                "redlines": redlines,
+                "raw_redlines": raw_redlines,
                 "hard_redline_passed": "FAIL" not in redlines.values(),
                 "findings": [row for row in report["findings"] if row["rule_id"] != "R7"] + audit_findings,
             }
@@ -367,7 +555,6 @@ class QualityInspectionWorkflow:
             raise ValueError("Staged QC artifact differs from the prepared bytes.")
 
     def _publish(self, staged: dict[str, str], workspace: Path, *, overwrite: bool) -> None:
-        # Publish the manifest last so readers can detect incomplete publication.
         for name, path in staged.items():
             destination = workspace / name
             if destination.resolve() != destination:
@@ -388,8 +575,14 @@ class QualityInspectionWorkflow:
             if identity["qc_version"] != _QC_VERSION or (identity["profile_sha256"] is not None
                                                         and not isinstance(identity["profile_sha256"], str)):
                 raise ValueError("Invalid QC configuration identity.")
-            input_paths = input_artifact_paths(workspace)
-            self._verify_evidence(manifest["inputs"], input_paths, "Input")
+            expected_inputs = input_artifact_paths(workspace)
+            for opt_key in ("transcript_fusion", "aligned_asr", "reviewed_bilingual_draft", "review_decisions"):
+                if opt_key in manifest["inputs"]:
+                    recorded_path = manifest["inputs"][opt_key]["path"]
+                    if Path(recorded_path).parent != workspace:
+                        raise ValueError(f"Input {opt_key} escapes workspace.")
+                    expected_inputs[opt_key] = recorded_path
+            self._verify_evidence(manifest["inputs"], expected_inputs, "Input")
             outputs = manifest["outputs"]
             report_paths = {key: str(workspace / relative) for key, relative in _REPORT_PATHS.items()}
             self._verify_evidence({key: outputs[key] for key in report_paths}, report_paths, "Report", workspace)
@@ -399,8 +592,10 @@ class QualityInspectionWorkflow:
                     or report["config_fingerprint"] != identity["config_fingerprint"]):
                 raise ValueError("QC report differs from the manifest.")
             redlines = report["redlines"]
-            if (redlines.keys() != {f"R{index}" for index in range(1, 8)}
-                    or any(redlines[f"R{index}"] not in ("PASS", "FAIL") for index in range(1, 7))
+            expected_redline_keys = set(ALL_REDLINE_IDS)
+            if (redlines.keys() != expected_redline_keys
+                    or any(redlines[rule] not in ("PASS", "FAIL") for rule in ENGINEERING_REDLINE_IDS)
+                    or any(redlines[rule] not in ("PASS", "FAIL", "WAIVED") for rule in CONTENT_REDLINE_IDS)
                     or redlines["R7"] != _R7_STATES[report["r7_status"]]
                     or report["hard_redline_passed"] is not ("FAIL" not in redlines.values())
                     or not isinstance(report["findings"], list)
@@ -417,9 +612,10 @@ class QualityInspectionWorkflow:
             clips = report["clips"]
             clip_outputs = {clip["clip_id"]: self._clip_evidence(clip) for clip in clips}
             preview_error = report.get("preview_error")
+            clips_skipped = report.get("clips_skipped") is True
             if (not isinstance(clips, list) or len(clip_outputs) != len(clips)
-                    or (not clips and (not isinstance(preview_error, str)
-                                       or all(redlines[rule] == "PASS" for rule in ("R5", "R6"))))
+                    or (not clips and not clips_skipped and (not isinstance(preview_error, str)
+                                                             or all(redlines[rule] == "PASS" for rule in ("R5", "R6"))))
                     or (clips and preview_error is not None)
                     or len({entry["path"] for entry in clip_outputs.values()}) != len(clips)
                     or outputs.keys() != report_paths.keys() | clip_outputs.keys()

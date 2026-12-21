@@ -19,6 +19,7 @@ def test_contract_b_public_exports():
         "STAGES", "MediaSelection", "PipelineCommand", "PipelinePlan", "StagePlan", "StageInspection",
         "AssetBusyError", "build_pipeline_handler", "RunIdentity", "StageVerificationEntry",
         "WorkspaceVerificationSummary", "load_latest_run_identity", "inspect_workspace_stages",
+        "build_review_workbench",
     }
     assert set(interfaces.__all__) == exports
     assert all(hasattr(interfaces, name) for name in exports)

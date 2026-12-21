@@ -460,11 +460,101 @@ def test_r6_deduplicates_by_cue_and_code(metric):
 
 def test_redline_summary_defaults_to_not_run_for_r7():
     result = build_redline_summary((), (), (), (), (), ())
-    assert result == {
-        "hard_redline_passed": True,
-        "redlines": {f"R{index}": "PASS" for index in range(1, 7)} | {"R7": "NOT_RUN"},
-        "findings": [],
+    expected_redlines = {
+        **{f"R{index}": "PASS" for index in range(1, 7)},
+        "R7": "NOT_RUN",
+        **{f"R{index}": "PASS" for index in range(8, 14)},
     }
+    assert result["hard_redline_passed"] is True
+    assert result["redlines"] == expected_redlines
+    assert result["raw_redlines"] == expected_redlines
+    assert result["unresolved_s0_count"] == 0
+    assert result["gate_status"] == "READY"
+    assert result["findings"] == []
+
+
+def test_r8_r9_r10_r11_r12_r13_deterministic_redlines_and_waiver():
+    from archive_core.interfaces.review import ReviewCardDecisionDTO, ReviewDecisionsDTO
+    from quality_inspection.domain.models import CueRecord
+    from quality_inspection.domain.redlines import (
+        evaluate_r8_zh_untranslated_ascii,
+        evaluate_r9_dirty_source_artifact,
+        evaluate_r10_large_official_drop,
+        evaluate_r11_severe_internal_pause,
+        evaluate_r12_verified_number_mismatch,
+        evaluate_r13_pass1_refiner_fallback,
+    )
+
+    cues = (
+        CueRecord("c1", ("w1", "w2"), ("s1",), "Our warns approach", "我觉得warns是对的做法", 0, 2000, 2000, ("k1",)),
+        CueRecord("c2", ("w3",), ("s2",), "Visit berkshirehathaway.com", "请访问berkshirehathaway.com和Zoom", 2100, 4000, 4000, ("k2",)),
+        CueRecord("c3", ("w4",), ("s3",), "less credibility>' (CEO)", "可信度低得多", 4100, 6000, 6000, ("k3",)),
+        CueRecord("c4", ("w5",), ("s4",), "Mind is good as ever", "他的思维一如既往地敏锐，跑这一趟，花一段时间，一切顺利", 6100, 9000, 9000, ("k4",)),
+        CueRecord("c5", ("w6",), ("s5",), "Revenue rose 15% to $20 billion", "营收增长5%至20亿美元", 9100, 12000, 12000, ("k5",)),
+    )
+    r8 = evaluate_r8_zh_untranslated_ascii(cues)
+    assert [f.cue_id for f in r8] == ["c1"]
+    assert r8[0].details["tokens"] == ["warns"]
+
+    r9 = evaluate_r9_dirty_source_artifact(cues)
+    assert [f.cue_id for f in r9] == ["c3"]
+
+    r12 = evaluate_r12_verified_number_mismatch(cues)
+    assert [f.cue_id for f in r12] == ["c5"]  # c4 idioms/虚指 "一" has 0 FPs!
+
+    # R10 large official drop (>= 4 content words) + ADR-0042 pre-translation confirmation
+    fusion = {
+        "official_tokens": [
+            {"id": "ot1", "text": "Hello"},
+            {"id": "ot2", "text": "Lidor"},
+            {"id": "ot3", "text": "Zloof,"},
+            {"id": "ot4", "text": "Yossi"},
+            {"id": "ot5", "text": "Zloof,"},
+            {"id": "ot6", "text": "and"},
+            {"id": "ot7", "text": "Dan"},
+            {"id": "ot8", "text": "Gorfung."},
+        ],
+        "words": [{"id": "w1", "text": "Hello", "start_ms": 0, "end_ms": 500, "official_token_ids": ["ot1"]}],
+        "excluded_official": [{"official_token_ids": ["ot2", "ot3", "ot4", "ot5", "ot6", "ot7", "ot8"], "reason": "unaligned"}],
+    }
+    r10 = evaluate_r10_large_official_drop(fusion, cues)
+    assert len(r10) == 1 and r10[0].cue_id == "c1"
+    assert evaluate_r10_large_official_drop(fusion, cues, confirmed_drop_keys=frozenset({"ot2..ot8"})) == ()
+
+    # R11: lead-word pause >= 2.5s -> S0; mid-cue 2.8s -> S1 only (NOT S0); mid-cue >= 3.5s -> S0
+    alignment = {
+        "words": [
+            {"id": "w1", "text": "And", "start_ms": 0, "end_ms": 200},
+            {"id": "w2", "text": "then", "start_ms": 2900, "end_ms": 3200},  # lead-word 2.7s -> S0
+            {"id": "w3", "text": "We", "start_ms": 4000, "end_ms": 4200},
+            {"id": "w4", "text": "think", "start_ms": 4300, "end_ms": 4600},
+            {"id": "w5", "text": "carefully", "start_ms": 7400, "end_ms": 7900},  # mid-cue 2.8s -> S1 only!
+        ]
+    }
+    pause_cues = (
+        CueRecord("c1", ("w1", "w2"), ("s1",), "And then", "然后", 0, 3200, 3200, ("k1",)),
+        CueRecord("c2", ("w3", "w4", "w5"), ("s2",), "We think carefully", "我们仔细思考", 4000, 7900, 7900, ("k2",)),
+    )
+    r11_s0, s1_pauses = evaluate_r11_severe_internal_pause(alignment, pause_cues)
+    assert [f.cue_id for f in r11_s0] == ["c1"]
+    assert [s.cue_id for s in s1_pauses] == ["c2"]
+
+    # R13 fallback
+    r13 = evaluate_r13_pass1_refiner_fallback({"windows": [{"window_id": "win1", "retained_initial_draft": True}]})
+    assert len(r13) == 1 and r13[0].code == "pass1_refiner_fallback"
+
+    # Waiver reconciles content redlines R8-R13 while keeping R1-R6 non-waivable
+    waiver = ReviewDecisionsDTO(
+        asset_id="cnbc:2020:part2",
+        qc_report_sha256="a" * 64,
+        final_bilingual_draft_sha256="b" * 64,
+        decisions=(
+            ReviewCardDecisionDTO("must_001", "must_review", ("c1",), "waive", rule_ids=("R8",)),
+        ),
+    )
+    summary = build_redline_summary((), (), (), (), (), (), r8_findings=r8, review_decisions=waiver)
+    assert summary["redlines"]["R8"] == "WAIVED"
+    assert summary["hard_redline_passed"] is True
 
 
 @pytest.mark.parametrize("rule", range(1, 7))

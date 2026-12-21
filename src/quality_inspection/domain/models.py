@@ -1,6 +1,8 @@
-"""Data passed into and returned by the quality inspection rules."""
+"""Data passed into and returned by the quality inspection rules (ADR-0041)."""
 
-from dataclasses import dataclass
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,27 @@ class RedlineFinding:
         if self.details is not None:
             result["details"] = self.details
         return result
+
+
+@dataclass(frozen=True)
+class InternalPauseSignal:
+    """Mid-cue internal silence span (`[2.5s, 3.5s)` S1 signal or S0 R11 trap)."""
+
+    cue_id: str
+    start_ms: int
+    end_ms: int
+    pause_word_index: int
+    left_word: str
+    right_word: str
+    pause_start_ms: int
+    pause_end_ms: int
+    gap_ms: int
+    is_lead_word_trap: bool
+    word_count: int
+    severity: str  # "s0" or "s1"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -77,6 +100,7 @@ class PreviewClipCandidate:
     output_filename: str
     cue_ids: tuple[str, ...]
     trigger_codes: tuple[str, ...]
+    risk_score: float = 0.0
 
 
 @dataclass(frozen=True)

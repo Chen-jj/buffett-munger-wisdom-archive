@@ -14,6 +14,8 @@ from typing import Mapping, Sequence
 from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId, ArtifactType, canonical_filename
 from archive_core.interfaces import (
+    FusionReviewItemDTO,
+    FusionReviewPacketDTO,
     MatchType,
     SpeakerLabelSource,
     StructuredTranscriptDTO,
@@ -27,6 +29,7 @@ from transcription.domain import (
     AlignmentTimingSource,
     ExcludedOfficialTokens,
     FusionMode,
+    IgnoredContentKind,
     IgnoredOfficialContent,
     LocalAlignmentValidation,
     LocalValidationStatus,
@@ -36,9 +39,25 @@ from transcription.domain import (
     OfficialAlignmentConfig,
     OfficialTranscriptToken,
     TranscriptFusionArtifact,
+    VadArtifact,
     aligned_timing_source,
     build_official_tokens,
     normalize_token,
+)
+from transcription.domain.arbiter import (
+    ArbiterStatus,
+    ArbiterToken,
+    FusionArbiterConfig,
+    count_content_words,
+    detect_no_transcript_anomalies,
+    detect_no_transcript_divergences,
+    expand_inflated_neighbors,
+    extract_anchored_conflict_substring,
+    has_segment_tail_repetition_echo,
+    is_high_risk_fact_flip,
+    is_spoken_equivalent,
+    is_trivial_filler_or_function_diff,
+    resolve_three_tier_word_timing,
 )
 from transcription.domain.fusion import (
     ExcludedAsrWord,
@@ -53,8 +72,10 @@ from transcription.domain.fusion import (
     numeric_clock_equivalent,
     official_surface_text,
     same_official_person,
+    spoken_equivalence_units,
 )
 from transcription.domain.fusion_acoustics import AcousticCandidateEvidence
+from transcription.domain.phonemes import evaluate_proper_noun_phoneme_guardrail
 from transcription.domain.sentences import SentenceBoundaryPolicy, is_sentence_terminal
 
 from .alignment import ForcedAlignmentResult
@@ -66,6 +87,7 @@ from .audio_asr import (
     _cache_key,
 )
 from .fusion_context import ContextualComparison, contextual_comparison
+from .fusion_review import build_span_key
 from .observability import (
     EventCode,
     EventSeverity,
@@ -75,6 +97,7 @@ from .observability import (
 from .ports import (
     ChecksumService,
     OfficialTranscriptAligner,
+    SecondaryAsrArbiter,
     TranscriptionArtifactStore,
 )
 
@@ -114,6 +137,8 @@ class TranscriptFusionResult:
     artifact: TranscriptFusionArtifact | None
     used_official: bool
     cache_hit: bool
+    review_packet_path: str | None = None
+    review_packet: FusionReviewPacketDTO | None = None
 
 
 class FusionInputValidationError(RuntimeError):
@@ -157,6 +182,9 @@ class _FusionBuild:
     exclusions: tuple[ExcludedOfficialTokens, ...]
     validations: tuple[LocalAlignmentValidation, ...]
     excluded_asr: tuple[ExcludedAsrWord, ...]
+    review_items: tuple[FusionReviewItemDTO, ...] = ()
+    retired_asides: tuple[IgnoredOfficialContent, ...] = ()
+    retired_aside_token_ids: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -516,7 +544,11 @@ def _align_local_region(
         return tuple(_MappingPlan(MatchType.ASR_ONLY, (index,), ())
                      for index in range(asr_start, asr_end))
     if not asr_count:
-        if not bilateral and official_count > matching.max_official_only_words:
+        non_aside_count = sum(
+            1 for idx in range(official_start, official_end)
+            if not official[idx].candidate_aside
+        )
+        if not bilateral and non_aside_count > matching.max_official_only_words:
             raise FusionFailure(
                 "large unmatched region lacks reliable monotonic bilateral anchors",
                 official_token_ids=tuple(token.id for token in official[official_start:official_end]),
@@ -654,8 +686,11 @@ def _align_local_region(
             )
         if relative_official < official_count:
             official_index = official_start + relative_official
+            # Stage-2 aside policy: zero DP drop penalty on candidate_aside tokens so unspoken
+            # parentheticals never distort adjacent spoken word alignments.
+            aside_cost = 0 if official[official_index].candidate_aside else 30
             add_choice(
-                30,
+                aside_cost,
                 5,
                 _MappingPlan(MatchType.OFFICIAL_ONLY, (), (official_index,)),
                 relative_asr,
@@ -668,17 +703,22 @@ def _align_local_region(
 
     _, plans = solve(0, 0)
     unmatched = sum(
-        len(plan.asr_indices) + len(plan.official_indices)
+        len(plan.asr_indices) + sum(1 for i in plan.official_indices if not official[i].candidate_aside)
         for plan in plans
         if plan.match_type in {MatchType.ASR_ONLY, MatchType.OFFICIAL_ONLY}
     )
     has_official_gap = any(
-        plan.match_type is MatchType.OFFICIAL_ONLY for plan in plans
+        plan.match_type is MatchType.OFFICIAL_ONLY
+        and any(not official[i].candidate_aside for i in plan.official_indices)
+        for plan in plans
     )
     has_asr_gap = any(plan.match_type is MatchType.ASR_ONLY for plan in plans)
     if not bilateral and has_official_gap and (
-        sum(len(plan.official_indices) for plan in plans
-            if plan.match_type is MatchType.OFFICIAL_ONLY) > matching.max_official_only_words
+        sum(
+            sum(1 for i in plan.official_indices if not official[i].candidate_aside)
+            for plan in plans
+            if plan.match_type is MatchType.OFFICIAL_ONLY
+        ) > matching.max_official_only_words
         or (
             has_asr_gap
             and unmatched > matching.max_unanchored_conflict_words
@@ -811,13 +851,91 @@ class TranscriptFusionService:
         artifacts: TranscriptionArtifactStore,
         events: TranscriptionEventSink,
         official_aligner: OfficialTranscriptAligner | None = None,
+        arbiter: SecondaryAsrArbiter | None = None,
+        arbiter_config: FusionArbiterConfig | None = None,
         output_root: str = "output",
     ) -> None:
         self.checksum = checksum
         self.artifacts = artifacts
         self.events = events
         self.official_aligner = official_aligner
+        self.arbiter = arbiter
+        self.arbiter_config = arbiter_config or FusionArbiterConfig(enabled=arbiter is not None)
         self.output_root = output_root
+
+    @property
+    def _arbiter_active(self) -> bool:
+        return self.arbiter is not None and self.arbiter_config.enabled
+
+    @staticmethod
+    def _is_hex_sha256(value: str | None) -> bool:
+        return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+    def _load_vad_regions(self, workspace: Path) -> tuple:
+        vad_path = str(workspace / canonical_filename(ArtifactType.VAD))
+        if not self.artifacts.exists(vad_path):
+            return ()
+        try:
+            return VadArtifact.from_dict(self.artifacts.read_json(vad_path)).regions
+        except Exception:
+            return ()
+
+    def _persist_review_packet(
+        self,
+        *,
+        workspace: Path,
+        manifest: AudioVadAsrCacheManifest,
+        manifest_path: str,
+        asset_id: AssetId,
+        audio_sha256: str,
+        aligned_asr_sha256: str,
+        transcript_fusion_sha256: str | None,
+        mode: str,
+        audio_duration_ms: int,
+        items: Sequence[FusionReviewItemDTO],
+        cache_key: str,
+        overwrite: bool,
+    ) -> tuple[str | None, FusionReviewPacketDTO | None]:
+        if not (
+            self._is_hex_sha256(audio_sha256)
+            and self._is_hex_sha256(aligned_asr_sha256)
+            and (transcript_fusion_sha256 is None or self._is_hex_sha256(transcript_fusion_sha256))
+        ):
+            return None, None
+        packet = FusionReviewPacketDTO(
+            asset_id=asset_id.value,
+            audio_sha256=audio_sha256,
+            aligned_asr_sha256=aligned_asr_sha256,
+            transcript_fusion_sha256=transcript_fusion_sha256,
+            mode=mode,
+            arbiter_enabled=self._arbiter_active,
+            audio_duration_ms=audio_duration_ms,
+            items=tuple(items),
+            summary={
+                "total_items": len(items),
+                "s0_items": sum(1 for i in items if i.severity == "s0"),
+                "s1_items": sum(1 for i in items if i.severity == "s1"),
+                "trigger_counts": {
+                    code: sum(1 for i in items if code in i.trigger_codes)
+                    for code in ("F1", "F2", "F3", "F4", "F5")
+                },
+            },
+        )
+        packet_path = str(workspace / canonical_filename(ArtifactType.FUSION_REVIEW_PACKET))
+        self.artifacts.write_json(packet_path, packet.to_dict(), overwrite=True)
+        manifest.records["fusion_review_packet"] = CacheRecord(
+            path=packet_path,
+            size_bytes=self.artifacts.size(packet_path),
+            sha256=self.checksum.sha256(packet_path),
+            cache_key=cache_key,
+            provenance={
+                "mode": mode,
+                "arbiter_enabled": self._arbiter_active,
+                "item_count": len(items),
+            },
+        )
+        self.artifacts.write_json(manifest_path, manifest.to_dict(), overwrite=True)
+        return packet_path, packet
 
     def execute(
         self,
@@ -835,6 +953,7 @@ class TranscriptFusionService:
         asset_id, manifest, aligned_record, audio_path = self._validate_alignment(
             aligned
         )
+        audio_record = manifest.records["audio"]
         workspace = build_asset_workspace(asset_id, self.output_root)
         chapters_path = str(
             workspace / canonical_filename(ArtifactType.CHAPTERS)
@@ -845,13 +964,47 @@ class TranscriptFusionService:
                     "canonical chapters.json exists but no official input was supplied"
                 )
             words = identity_fusion_words(aligned.artifact)
+            vad_regions = self._load_vad_regions(workspace)
+            review_items = self._build_no_official_review_items(
+                asset_id=asset_id,
+                audio_path=audio_path,
+                audio_sha256=audio_record.sha256,
+                aligned=aligned.artifact,
+                vad_regions=vad_regions,
+            )
+            packet_cache_key = _cache_key(
+                "fusion_review_packet.no_official.v1",
+                {
+                    "aligned_asr_sha256": aligned_record.sha256,
+                    "arbiter_enabled": self._arbiter_active,
+                    "arbiter": self.arbiter.identity.to_dict() if self._arbiter_active else None,
+                },
+            )
+            packet_path, packet = self._persist_review_packet(
+                workspace=workspace,
+                manifest=manifest,
+                manifest_path=aligned.manifest_path,
+                asset_id=asset_id,
+                audio_sha256=audio_record.sha256,
+                aligned_asr_sha256=aligned_record.sha256,
+                transcript_fusion_sha256=None,
+                mode="no_official",
+                audio_duration_ms=aligned.artifact.audio_duration_ms,
+                items=review_items,
+                cache_key=packet_cache_key,
+                overwrite=selected_policy.overwrite,
+            )
             self._emit(
                 asset_id,
                 EventCode.FUSION_NO_OFFICIAL,
                 EventSeverity.INFO,
                 action="use_aligned_asr_identity",
                 reason="no canonical official transcript exists",
-                details={"word_count": len(words)},
+                details={
+                    "word_count": len(words),
+                    "arbiter_enabled": self._arbiter_active,
+                    "review_item_count": len(review_items),
+                },
             )
             return TranscriptFusionResult(
                 path=None,
@@ -860,6 +1013,8 @@ class TranscriptFusionService:
                 artifact=None,
                 used_official=False,
                 cache_hit=False,
+                review_packet_path=packet_path,
+                review_packet=packet,
             )
 
         if (self.official_aligner is None) != (official_alignment_config is None):
@@ -878,14 +1033,23 @@ class TranscriptFusionService:
         fusion_path = str(
             workspace / canonical_filename(ArtifactType.TRANSCRIPT_FUSION)
         )
+        arbiter_cache_fields = (
+            {
+                "arbiter": self.arbiter.identity.to_dict(),
+                "arbiter_config": self.arbiter_config.to_dict(),
+            }
+            if self._arbiter_active
+            else {"arbiter": None, "arbiter_enabled": False}
+        )
         cache_key = _cache_key(
-            "transcript_fusion.v3",
+            "transcript_fusion.v4",
             {
                 "aligned_asr_sha256": aligned_record.sha256,
                 "chapters_sha256": chapters_sha256,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
                 **speaker_policy,
+                **arbiter_cache_fields,
                 "sentence_tail_punctuation": "asr-sentence-tail.v3",
                 "official_aligner": (
                     self.official_aligner.identity.to_dict()
@@ -917,6 +1081,13 @@ class TranscriptFusionService:
                 reason="fusion manifest, cache key, size, and checksum verified",
                 details={"cache_key": cache_key},
             )
+            cached_packet_path = str(workspace / canonical_filename(ArtifactType.FUSION_REVIEW_PACKET))
+            cached_packet: FusionReviewPacketDTO | None = None
+            if self.artifacts.exists(cached_packet_path):
+                try:
+                    cached_packet = FusionReviewPacketDTO.from_dict(self.artifacts.read_json(cached_packet_path))
+                except Exception:
+                    cached_packet = None
             return TranscriptFusionResult(
                 path=fusion_path,
                 manifest_path=aligned.manifest_path,
@@ -924,6 +1095,8 @@ class TranscriptFusionService:
                 artifact=cached,
                 used_official=True,
                 cache_hit=True,
+                review_packet_path=cached_packet_path if cached_packet is not None else None,
+                review_packet=cached_packet,
             )
         if self.artifacts.exists(fusion_path) and not selected_policy.overwrite:
             raise ExistingTranscriptionArtifactConflict(
@@ -951,6 +1124,7 @@ class TranscriptFusionService:
                 official_alignment_config,
                 aligned.artifact.audio_duration_ms,
                 warn_asr_only=bool(official_tokens),
+                audio_sha256=audio_record.sha256,
             )
         except FusionFailure as error:
             self._emit(
@@ -967,9 +1141,39 @@ class TranscriptFusionService:
             )
             raise
 
-        words = list(build.words)
+        # Stage-2 aside retirement: remove unspoken candidate_aside tokens from official_tokens
+        # into ignored_content and cleanly reindex remaining ot1..otN so R10 never false-alarms.
+        final_official_tokens = official_tokens
+        final_ignored_content = ignored_content + build.retired_asides
+        final_words = list(build.words)
+        final_exclusions = build.exclusions
+        final_validations = build.validations
+        final_review_items = build.review_items
+        final_sentence_spans = _official_sentence_spans(
+            aligned.artifact.words, official_tokens, plans, build.excluded_asr, selected_matching,
+        )
+        if build.retired_aside_token_ids:
+            (
+                final_official_tokens,
+                final_words_tuple,
+                final_exclusions,
+                final_validations,
+                final_sentence_spans,
+                final_review_items,
+            ) = self._compact_retired_asides(
+                official_tokens=official_tokens,
+                retired_ids=build.retired_aside_token_ids,
+                words=tuple(final_words),
+                exclusions=final_exclusions,
+                validations=final_validations,
+                sentence_spans=final_sentence_spans,
+                review_items=final_review_items,
+            )
+            final_words = list(final_words_tuple)
+
+        words = final_words
         for edit in asr_sentence_tail_edits(
-            build.words, aligned.artifact.words, official_tokens, build.exclusions
+            tuple(words), aligned.artifact.words, final_official_tokens, final_exclusions
         ):
             left_index, right_index = edit.left_index, edit.right_index
             left, right = words[left_index], words[right_index]
@@ -1020,15 +1224,13 @@ class TranscriptFusionService:
                 else None
             ),
             official_alignment_config=official_alignment_config,
-            official_tokens=official_tokens,
-            ignored_content=ignored_content,
+            official_tokens=final_official_tokens,
+            ignored_content=final_ignored_content,
             words=tuple(words),
-            excluded_official=build.exclusions,
-            local_validations=build.validations,
+            excluded_official=final_exclusions,
+            local_validations=final_validations,
             cache_key=cache_key,
-            official_sentence_spans=_official_sentence_spans(
-                aligned.artifact.words, official_tokens, plans, build.excluded_asr, selected_matching,
-            ),
+            official_sentence_spans=final_sentence_spans,
             excluded_asr=build.excluded_asr,
         )
         artifact.validate_asr_coverage(aligned.artifact.words)
@@ -1037,15 +1239,17 @@ class TranscriptFusionService:
             artifact.to_dict(),
             overwrite=selected_policy.overwrite,
         )
+        fusion_sha256 = self.checksum.sha256(fusion_path)
         record = CacheRecord(
             path=fusion_path,
             size_bytes=self.artifacts.size(fusion_path),
-            sha256=self.checksum.sha256(fusion_path),
+            sha256=fusion_sha256,
             cache_key=cache_key,
             provenance={
                 "aligned_asr_sha256": aligned_record.sha256,
                 "chapters_sha256": chapters_sha256,
                 **speaker_policy,
+                **arbiter_cache_fields,
                 "normalization": selected_normalization.to_dict(),
                 "matching": selected_matching.to_dict(),
                 "official_aligner": (
@@ -1064,6 +1268,20 @@ class TranscriptFusionService:
         self.artifacts.write_json(
             aligned.manifest_path, manifest.to_dict(), overwrite=True
         )
+        packet_path, packet = self._persist_review_packet(
+            workspace=workspace,
+            manifest=manifest,
+            manifest_path=aligned.manifest_path,
+            asset_id=asset_id,
+            audio_sha256=audio_record.sha256,
+            aligned_asr_sha256=aligned_record.sha256,
+            transcript_fusion_sha256=fusion_sha256,
+            mode="official",
+            audio_duration_ms=aligned.artifact.audio_duration_ms,
+            items=final_review_items,
+            cache_key=cache_key,
+            overwrite=selected_policy.overwrite,
+        )
         self._emit(
             asset_id,
             EventCode.FUSION_COMPLETED,
@@ -1072,11 +1290,13 @@ class TranscriptFusionService:
             reason="official transcript mappings and exclusions were validated",
             details={
                 "word_count": len(artifact.words),
-                "official_word_count": len(official_tokens),
+                "official_word_count": len(final_official_tokens),
                 "excluded_official_count": sum(
                     len(item.official_token_ids)
                     for item in artifact.excluded_official
                 ),
+                "arbiter_enabled": self._arbiter_active,
+                "review_item_count": len(final_review_items),
                 "cache_key": cache_key,
             },
         )
@@ -1087,7 +1307,132 @@ class TranscriptFusionService:
             artifact=artifact,
             used_official=True,
             cache_hit=False,
+            review_packet_path=packet_path,
+            review_packet=packet,
         )
+
+    @staticmethod
+    def _compact_retired_asides(
+        *,
+        official_tokens: tuple[OfficialTranscriptToken, ...],
+        retired_ids: frozenset[str],
+        words: tuple[TimedWordDTO, ...],
+        exclusions: tuple[ExcludedOfficialTokens, ...],
+        validations: tuple[LocalAlignmentValidation, ...],
+        sentence_spans: tuple[OfficialSentenceSpan, ...],
+        review_items: tuple[FusionReviewItemDTO, ...],
+    ):
+        kept_tokens: list[OfficialTranscriptToken] = []
+        id_map: dict[str, str] = {}
+        for token in official_tokens:
+            if token.id in retired_ids:
+                continue
+            new_id = f"ot{len(kept_tokens) + 1}"
+            id_map[token.id] = new_id
+            kept_tokens.append(replace(token, id=new_id))
+
+        new_words = tuple(
+            replace(word, official_token_ids=tuple(id_map[t] for t in word.official_token_ids if t in id_map))
+            for word in words
+        )
+        new_exclusions = tuple(
+            replace(excl, official_token_ids=remapped)
+            for excl in exclusions
+            if (remapped := tuple(id_map[t] for t in excl.official_token_ids if t in id_map))
+        )
+        new_validations = []
+        for val in validations:
+            remapped_ids = tuple(id_map[t] for t in val.official_token_ids if t in id_map)
+            if not remapped_ids:
+                continue
+            remapped_cands = tuple(
+                replace(c, official_token_id=id_map[c.official_token_id])
+                for c in val.candidates
+                if c.official_token_id in id_map
+            )
+            new_validations.append(replace(val, official_token_ids=remapped_ids, candidates=remapped_cands))
+        new_spans = tuple(
+            OfficialSentenceSpan(span.asr_word_ids, remapped)
+            for span in sentence_spans
+            if (remapped := tuple(id_map[t] for t in span.official_token_ids if t in id_map))
+        )
+        new_review_items = tuple(
+            replace(item, official_token_ids=tuple(id_map[t] for t in item.official_token_ids if t in id_map))
+            for item in review_items
+        )
+        return (
+            tuple(kept_tokens),
+            new_words,
+            new_exclusions,
+            tuple(new_validations),
+            new_spans,
+            new_review_items,
+        )
+
+    def _build_no_official_review_items(
+        self,
+        *,
+        asset_id: AssetId,
+        audio_path: str,
+        audio_sha256: str,
+        aligned: AlignedAsrArtifact,
+        vad_regions: tuple,
+    ) -> tuple[FusionReviewItemDTO, ...]:
+        words = aligned.words
+        if not words:
+            return ()
+        parakeet_tokens: tuple[ArbiterToken, ...] = ()
+        if self._arbiter_active and self.arbiter is not None:
+            parakeet_tokens = self.arbiter.transcribe_full(
+                audio_path,
+                audio_sha256=audio_sha256,
+                duration_ms=aligned.audio_duration_ms,
+                vad_regions=vad_regions,
+            )
+        divergences = detect_no_transcript_divergences(
+            words,
+            parakeet_tokens,
+            vad_regions=vad_regions,
+        )
+        items: list[FusionReviewItemDTO] = []
+        for idx, div in enumerate(divergences, start=1):
+            ctx_before = " ".join(w.text for w in words[max(0, div.start_idx - 10) : div.start_idx])
+            ctx_after = " ".join(w.text for w in words[div.end_idx : min(len(words), div.end_idx + 10)])
+            span_key = build_span_key(div.asr_word_ids, (), div.start_ms, div.end_ms)
+            items.append(
+                FusionReviewItemDTO(
+                    item_id=f"fr{idx:03d}",
+                    span_key=span_key,
+                    trigger_codes=div.trigger_codes,
+                    severity=div.severity,
+                    start_ms=div.start_ms,
+                    end_ms=div.end_ms,
+                    asr_word_ids=div.asr_word_ids,
+                    official_token_ids=(),
+                    whisper_text=div.whisper_text,
+                    parakeet_text=div.parakeet_text if self._arbiter_active else None,
+                    official_text="",
+                    recommended_action="keep_default",
+                    recommended_text=div.whisper_text,
+                    arbiter_status="ok" if self._arbiter_active else "disabled",
+                    context_before=ctx_before,
+                    context_after=ctx_after,
+                    reason=div.reason,
+                )
+            )
+            self._emit(
+                asset_id,
+                EventCode.FUSION_ANOMALY_DETECTED if "F5" in div.trigger_codes or "F4" in div.trigger_codes else EventCode.FUSION_REVIEW_QUEUED,
+                EventSeverity.INFO,
+                action="queue_no_official_review",
+                reason=div.reason,
+                related_ids={"asr_word_ids": ",".join(div.asr_word_ids)},
+                source_text=div.whisper_text or None,
+                result_text=div.parakeet_text or None,
+                start_ms=div.start_ms,
+                end_ms=div.end_ms,
+            )
+        return tuple(items)
 
     def _build_fusion(
         self,
@@ -1102,11 +1447,15 @@ class TranscriptFusionService:
         audio_duration_ms: int,
         *,
         warn_asr_only: bool,
+        audio_sha256: str = "",
     ) -> _FusionBuild:
         words: list[TimedWordDTO] = []
         exclusions: list[ExcludedOfficialTokens] = []
         validations: list[LocalAlignmentValidation] = []
         excluded_asr: list[ExcludedAsrWord] = []
+        review_items: list[FusionReviewItemDTO] = []
+        retired_asides: list[IgnoredOfficialContent] = []
+        retired_aside_ids: set[str] = set()
         adjusted: dict[str, AlignedAsrWord] = {}
         speaker_labels = frozenset(
             token.speaker_label for token in official
@@ -1118,9 +1467,17 @@ class TranscriptFusionService:
             plan = plans[plan_index]
             if plan.match_type not in gap_types:
                 word = self._timed_word_from_plan(words, plan, asr, official)
-                if len(word.asr_word_ids) == 1 and word.asr_word_ids[0] in adjusted:
-                    shared = adjusted[word.asr_word_ids[0]]
-                    word = replace(word, start_ms=shared.start_ms, end_ms=shared.end_ms)
+                if word.asr_word_ids:
+                    first_adj = adjusted.get(word.asr_word_ids[0])
+                    last_adj = adjusted.get(word.asr_word_ids[-1])
+                    if first_adj is not None or last_adj is not None:
+                        new_start = first_adj.start_ms if first_adj is not None else word.start_ms
+                        new_end = last_adj.end_ms if last_adj is not None else word.end_ms
+                        if words and new_start < words[-1].end_ms:
+                            new_start = words[-1].end_ms
+                        if new_end <= new_start:
+                            new_end = min(audio_duration_ms, new_start + 1)
+                        word = replace(word, start_ms=new_start, end_ms=new_end)
                 words.append(word)
                 self._emit_plan_event(asset_id, word, plan, asr, official, warn_asr_only=warn_asr_only)
                 plan_index += 1
@@ -1132,16 +1489,76 @@ class TranscriptFusionService:
             run = plans[plan_index:run_end]
             asr_indices = tuple(index for part in run for index in part.asr_indices)
             official_indices = tuple(index for part in run for index in part.official_indices)
-            tokens = tuple(official[index] for index in official_indices)
+            all_tokens = tuple(official[index] for index in official_indices)
             original = tuple(asr[index] for index in asr_indices)
+
+            # Separate Stage-1 candidate_aside tokens from spoken official tokens in this gap run.
+            aside_tokens = tuple(t for t in all_tokens if t.candidate_aside)
+            tokens = tuple(t for t in all_tokens if not t.candidate_aside)
+            non_aside_official_indices = tuple(
+                index for index in official_indices if not official[index].candidate_aside
+            )
+
+            # Branch A (ADR-0044 B4): arbiter=ON completely bypasses Wav2Vec2 CTC multi-window text scoring.
+            if self._arbiter_active and self.arbiter is not None:
+                self._resolve_run_with_arbiter(
+                    asset_id=asset_id,
+                    audio_path=audio_path,
+                    audio_sha256=audio_sha256,
+                    asr=asr,
+                    official=official,
+                    plans=plans,
+                    plan_index=plan_index,
+                    run_end=run_end,
+                    run=run,
+                    asr_indices=asr_indices,
+                    official_indices=non_aside_official_indices,
+                    original=original,
+                    tokens=tokens,
+                    aside_tokens=aside_tokens,
+                    speaker_labels=speaker_labels,
+                    normalization=normalization,
+                    official_alignment_config=official_alignment_config,
+                    audio_duration_ms=audio_duration_ms,
+                    warn_asr_only=warn_asr_only,
+                    words=words,
+                    exclusions=exclusions,
+                    validations=validations,
+                    excluded_asr=excluded_asr,
+                    adjusted=adjusted,
+                    review_items=review_items,
+                    retired_asides=retired_asides,
+                    retired_aside_ids=retired_aside_ids,
+                )
+                plan_index = run_end
+                continue
+
+            # Branch B (Degraded arbiter=OFF): retire candidate_aside tokens not spoken, then run patched CTC path.
+            if aside_tokens:
+                self._retire_aside_tokens(asset_id, aside_tokens, retired_asides, retired_aside_ids)
+                if not tokens and not original:
+                    plan_index = run_end
+                    continue
+
             config = official_alignment_config
             window = None
+            has_tail_asr_only = (
+                bool(original)
+                and not tokens
+                and len(original) <= 3
+                and (
+                    asr_indices[-1] + 1 == len(asr)
+                    or asr[asr_indices[-1] + 1].segment_id != original[-1].segment_id
+                )
+            )
             if self.official_aligner is not None and config is not None and (
-                tokens or all(word.alignment_score is None or word.alignment_score < config.min_anchor_alignment_score
-                              for word in original)
+                tokens
+                or has_tail_asr_only
+                or all(word.alignment_score is None or word.alignment_score < config.min_anchor_alignment_score
+                       for word in original)
             ):
                 window = self._difference_window(
-                    asr, official, plans, plan_index, run_end, asr_indices, official_indices,
+                    asr, official, plans, plan_index, run_end, asr_indices, non_aside_official_indices,
                     audio_duration_ms, normalization, matching, config,
                 )
                 if window is not None and (window.left_id in adjusted or window.right_id in adjusted):
@@ -1156,12 +1573,15 @@ class TranscriptFusionService:
             if original and tokens:
                 replacement = None
                 retiming = None
-                if window is not None and config is not None and len(original) == len(tokens) == 1 and (
+                if is_spoken_equivalent(tuple(w.text for w in original), tuple(t.text for t in tokens)):
+                    replacement = AcousticCandidateEvidence(None, original[0].start_ms, original[-1].end_ms)
+                    reason = "spoken-form equivalence unifies ASR and official readings"
+                elif window is not None and config is not None and len(original) == len(tokens) == 1 and (
                     plan_index and plans[plan_index - 1].asr_indices == (asr_indices[0] - 1,)
-                    and plans[plan_index - 1].official_indices == (official_indices[0] - 1,)
+                    and plans[plan_index - 1].official_indices == (non_aside_official_indices[0] - 1,)
                     and same_official_person(
                         asr[max(0, asr_indices[0] - 5):asr_indices[0] + 1], tokens[0],
-                        official[max(0, official_indices[0] - 5):official_indices[0]], speaker_labels,
+                        official[max(0, non_aside_official_indices[0] - 5):non_aside_official_indices[0]], speaker_labels,
                     )
                 ):
                     replacement = AcousticCandidateEvidence(None, original[0].start_ms, original[0].end_ms)
@@ -1175,7 +1595,7 @@ class TranscriptFusionService:
                         self._apply_shared_times(asset_id, words, adjusted, context, retiming, asr)
                     split = self._split_sentence_replacement(
                         replacement, original, tokens, len(words) + 1, normalization, config,
-                    )
+                    ) if config is not None else None
                     if split == ():
                         self._emit(
                             asset_id, EventCode.FUSION_ACOUSTIC_COMPARISON, EventSeverity.WARNING,
@@ -1204,14 +1624,30 @@ class TranscriptFusionService:
                             source_text=" ".join(item.text for item in original), result_text=word.text,
                             action="replace_in_fixed_acoustic_window", reason=reason,
                         )
+                    # Even when adopted in arbiter=OFF, queue F2 high-risk fact flips for human check
+                    self._maybe_queue_off_branch_review(
+                        review_items, asr, asr_indices, original, tokens,
+                        adopted_official=True, reason=reason,
+                    )
                     plan_index = run_end
                     continue
+                # Official was NOT adopted -> queue F2/F3 in arbiter=OFF
+                self._maybe_queue_off_branch_review(
+                    review_items, asr, asr_indices, original, tokens,
+                    adopted_official=False, reason=reason,
+                )
             elif tokens:
                 recovered = ()
                 retiming = None
-                if window is not None and config is not None:
+                if window is not None and config is not None and len(tokens) <= matching.max_official_only_words:
                     recovered, reason, retiming = self._recover_official_only(
                         asset_id, audio_path, tokens, window, context, normalization, config,
+                    )
+                elif window is not None and config is not None and len(tokens) > matching.max_official_only_words:
+                    # Rank 1: long official-only drop with acoustic space -> attempt expanded local recovery
+                    recovered, reason = self._recover_long_official_only_off(
+                        asset_id, audio_path, asr, plans, plan_index, run_end, tokens,
+                        window, normalization, config, audio_duration_ms, words, adjusted,
                     )
                 if retiming is not None:
                     self._apply_shared_times(asset_id, words, adjusted, context, retiming, asr)
@@ -1238,7 +1674,12 @@ class TranscriptFusionService:
                         reason="local alignment gave this word an independent acoustic span",
                     )
                 if not recovered:
-                    exclusions.append(self._exclude_official(asset_id, tokens, window, reason))
+                    excl = self._exclude_official(asset_id, tokens, window, reason)
+                    exclusions.append(excl)
+                    self._maybe_queue_f1_drop(
+                        review_items, asr, plans, plan_index, run_end, tokens,
+                        audio_duration_ms, arbiter_status="disabled", parakeet_text=None, reason=reason,
+                    )
                 plan_index = run_end
                 continue
 
@@ -1260,7 +1701,31 @@ class TranscriptFusionService:
                 word = self._timed_word_from_plan(words, part, asr, official)
                 words.append(word)
                 self._emit_plan_event(asset_id, word, part, asr, official, warn_asr_only=warn_asr_only)
+            if original and not tokens and asr_indices:
+                if has_segment_tail_repetition_echo(asr, asr_indices[0], asr_indices[-1] + 1):
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F4",),
+                        severity="s1",
+                        start_ms=original[0].start_ms,
+                        end_ms=original[-1].end_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=(),
+                        whisper_text=" ".join(w.text for w in original),
+                        parakeet_text=None,
+                        official_text="",
+                        recommended_action="delete_asr",
+                        recommended_text="",
+                        arbiter_status="disabled",
+                        asr=asr,
+                        ctx_start=asr_indices[0],
+                        ctx_end=asr_indices[-1] + 1,
+                        reason="segment_tail_repetition_echo",
+                    )
             plan_index = run_end
+
+        # Final pass: F5 swallowed-word inflated candidate adjacent to excluded official clause.
+        self._scan_f5_inflated_neighbors(review_items, asr, exclusions, official)
 
         previous_end = 0
         for word in words:
@@ -1270,7 +1735,1199 @@ class TranscriptFusionService:
                     asr_word_ids=word.asr_word_ids, official_token_ids=word.official_token_ids,
                 )
             previous_end = word.end_ms
-        return _FusionBuild(tuple(words), tuple(exclusions), tuple(validations), tuple(excluded_asr))
+        return _FusionBuild(
+            tuple(words),
+            tuple(exclusions),
+            tuple(validations),
+            tuple(excluded_asr),
+            tuple(review_items),
+            tuple(retired_asides),
+            frozenset(retired_aside_ids),
+        )
+
+    def _retire_aside_tokens(
+        self,
+        asset_id: AssetId,
+        aside_tokens: tuple[OfficialTranscriptToken, ...],
+        retired_asides: list[IgnoredOfficialContent],
+        retired_aside_ids: set[str],
+    ) -> None:
+        if not aside_tokens:
+            return
+        grouped: dict[tuple[int, int, str | None], list[OfficialTranscriptToken]] = {}
+        for tok in aside_tokens:
+            retired_aside_ids.add(tok.id)
+            grouped.setdefault((tok.chapter_number, tok.paragraph_index, tok.aside_group_id), []).append(tok)
+        for (ch_num, p_idx, _), group_toks in grouped.items():
+            text = " ".join(t.text for t in group_toks)
+            retired_asides.append(
+                IgnoredOfficialContent(
+                    IgnoredContentKind.EDITORIAL_ASIDE,
+                    text,
+                    ch_num,
+                    p_idx,
+                )
+            )
+            self._emit(
+                asset_id,
+                EventCode.FUSION_ASIDE_RETIRED,
+                EventSeverity.INFO,
+                action="retire_unspoken_editorial_aside",
+                reason="parenthetical editorial aside had no spoken match",
+                related_ids={"official_word_ids": ",".join(t.id for t in group_toks)},
+                source_text=text,
+            )
+
+    @staticmethod
+    def _collect_confirmed_anchors(
+        asr: tuple[AlignedAsrWord, ...],
+        plans: tuple[_MappingPlan, ...],
+        plan_index: int,
+        run_end: int,
+        *,
+        limit: int = 4,
+    ) -> tuple[tuple[AlignedAsrWord, ...], tuple[AlignedAsrWord, ...]]:
+        agreed = {MatchType.EXACT, MatchType.NORMALIZED_EXACT, MatchType.ONE_TO_MANY, MatchType.MANY_TO_ONE}
+        left: list[AlignedAsrWord] = []
+        pos = plan_index - 1
+        while pos >= 0 and len(left) < limit:
+            p = plans[pos]
+            if p.match_type in agreed and p.asr_indices:
+                for idx in reversed(p.asr_indices):
+                    left.append(asr[idx])
+                    if len(left) >= limit:
+                        break
+            else:
+                break
+            pos -= 1
+        left.reverse()
+
+        right: list[AlignedAsrWord] = []
+        pos = run_end
+        while pos < len(plans) and len(right) < limit:
+            p = plans[pos]
+            if p.match_type in agreed and p.asr_indices:
+                for idx in p.asr_indices:
+                    right.append(asr[idx])
+                    if len(right) >= limit:
+                        break
+            else:
+                break
+            pos += 1
+        return tuple(left), tuple(right)
+
+    @staticmethod
+    def _append_review_item(
+        review_items: list[FusionReviewItemDTO],
+        *,
+        trigger_codes: tuple[str, ...],
+        severity: str,
+        start_ms: int,
+        end_ms: int,
+        asr_word_ids: tuple[str, ...],
+        official_token_ids: tuple[str, ...],
+        whisper_text: str,
+        parakeet_text: str | None,
+        official_text: str,
+        recommended_action: str,
+        recommended_text: str,
+        arbiter_status: str,
+        asr: tuple[AlignedAsrWord, ...],
+        ctx_start: int,
+        ctx_end: int,
+        reason: str,
+    ) -> None:
+        if not asr_word_ids and not official_token_ids:
+            return
+        safe_end = max(start_ms + 1, end_ms)
+        ctx_before = " ".join(w.text for w in asr[max(0, ctx_start - 10) : ctx_start])
+        ctx_after = " ".join(w.text for w in asr[ctx_end : min(len(asr), ctx_end + 10)])
+        span_key = build_span_key(asr_word_ids, official_token_ids, start_ms, safe_end)
+        if any(existing.span_key == span_key for existing in review_items):
+            return
+        review_items.append(
+            FusionReviewItemDTO(
+                item_id=f"fr{len(review_items) + 1:03d}",
+                span_key=span_key,
+                trigger_codes=trigger_codes,
+                severity=severity,
+                start_ms=start_ms,
+                end_ms=safe_end,
+                asr_word_ids=asr_word_ids,
+                official_token_ids=official_token_ids,
+                whisper_text=whisper_text,
+                parakeet_text=parakeet_text,
+                official_text=official_text,
+                recommended_action=recommended_action,
+                recommended_text=recommended_text,
+                arbiter_status=arbiter_status,
+                context_before=ctx_before,
+                context_after=ctx_after,
+                reason=reason,
+            )
+        )
+
+    def _maybe_queue_f1_drop(
+        self,
+        review_items: list[FusionReviewItemDTO],
+        asr: tuple[AlignedAsrWord, ...],
+        plans: tuple[_MappingPlan, ...],
+        plan_index: int,
+        run_end: int,
+        tokens: tuple[OfficialTranscriptToken, ...],
+        audio_duration_ms: int,
+        *,
+        arbiter_status: str,
+        parakeet_text: str | None,
+        reason: str,
+    ) -> None:
+        non_aside = tuple(t for t in tokens if not t.candidate_aside)
+        if len(non_aside) < 4 or count_content_words(tuple(t.text for t in non_aside)) < 3:
+            return
+        left_plan = plans[plan_index - 1] if plan_index > 0 else None
+        right_plan = plans[run_end] if run_end < len(plans) else None
+        left_aw = asr[left_plan.asr_indices[-1]] if (left_plan and left_plan.asr_indices) else None
+        right_aw = asr[right_plan.asr_indices[0]] if (right_plan and right_plan.asr_indices) else None
+        start_ms = left_aw.end_ms if left_aw else 0
+        end_ms = right_aw.start_ms if right_aw else audio_duration_ms
+        gap_ms = max(0, end_ms - start_ms)
+        inflated = any(
+            w is not None and (w.end_ms - w.start_ms) >= 2_000
+            for w in (left_aw, right_aw)
+        )
+        if gap_ms < 800 and not inflated:
+            return
+        ctx_start = (left_plan.asr_indices[-1] + 1) if (left_plan and left_plan.asr_indices) else 0
+        ctx_end = right_plan.asr_indices[0] if (right_plan and right_plan.asr_indices) else len(asr)
+        win_start = left_aw.start_ms if (inflated and left_aw and left_aw.end_ms - left_aw.start_ms >= 2_000) else start_ms
+        win_end = right_aw.end_ms if (inflated and right_aw and right_aw.end_ms - right_aw.start_ms >= 2_000) else max(start_ms + 1, end_ms)
+        self._append_review_item(
+            review_items,
+            trigger_codes=("F1",),
+            severity="s0",
+            start_ms=win_start,
+            end_ms=win_end,
+            asr_word_ids=(),
+            official_token_ids=tuple(t.id for t in non_aside),
+            whisper_text="",
+            parakeet_text=parakeet_text,
+            official_text=" ".join(t.text for t in non_aside),
+            recommended_action="confirm_drop",
+            recommended_text="",
+            arbiter_status=arbiter_status,
+            asr=asr,
+            ctx_start=ctx_start,
+            ctx_end=ctx_end,
+            reason=f"F1_large_official_drop({len(non_aside)}w): {reason}",
+        )
+
+    def _maybe_queue_off_branch_review(
+        self,
+        review_items: list[FusionReviewItemDTO],
+        asr: tuple[AlignedAsrWord, ...],
+        asr_indices: tuple[int, ...],
+        original: tuple[AlignedAsrWord, ...],
+        tokens: tuple[OfficialTranscriptToken, ...],
+        *,
+        adopted_official: bool,
+        reason: str,
+    ) -> None:
+        asr_surfaces = tuple(w.text for w in original)
+        off_surfaces = tuple(t.text for t in tokens)
+        if is_trivial_filler_or_function_diff(asr_surfaces, off_surfaces):
+            return
+        is_flip, flip_reason = is_high_risk_fact_flip(asr_surfaces, off_surfaces)
+        triggers: list[str] = []
+        severity = "s1"
+        if is_flip:
+            triggers.append("F2")
+            severity = "s0"
+        if not adopted_official and (count_content_words(asr_surfaces) >= 1 or count_content_words(off_surfaces) >= 1):
+            triggers.append("F3")
+        if not triggers:
+            return
+        self._append_review_item(
+            review_items,
+            trigger_codes=tuple(dict.fromkeys(triggers)),
+            severity=severity,
+            start_ms=original[0].start_ms,
+            end_ms=original[-1].end_ms,
+            asr_word_ids=tuple(w.id for w in original),
+            official_token_ids=tuple(t.id for t in tokens),
+            whisper_text=" ".join(asr_surfaces),
+            parakeet_text=None,
+            official_text=official_surface_text(tokens),
+            recommended_action="adopt_official" if adopted_official else "adopt_whisper",
+            recommended_text=official_surface_text(tokens) if adopted_official else " ".join(asr_surfaces),
+            arbiter_status="disabled",
+            asr=asr,
+            ctx_start=asr_indices[0],
+            ctx_end=asr_indices[-1] + 1,
+            reason=flip_reason or reason,
+        )
+
+    def _scan_f5_inflated_neighbors(
+        self,
+        review_items: list[FusionReviewItemDTO],
+        asr: tuple[AlignedAsrWord, ...],
+        exclusions: Sequence[ExcludedOfficialTokens],
+        official: tuple[OfficialTranscriptToken, ...],
+    ) -> None:
+        asr_by_id = {w.id: (i, w) for i, w in enumerate(asr)}
+        off_by_id = {t.id: t for t in official}
+        for excl in exclusions:
+            if len(excl.official_token_ids) < 2:
+                continue
+            off_tokens = tuple(off_by_id[tid].text for tid in excl.official_token_ids if tid in off_by_id)
+            if count_content_words(off_tokens) < 2:
+                continue
+            for anchor_id in (excl.left_anchor_id, excl.right_anchor_id):
+                if not anchor_id or anchor_id not in asr_by_id:
+                    continue
+                idx, word = asr_by_id[anchor_id]
+                if word.end_ms - word.start_ms >= 1_500:
+                    off_text = " ".join(off_tokens)
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F5",),
+                        severity="s0",
+                        start_ms=word.start_ms,
+                        end_ms=word.end_ms,
+                        asr_word_ids=(word.id,),
+                        official_token_ids=excl.official_token_ids,
+                        whisper_text=word.text,
+                        parakeet_text=None,
+                        official_text=off_text,
+                        recommended_action="keep_default",
+                        recommended_text=word.text,
+                        arbiter_status="ok" if self._arbiter_active else "disabled",
+                        asr=asr,
+                        ctx_start=idx,
+                        ctx_end=idx + 1,
+                        reason=f"F5_inflated_word_{word.end_ms - word.start_ms}ms_adjacent_to_excluded_official",
+                    )
+
+    def _allocate_recovered_official_words(
+        self,
+        *,
+        audio_path: str,
+        tokens: tuple[OfficialTranscriptToken, ...],
+        bound_start: int,
+        bound_end: int,
+        audio_duration_ms: int,
+        config: OfficialAlignmentConfig | None,
+        parakeet_tokens: tuple[ArbiterToken, ...] | None = None,
+    ) -> tuple[tuple[int, int, TimingSource], ...]:
+        """Run deterministic 3-tier timing allocation: Wav2Vec2 -> Parakeet TDT -> char-proportional INTERPOLATED."""
+        wav2vec_spans: tuple[tuple[int, int], ...] | None = None
+        if self.official_aligner is not None and config is not None and bound_end > bound_start:
+            try:
+                cands = self.official_aligner.align_official_window(
+                    audio_path, tokens, bound_start, bound_end, config
+                )
+                if len(cands) == len(tokens):
+                    wav2vec_spans = tuple((c.start_ms, c.end_ms) for c in cands)
+            except Exception:
+                wav2vec_spans = None
+        allocated = resolve_three_tier_word_timing(
+            tuple(t.text for t in tokens),
+            bound_start_ms=bound_start,
+            bound_end_ms=bound_end,
+            audio_duration_ms=audio_duration_ms,
+            wav2vec_spans=wav2vec_spans,
+            parakeet_tokens=parakeet_tokens,
+        )
+        return tuple((item.start_ms, item.end_ms, item.timing_source) for item in allocated)
+
+    def _recover_long_official_only_off(
+        self,
+        asset_id: AssetId,
+        audio_path: str,
+        asr: tuple[AlignedAsrWord, ...],
+        plans: tuple[_MappingPlan, ...],
+        plan_index: int,
+        run_end: int,
+        tokens: tuple[OfficialTranscriptToken, ...],
+        window: _DifferenceWindow,
+        normalization: NormalizationPolicy,
+        config: OfficialAlignmentConfig,
+        audio_duration_ms: int,
+        words: list[TimedWordDTO],
+        adjusted: dict[str, AlignedAsrWord],
+    ) -> tuple[tuple[OfficialAlignmentCandidate, ...], str]:
+        """Rank 1 (arbiter=OFF): try local Wav2Vec2 alignment for >=4 official-only words with acoustic space."""
+        left_aw_idx = plans[plan_index - 1].asr_indices[-1] if (plan_index > 0 and plans[plan_index - 1].asr_indices) else None
+        right_aw_idx = plans[run_end].asr_indices[0] if (run_end < len(plans) and plans[run_end].asr_indices) else None
+        expanded = expand_inflated_neighbors(
+            asr, left_aw_idx, right_aw_idx, audio_duration_ms=audio_duration_ms
+        )
+        bound_start = window.start_ms
+        bound_end = window.end_ms
+        if bound_end - bound_start < 400 and (expanded.left_absorbed_indices or expanded.right_absorbed_indices):
+            # Only attempt if there is real acoustic space from an inflated neighbor
+            bound_start = expanded.outer_start_ms
+            bound_end = expanded.outer_end_ms
+        if bound_end - bound_start < 800:
+            return (), "insufficient acoustic space for unverified long official fragment"
+        try:
+            cands = self.official_aligner.align_official_window(
+                audio_path, tokens, bound_start, bound_end, config
+            )
+        except (RuntimeError, ValueError) as error:
+            return (), f"long official fragment local alignment failed: {error}"
+        if len(cands) != len(tokens):
+            return (), "long official fragment did not preserve token coverage"
+        prev = window.start_ms
+        if any(not (prev <= c.start_ms < c.end_ms <= window.end_ms) or c.alignment_score < config.min_alignment_score for c in cands):
+            return (), "long official fragment failed acoustic score or monotonic bounds"
+        return tuple(cands), "long official fragment passed local acoustic alignment"
+
+    def _resolve_run_with_arbiter(
+        self,
+        *,
+        asset_id: AssetId,
+        audio_path: str,
+        audio_sha256: str,
+        asr: tuple[AlignedAsrWord, ...],
+        official: tuple[OfficialTranscriptToken, ...],
+        plans: tuple[_MappingPlan, ...],
+        plan_index: int,
+        run_end: int,
+        run: tuple[_MappingPlan, ...],
+        asr_indices: tuple[int, ...],
+        official_indices: tuple[int, ...],
+        original: tuple[AlignedAsrWord, ...],
+        tokens: tuple[OfficialTranscriptToken, ...],
+        aside_tokens: tuple[OfficialTranscriptToken, ...],
+        speaker_labels: frozenset[str],
+        normalization: NormalizationPolicy,
+        official_alignment_config: OfficialAlignmentConfig | None,
+        audio_duration_ms: int,
+        warn_asr_only: bool,
+        words: list[TimedWordDTO],
+        exclusions: list[ExcludedOfficialTokens],
+        validations: list[LocalAlignmentValidation],
+        excluded_asr: list[ExcludedAsrWord],
+        adjusted: dict[str, AlignedAsrWord],
+        review_items: list[FusionReviewItemDTO],
+        retired_asides: list[IgnoredOfficialContent],
+        retired_aside_ids: set[str],
+    ) -> None:
+        """ADR-0044 arbiter=ON conflict resolution: bypasses Wav2Vec2 CTC multi-window text scoring completely."""
+        assert self.arbiter is not None
+        left_anchors, right_anchors = self._collect_confirmed_anchors(asr, plans, plan_index, run_end, limit=4)
+        left_anchor_id = left_anchors[-1].id if left_anchors else None
+        right_anchor_id = right_anchors[0].id if right_anchors else None
+        bound_start = words[-1].end_ms if words else 0
+        bound_end = right_anchors[0].start_ms if right_anchors else audio_duration_ms
+
+        def _append_whisper_original() -> None:
+            for part in run:
+                if part.match_type is not MatchType.ASR_ONLY:
+                    continue
+                w = self._timed_word_from_plan(words, part, asr, official)
+                words.append(w)
+                self._emit_plan_event(asset_id, w, part, asr, official, warn_asr_only=warn_asr_only)
+
+        def _adopt_official_substitution(reason: str, parakeet_toks: tuple[ArbiterToken, ...] | None = None) -> None:
+            s_ms = max(bound_start, original[0].start_ms)
+            e_ms = min(bound_end, max(s_ms + 1, original[-1].end_ms))
+            multi_sentence = len(tokens) > 1 and any(
+                is_sentence_terminal(tuple(t.text for t in tokens), i, SentenceBoundaryPolicy())
+                for i in range(len(tokens) - 1)
+            )
+            crosses_context = len(tokens) > 1 and not _same_official_context(
+                tokens, tuple(range(len(tokens)))
+            )
+            if (not multi_sentence and not crosses_context) or (e_ms - s_ms < len(tokens)):
+                if crosses_context and e_ms - s_ms < len(tokens):
+                    _append_whisper_original()
+                    exclusions.append(
+                        ExcludedOfficialTokens(
+                            tuple(t.id for t in tokens),
+                            "cross_context_insufficient_timing_span",
+                            left_anchor_id,
+                            right_anchor_id,
+                        )
+                    )
+                    return
+                if s_ms >= bound_end:
+                    s_ms = max(bound_start, bound_end - 1)
+                    e_ms = max(s_ms + 1, bound_end)
+                w = TimedWordDTO(
+                    id=f"w{len(words) + 1}",
+                    text=official_surface_text(tokens),
+                    start_ms=s_ms,
+                    end_ms=e_ms,
+                    asr_word_ids=tuple(item.id for item in original),
+                    official_token_ids=tuple(item.id for item in tokens),
+                    match_type=MatchType.SUBSTITUTION,
+                    text_source=TextSource.OFFICIAL_TRANSCRIPT,
+                    timing_source=TimingSource.ACOUSTIC_ALIGNMENT,
+                )
+                words.append(w)
+                self._emit_mapping(
+                    asset_id, EventCode.FUSION_TEXT_REPLACED, EventSeverity.INFO, w,
+                    source_text=" ".join(item.text for item in original), result_text=w.text,
+                    action="arbiter_adopt_official", reason=reason,
+                )
+            else:
+                # Multi-sentence official replacement: allocate per-token timings via 3-tier fallback.
+                allocs = self._allocate_recovered_official_words(
+                    audio_path=audio_path,
+                    tokens=tokens,
+                    bound_start=s_ms,
+                    bound_end=e_ms,
+                    audio_duration_ms=audio_duration_ms,
+                    config=official_alignment_config,
+                    parakeet_tokens=parakeet_toks,
+                )
+                for idx_t, (tok, (ts, te, tsrc)) in enumerate(zip(tokens, allocs, strict=True)):
+                    w_asr = tuple(item.id for item in original) if idx_t == 0 else ()
+                    w = TimedWordDTO(
+                        id=f"w{len(words) + 1}",
+                        text=tok.text,
+                        start_ms=ts,
+                        end_ms=te,
+                        asr_word_ids=w_asr,
+                        official_token_ids=(tok.id,),
+                        match_type=MatchType.SUBSTITUTION if w_asr else MatchType.OFFICIAL_ONLY,
+                        text_source=TextSource.OFFICIAL_TRANSCRIPT,
+                        timing_source=tsrc,
+                    )
+                    words.append(w)
+                    self._emit_mapping(
+                        asset_id,
+                        EventCode.FUSION_TEXT_REPLACED if w_asr else EventCode.FUSION_OFFICIAL_ONLY_RECOVERED,
+                        EventSeverity.INFO, w,
+                        source_text=" ".join(item.text for item in original) if w_asr else None,
+                        result_text=w.text,
+                        action="arbiter_adopt_official", reason=reason,
+                    )
+
+        def _query_arbiter() -> tuple[ArbiterStatus, str, tuple[ArbiterToken, ...], str]:
+            pad = self.arbiter_config.window_padding_ms
+            ref_start = (
+                left_anchors[0].start_ms
+                if left_anchors
+                else (original[0].start_ms if original else bound_start)
+            )
+            ref_end = (
+                right_anchors[-1].end_ms
+                if right_anchors
+                else (original[-1].end_ms if original else bound_end)
+            )
+            win_start = max(0, ref_start - pad)
+            win_end = min(audio_duration_ms, max(win_start + 500, ref_end + pad))
+            decode = self.arbiter.transcribe_window(
+                audio_path, win_start, win_end, audio_sha256=audio_sha256
+            )
+            extraction = extract_anchored_conflict_substring(
+                decode, left_anchors=left_anchors, right_anchors=right_anchors
+            )
+            return extraction.status, extraction.extracted_text, extraction.extracted_tokens, extraction.reason
+
+        # Stage-2 acoustic check for candidate_aside tokens
+        if aside_tokens:
+            if not tokens and not original:
+                status, p_text, p_toks, ext_reason = _query_arbiter()
+                aside_surfaces = tuple(t.text for t in aside_tokens)
+                p_surfaces = tuple(t.text for t in p_toks)
+                if status is ArbiterStatus.OK and p_surfaces and is_spoken_equivalent(p_surfaces, aside_surfaces):
+                    # Speaker actually spoke the parenthetical -> treat as normal official_only tokens!
+                    tokens = aside_tokens
+                    aside_tokens = ()
+                else:
+                    self._retire_aside_tokens(asset_id, aside_tokens, retired_asides, retired_aside_ids)
+                    return
+            else:
+                # Mixed run (e.g. "(economist John Maynard) Keynes" vs "Cain"): retire unspoken aside prefix/suffix
+                self._retire_aside_tokens(asset_id, aside_tokens, retired_asides, retired_aside_ids)
+
+        # Fast-path 1: spoken-form equivalent or pure filler difference -> zero arbiter calls!
+        if original and tokens:
+            asr_surfaces = tuple(w.text for w in original)
+            off_surfaces = tuple(t.text for t in tokens)
+            if is_spoken_equivalent(asr_surfaces, off_surfaces):
+                _adopt_official_substitution("spoken_form_equivalence_no_arbiter_needed")
+                return
+            if (
+                len(original) == len(tokens) == 1
+                and plan_index > 0
+                and plans[plan_index - 1].asr_indices == (asr_indices[0] - 1,)
+                and plans[plan_index - 1].official_indices == (official_indices[0] - 1,)
+                and same_official_person(
+                    asr[max(0, asr_indices[0] - 5):asr_indices[0] + 1], tokens[0],
+                    official[max(0, official_indices[0] - 5):official_indices[0]], speaker_labels,
+                )
+            ):
+                _adopt_official_substitution("speaker_introduction_identity_match")
+                return
+
+        # Fast-path 2 (ADR-0044 §3.1): filter out pure filler/function-word diffs (no content words,
+        # no F2 fact flip, not segment-tail asr_only, not >=4-word official_only) before calling Parakeet!
+        if original and tokens:
+            asr_surfaces = tuple(w.text for w in original)
+            off_surfaces = tuple(t.text for t in tokens)
+            is_flip_pre, _ = is_high_risk_fact_flip(asr_surfaces, off_surfaces)
+            if not is_flip_pre and (
+                is_trivial_filler_or_function_diff(asr_surfaces, off_surfaces)
+                or (count_content_words(asr_surfaces) == 0 and count_content_words(off_surfaces) == 0)
+            ):
+                _adopt_official_substitution("trivial_function_or_filler_diff_pre_arbiter")
+                return
+
+        if not original and tokens:
+            # Pure filler/function official_only (<4 words) -> exclude without arbiter call
+            off_surfaces = tuple(t.text for t in tokens)
+            is_flip_pre, _ = is_high_risk_fact_flip((), off_surfaces)
+            if len(tokens) < 4 and not is_flip_pre and count_content_words(off_surfaces) == 0:
+                exclusions.append(
+                    ExcludedOfficialTokens(tuple(t.id for t in tokens), "unspoken_function_or_filler_official_only", left_anchor_id, right_anchor_id)
+                )
+                return
+
+        if original and not tokens:
+            asr_surfaces = tuple(w.text for w in original)
+            is_tail_asr = (
+                len(original) <= 3
+                and (
+                    asr_indices[-1] + 1 == len(asr)
+                    or asr[asr_indices[-1] + 1].segment_id != original[-1].segment_id
+                )
+            )
+            is_echo_pre = has_segment_tail_repetition_echo(asr, asr_indices[0], asr_indices[-1] + 1)
+            if not is_tail_asr and not is_echo_pre and count_content_words(asr_surfaces) == 0:
+                _append_whisper_original()
+                return
+
+        def _evaluate_guardrail() -> tuple[str, str]:
+            if not (original and tokens):
+                return "none", ""
+            asr_surfaces = tuple(w.text for w in original)
+            off_surfaces = tuple(t.text for t in tokens)
+            is_flip, _ = is_high_risk_fact_flip(asr_surfaces, off_surfaces)
+            if is_flip:
+                return "none", ""
+            action = "none"
+            reason = ""
+            if len(tokens) == len(original):
+                for k, (off_tok, asr_w) in enumerate(zip(tokens, original, strict=True)):
+                    if is_spoken_equivalent((off_tok.text,), (asr_w.text,)):
+                        continue
+                    sent_initial = (
+                        (asr_indices[k] == 0)
+                        or asr[asr_indices[k] - 1].text.endswith((".", "?", "!"))
+                    )
+                    decision = evaluate_proper_noun_phoneme_guardrail(
+                        off_tok.text, asr_w.text, sentence_initial=sent_initial
+                    )
+                    if decision.action == "escalate_review":
+                        return "escalate_review", decision.reason
+                    if decision.action == "preserve_official" and action == "none":
+                        action = "preserve_official"
+                        reason = decision.reason
+            elif len(tokens) == 1 and len(original) <= 3:
+                sent_initial = (
+                    (asr_indices[0] == 0)
+                    or asr[asr_indices[0] - 1].text.endswith((".", "?", "!"))
+                )
+                decision = evaluate_proper_noun_phoneme_guardrail(
+                    tokens[0].text, "".join(w.text for w in original), sentence_initial=sent_initial
+                )
+                if decision.action != "none":
+                    return decision.action, decision.reason
+            else:
+                # Multi-word unequal-length conflict containing proper noun(s) (e.g. "and John Kenneth Galbraith"
+                # vs "John Calvert", or "the Occidental" vs "accidental"): never silently discard an OOV /
+                # near-homophone proper noun just because function words or middle names changed token count.
+                asr_unit_set = set(spoken_equivalence_units(asr_surfaces))
+                unmatched_asr = [
+                    w.text for w in original
+                    if not any(u in set(spoken_equivalence_units(off_surfaces)) for u in spoken_equivalence_units((w.text,)))
+                ] or list(asr_surfaces)
+                for k_off, off_tok in enumerate(tokens):
+                    tok_units = spoken_equivalence_units((off_tok.text,))
+                    if tok_units and all(u in asr_unit_set for u in tok_units):
+                        continue
+                    sent_initial = (
+                        k_off == 0
+                        and (asr_indices[0] == 0 or asr[asr_indices[0] - 1].text.endswith((".", "?", "!")))
+                    )
+                    for asr_cand in unmatched_asr:
+                        decision = evaluate_proper_noun_phoneme_guardrail(
+                            off_tok.text, asr_cand, sentence_initial=sent_initial
+                        )
+                        if decision.action == "escalate_review":
+                            return "escalate_review", decision.reason
+                        if decision.action == "preserve_official" and action == "none":
+                            action = "preserve_official"
+                            reason = decision.reason
+            return action, reason
+
+        # Query local Parakeet-TDT arbiter with word-anchor extraction
+        status, p_text, p_toks, ext_reason = _query_arbiter()
+        p_surfaces = tuple(t.text for t in p_toks)
+
+        if status is not ArbiterStatus.OK:
+            self._emit(
+                asset_id, EventCode.FUSION_ARBITER_ABSTAINED, EventSeverity.WARNING,
+                action="arbiter_abstain", reason=ext_reason,
+                related_ids={
+                    "asr_word_ids": ",".join(w.id for w in original) or "none",
+                    "official_word_ids": ",".join(t.id for t in tokens) or "none",
+                },
+                source_text=" ".join(w.text for w in original) or None,
+                result_text=" ".join(t.text for t in tokens) or None,
+            )
+            abstain_guardrail, abstain_guard_reason = _evaluate_guardrail()
+            if original and tokens and abstain_guardrail == "preserve_official":
+                _adopt_official_substitution(f"abstain_phoneme_guardrail:{abstain_guard_reason}")
+                return
+            if original and tokens and abstain_guardrail == "escalate_review":
+                _adopt_official_substitution(f"abstain_phoneme_guardrail_provisional:{abstain_guard_reason}")
+                self._append_review_item(
+                    review_items,
+                    trigger_codes=("F3",),
+                    severity="s0",
+                    start_ms=original[0].start_ms,
+                    end_ms=original[-1].end_ms,
+                    asr_word_ids=tuple(w.id for w in original),
+                    official_token_ids=tuple(t.id for t in tokens),
+                    whisper_text=" ".join(w.text for w in original),
+                    parakeet_text=p_text,
+                    official_text=official_surface_text(tokens),
+                    recommended_action="adopt_official",
+                    recommended_text=official_surface_text(tokens),
+                    arbiter_status=status.value,
+                    asr=asr,
+                    ctx_start=asr_indices[0],
+                    ctx_end=asr_indices[-1] + 1,
+                    reason=f"arbiter_abstained_proper_noun:{abstain_guard_reason}",
+                )
+                return
+            if tokens:
+                exclusions.append(
+                    ExcludedOfficialTokens(tuple(t.id for t in tokens), f"arbiter_abstained:{ext_reason}", left_anchor_id, right_anchor_id)
+                )
+            _append_whisper_original()
+            has_content = count_content_words(tuple(w.text for w in original)) > 0 or count_content_words(tuple(t.text for t in tokens)) > 0
+            if has_content:
+                if not original and tokens:
+                    self._maybe_queue_f1_drop(
+                        review_items, asr, plans, plan_index, run_end, tokens,
+                        audio_duration_ms, arbiter_status=status.value, parakeet_text=p_text, reason=ext_reason,
+                    )
+                else:
+                    s_ms = original[0].start_ms if original else bound_start
+                    e_ms = original[-1].end_ms if original else max(bound_start + 1, bound_end)
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F3",),
+                        severity="s1",
+                        start_ms=s_ms,
+                        end_ms=e_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=tuple(t.id for t in tokens),
+                        whisper_text=" ".join(w.text for w in original),
+                        parakeet_text=p_text,
+                        official_text=" ".join(t.text for t in tokens),
+                        recommended_action="adopt_whisper" if original else "confirm_drop",
+                        recommended_text=" ".join(w.text for w in original),
+                        arbiter_status=status.value,
+                        asr=asr,
+                        ctx_start=asr_indices[0] if asr_indices else (plans[plan_index - 1].asr_indices[-1] + 1 if plan_index > 0 and plans[plan_index - 1].asr_indices else 0),
+                        ctx_end=(asr_indices[-1] + 1) if asr_indices else (plans[run_end].asr_indices[0] if run_end < len(plans) and plans[run_end].asr_indices else len(asr)),
+                        reason=f"arbiter_abstained:{ext_reason}",
+                    )
+            return
+
+        # --- Case 1: Both ASR and Official present (Substitution / multi-word conflict) ---
+        if original and tokens:
+            asr_surfaces = tuple(w.text for w in original)
+            off_surfaces = tuple(t.text for t in tokens)
+            p_eq_off = is_spoken_equivalent(p_surfaces, off_surfaces)
+            p_eq_asr = is_spoken_equivalent(p_surfaces, asr_surfaces)
+            is_flip, flip_reason = is_high_risk_fact_flip(asr_surfaces, off_surfaces)
+
+            if p_eq_off:
+                # Safety guard: if official introduces a negation flip across a much longer span than ASR
+                # (e.g. "treated" 400ms vs "didn't— we treat it"), do NOT blindly flip polarity without review!
+                asr_span_ms = original[-1].end_ms - original[0].start_ms
+                suspicious_neg_expansion = (
+                    is_flip
+                    and flip_reason == "negation_flip"
+                    and len(tokens) >= len(original) + 2
+                    and asr_span_ms < len(tokens) * 150
+                )
+                if suspicious_neg_expansion:
+                    _append_whisper_original()
+                    exclusions.append(
+                        ExcludedOfficialTokens(
+                            tuple(t.id for t in tokens),
+                            "suspicious_negation_expansion_escalated",
+                            left_anchor_id,
+                            right_anchor_id,
+                        )
+                    )
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F2",),
+                        severity="s0",
+                        start_ms=original[0].start_ms,
+                        end_ms=original[-1].end_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=tuple(t.id for t in tokens),
+                        whisper_text=" ".join(asr_surfaces),
+                        parakeet_text=p_text,
+                        official_text=official_surface_text(tokens),
+                        recommended_action="adopt_whisper",
+                        recommended_text=" ".join(asr_surfaces),
+                        arbiter_status="ok",
+                        asr=asr,
+                        ctx_start=asr_indices[0],
+                        ctx_end=asr_indices[-1] + 1,
+                        reason="F2_suspicious_negation_expansion",
+                    )
+                    return
+                _adopt_official_substitution("parakeet_arbiter_confirms_official", p_toks)
+                self._emit(
+                    asset_id, EventCode.FUSION_ARBITER_DECIDED, EventSeverity.INFO,
+                    action="adopt_official", reason="parakeet_agrees_with_official",
+                    related_ids={"asr_word_ids": ",".join(w.id for w in original),
+                                 "official_word_ids": ",".join(t.id for t in tokens)},
+                    source_text=" ".join(asr_surfaces), result_text=official_surface_text(tokens),
+                )
+                return
+
+            # Evaluate normalized phoneme proper-noun / acronym guardrail (NEVER protects lowercase words or F2 fact flips!)
+            guardrail_action, guardrail_reason = _evaluate_guardrail()
+
+            if p_eq_asr:
+                # Dual ASR (Whisper + Parakeet) agrees against Official!
+                if is_flip:
+                    # F2 fact flip unconditionally penetrates guardrail -> escalate to human review
+                    _append_whisper_original()
+                    exclusions.append(
+                        ExcludedOfficialTokens(tuple(t.id for t in tokens), f"dual_asr_refutes_official_f2:{flip_reason}", left_anchor_id, right_anchor_id)
+                    )
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F2",),
+                        severity="s0",
+                        start_ms=original[0].start_ms,
+                        end_ms=original[-1].end_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=tuple(t.id for t in tokens),
+                        whisper_text=" ".join(asr_surfaces),
+                        parakeet_text=p_text,
+                        official_text=official_surface_text(tokens),
+                        recommended_action="adopt_whisper",
+                        recommended_text=" ".join(asr_surfaces),
+                        arbiter_status="ok",
+                        asr=asr,
+                        ctx_start=asr_indices[0],
+                        ctx_end=asr_indices[-1] + 1,
+                        reason=f"F2_dual_asr_refutes_official:{flip_reason}",
+                    )
+                    return
+                if guardrail_action == "preserve_official":
+                    _adopt_official_substitution(f"phoneme_guardrail:{guardrail_reason}", p_toks)
+                    self._emit(
+                        asset_id, EventCode.FUSION_ARBITER_DECIDED, EventSeverity.INFO,
+                        action="preserve_official_homophone", reason=guardrail_reason,
+                        related_ids={"asr_word_ids": ",".join(w.id for w in original),
+                                     "official_word_ids": ",".join(t.id for t in tokens)},
+                        source_text=" ".join(asr_surfaces), result_text=official_surface_text(tokens),
+                    )
+                    return
+                if guardrail_action == "escalate_review":
+                    # OOV or near-homophone proper noun: NEVER auto-overturn official! Provisionally preserve official & escalate.
+                    _adopt_official_substitution(f"phoneme_guardrail_provisional:{guardrail_reason}", p_toks)
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F3",),
+                        severity="s0",
+                        start_ms=original[0].start_ms,
+                        end_ms=original[-1].end_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=tuple(t.id for t in tokens),
+                        whisper_text=" ".join(asr_surfaces),
+                        parakeet_text=p_text,
+                        official_text=official_surface_text(tokens),
+                        recommended_action="adopt_official",
+                        recommended_text=official_surface_text(tokens),
+                        arbiter_status="ok",
+                        asr=asr,
+                        ctx_start=asr_indices[0],
+                        ctx_end=asr_indices[-1] + 1,
+                        reason=f"F3_{guardrail_reason}",
+                    )
+                    return
+
+                # Clear non-F2, non-proper-noun dual-ASR consensus -> auto-adopt Whisper consensus!
+                _append_whisper_original()
+                exclusions.append(
+                    ExcludedOfficialTokens(tuple(t.id for t in tokens), "dual_asr_consensus_refutes_official", left_anchor_id, right_anchor_id)
+                )
+                self._emit(
+                    asset_id, EventCode.FUSION_ARBITER_DECIDED, EventSeverity.INFO,
+                    action="adopt_dual_asr_consensus", reason="whisper_and_parakeet_agree_against_official",
+                    related_ids={"asr_word_ids": ",".join(w.id for w in original),
+                                 "official_word_ids": ",".join(t.id for t in tokens)},
+                    source_text=official_surface_text(tokens), result_text=" ".join(asr_surfaces),
+                )
+                # Escalate only multi-word (>=3 content words) strong contradictions
+                if count_content_words(off_surfaces) >= 3:
+                    self._append_review_item(
+                        review_items,
+                        trigger_codes=("F3",),
+                        severity="s1",
+                        start_ms=original[0].start_ms,
+                        end_ms=original[-1].end_ms,
+                        asr_word_ids=tuple(w.id for w in original),
+                        official_token_ids=tuple(t.id for t in tokens),
+                        whisper_text=" ".join(asr_surfaces),
+                        parakeet_text=p_text,
+                        official_text=official_surface_text(tokens),
+                        recommended_action="adopt_whisper",
+                        recommended_text=" ".join(asr_surfaces),
+                        arbiter_status="ok",
+                        asr=asr,
+                        ctx_start=asr_indices[0],
+                        ctx_end=asr_indices[-1] + 1,
+                        reason="F3_multi_word_dual_asr_contradiction",
+                    )
+                return
+
+            # 3-way disagreement (Whisper != Parakeet != Official)
+            p_units = set(spoken_equivalence_units(p_surfaces))
+            off_units = spoken_equivalence_units(off_surfaces)
+            off_recall = (
+                sum(1 for u in off_units if u in p_units) / len(off_units)
+                if off_units else 0.0
+            )
+            p_alpha = "".join(ch for ch in "".join(p_surfaces).casefold() if ch.isalnum())
+            off_alpha = "".join(ch for ch in "".join(off_surfaces).casefold() if ch.isalnum())
+            asr_alpha = "".join(ch for ch in "".join(asr_surfaces).casefold() if ch.isalnum())
+            sim_off = SequenceMatcher(None, p_alpha, off_alpha).ratio() if (p_alpha and off_alpha) else 0.0
+            sim_asr = SequenceMatcher(None, p_alpha, asr_alpha).ratio() if (p_alpha and asr_alpha) else 0.0
+
+            # Proper-noun default-to-official (when not an F2 fact flip) -> auto-adopt without spamming human review.
+            if not is_flip and guardrail_action == "preserve_official":
+                _adopt_official_substitution(f"three_way_proper_noun_adopt_official:{guardrail_reason}", p_toks)
+                return
+
+            # Overwhelming Parakeet confirmation of official (non-F2) -> auto-adopt cleanly without review noise.
+            strong_parakeet_official = (
+                not is_flip
+                and bool(p_alpha)
+                and (
+                    (sim_off >= 0.72 and sim_off >= sim_asr + 0.15)
+                    or (off_recall >= 0.75 and sim_off >= sim_asr + 0.08)
+                )
+            )
+            if strong_parakeet_official:
+                _adopt_official_substitution("three_way_strong_parakeet_confirms_official", p_toks)
+                return
+
+            # On F2 fact flip (e.g. negation would/wouldn't), never let loose char similarity overturn Whisper!
+            prefer_official = (
+                (not is_flip and guardrail_action in {"preserve_official", "escalate_review"})
+                or (not is_flip and off_recall >= 0.50)
+                or (not is_flip and bool(p_alpha) and sim_off >= 0.55 and sim_off > sim_asr + 0.05)
+                or (is_flip and off_recall >= 0.80 and sim_off >= sim_asr + 0.20)
+            )
+            if prefer_official:
+                _adopt_official_substitution("three_way_disagreement_provisional_official", p_toks)
+            else:
+                _append_whisper_original()
+                exclusions.append(
+                    ExcludedOfficialTokens(tuple(t.id for t in tokens), "three_way_disagreement_retained_whisper", left_anchor_id, right_anchor_id)
+                )
+            if count_content_words(asr_surfaces) > 0 or count_content_words(off_surfaces) > 0 or is_flip:
+                triggers = ("F2", "F3") if is_flip else ("F3",)
+                self._append_review_item(
+                    review_items,
+                    trigger_codes=triggers,
+                    severity="s0" if is_flip else "s1",
+                    start_ms=original[0].start_ms,
+                    end_ms=original[-1].end_ms,
+                    asr_word_ids=tuple(w.id for w in original),
+                    official_token_ids=tuple(t.id for t in tokens),
+                    whisper_text=" ".join(asr_surfaces),
+                    parakeet_text=p_text,
+                    official_text=official_surface_text(tokens),
+                    recommended_action="adopt_official" if prefer_official else "adopt_whisper",
+                    recommended_text=official_surface_text(tokens) if prefer_official else " ".join(asr_surfaces),
+                    arbiter_status="ok",
+                    asr=asr,
+                    ctx_start=asr_indices[0],
+                    ctx_end=asr_indices[-1] + 1,
+                    reason=flip_reason or "three_way_disagreement",
+                )
+            return
+
+        # --- Case 2: Official-only (dropped words including >=4 words like c2033 / c1851) ---
+        if tokens and not original:
+            off_surfaces = tuple(t.text for t in tokens)
+            off_units = spoken_equivalence_units(off_surfaces)
+            p_units = spoken_equivalence_units(p_surfaces)
+            p_set = set(p_units)
+            recall = (sum(1 for u in off_units if u in p_set) / len(off_units)) if off_units else 0.0
+            p_alpha = "".join(ch for ch in "".join(p_surfaces).casefold() if ch.isalnum())
+            off_alpha = "".join(ch for ch in "".join(off_surfaces).casefold() if ch.isalnum())
+            char_sim = SequenceMatcher(None, p_alpha, off_alpha).ratio() if (p_alpha and off_alpha) else 0.0
+            parakeet_heard = bool(p_units) and (
+                is_spoken_equivalent(p_surfaces, off_surfaces)
+                or (len(off_units) >= 2 and recall >= 0.55)
+                or (len(p_alpha) >= 8 and char_sim >= 0.72)
+            )
+
+            # Guard against false-start duplicate clauses (e.g. "when we sell something— when we" right before "sell something")
+            # and acoustically impossible ultra-short gaps (< max(120, len(tokens) * 80) ms after expansion).
+            def _is_adjacent_duplicate_clause() -> bool:
+                if len(off_units) < 2:
+                    return False
+                left_tail = spoken_equivalence_units([w.text for w in words[-min(len(words), len(off_units) + 4):]])
+                right_head = spoken_equivalence_units([w.text for w in right_anchors[:min(len(right_anchors), len(off_units) + 4)]])
+                combined_ctx = left_tail + right_head
+                # Check if >=2 consecutive content/word units from off_units already appear verbatim in left_tail or right_head
+                if len(off_units) <= len(left_tail) and left_tail[-len(off_units):] == off_units:
+                    return True
+                if len(off_units) <= len(right_head) and right_head[:len(off_units)] == off_units:
+                    return True
+                # Split em-dash stutter like "when we [sell something— when we] sell something"
+                if any("—" in t.text for t in tokens):
+                    for span_k in range(2, min(len(off_units), 5) + 1):
+                        if (
+                            (len(right_head) >= span_k and off_units[:span_k] == right_head[:span_k])
+                            or (len(left_tail) >= span_k and off_units[-span_k:] == left_tail[-span_k:])
+                        ):
+                            return True
+                return False
+
+            if parakeet_heard and not _is_adjacent_duplicate_clause():
+                # Inflated-neighbor expansion (solves c2033 0ms-gap trap where neighbor swallowed the time!)
+                left_aw_idx = plans[plan_index - 1].asr_indices[-1] if (plan_index > 0 and plans[plan_index - 1].asr_indices) else None
+                right_aw_idx = plans[run_end].asr_indices[0] if (run_end < len(plans) and plans[run_end].asr_indices) else None
+                eff_start = bound_start
+                eff_end = bound_end
+                absorbed_left_words: list[TimedWordDTO] = []
+                absorbed_right_words: list[AlignedAsrWord] = []
+                min_plausible_ms = max(120, len(tokens) * 80)
+                if eff_end - eff_start < min_plausible_ms:
+                    expanded = expand_inflated_neighbors(
+                        asr, left_aw_idx, right_aw_idx, audio_duration_ms=audio_duration_ms
+                    )
+                    # Pop all contiguous trailing words matching expanded.left_absorbed_indices (right-to-left)
+                    for li in reversed(expanded.left_absorbed_indices):
+                        if words and words[-1].asr_word_ids == (asr[li].id,):
+                            absorbed_left_words.append(words.pop())
+                        else:
+                            break
+                    absorbed_left_words.reverse()
+                    if absorbed_left_words:
+                        eff_start = words[-1].end_ms if words else 0
+                    if expanded.right_absorbed_indices:
+                        absorbed_right_words = [asr[ri] for ri in expanded.right_absorbed_indices]
+                        eff_end = expanded.outer_end_ms
+
+                # Require genuine acoustic duration (>= 80ms/word, min 120ms) so 4 words are never crammed into a 40ms gap!
+                needed_ms = max(
+                    min_plausible_ms,
+                    (len(absorbed_left_words) + len(tokens) + len(absorbed_right_words)) * 60,
+                )
+                if eff_end - eff_start < needed_ms:
+                    # Restore any popped left words and exclude safely rather than cramming words into impossible gaps
+                    for lw in absorbed_left_words:
+                        words.append(lw)
+                    excl = ExcludedOfficialTokens(
+                        tuple(t.id for t in tokens), "no_plausible_acoustic_space", left_anchor_id, right_anchor_id
+                    )
+                    exclusions.append(excl)
+                    self._maybe_queue_f1_drop(
+                        review_items, asr, plans, plan_index, run_end, tokens,
+                        audio_duration_ms, arbiter_status="ok", parakeet_text=p_text,
+                        reason="no_plausible_acoustic_space",
+                    )
+                    return
+
+                if absorbed_left_words or absorbed_right_words:
+                    joint_texts = (
+                        *(lw.text for lw in absorbed_left_words),
+                        *(t.text for t in tokens),
+                        *(rw.text for rw in absorbed_right_words),
+                    )
+                    joint_alloc = resolve_three_tier_word_timing(
+                        joint_texts,
+                        bound_start_ms=eff_start,
+                        bound_end_ms=eff_end,
+                        audio_duration_ms=audio_duration_ms,
+                    )
+                    n_left = len(absorbed_left_words)
+                    n_tok = len(tokens)
+                    for lw, alloc in zip(absorbed_left_words, joint_alloc[:n_left], strict=True):
+                        words.append(replace(lw, start_ms=alloc.start_ms, end_ms=alloc.end_ms, timing_source=alloc.timing_source))
+                    allocs = tuple((a.start_ms, a.end_ms, a.timing_source) for a in joint_alloc[n_left : n_left + n_tok])
+                    for rw, alloc in zip(absorbed_right_words, joint_alloc[n_left + n_tok :], strict=True):
+                        adjusted[rw.id] = replace(rw, start_ms=alloc.start_ms, end_ms=alloc.end_ms)
+                else:
+                    allocs = self._allocate_recovered_official_words(
+                        audio_path=audio_path,
+                        tokens=tokens,
+                        bound_start=eff_start,
+                        bound_end=eff_end,
+                        audio_duration_ms=audio_duration_ms,
+                        config=official_alignment_config,
+                        parakeet_tokens=p_toks,
+                    )
+
+                rec_cands = []
+                for tok, (ts, te, tsrc) in zip(tokens, allocs, strict=True):
+                    w = TimedWordDTO(
+                        id=f"w{len(words) + 1}",
+                        text=tok.text,
+                        start_ms=ts,
+                        end_ms=te,
+                        asr_word_ids=(),
+                        official_token_ids=(tok.id,),
+                        match_type=MatchType.OFFICIAL_ONLY,
+                        text_source=TextSource.OFFICIAL_TRANSCRIPT,
+                        timing_source=tsrc,
+                    )
+                    words.append(w)
+                    rec_cands.append(OfficialAlignmentCandidate(tok.id, tok.text, ts, te, 0.5))
+                    self._emit_mapping(
+                        asset_id, EventCode.FUSION_OFFICIAL_ONLY_RECOVERED, EventSeverity.INFO, w,
+                        source_text=None, result_text=w.text, action="arbiter_recover_official_only",
+                        reason="parakeet_confirmed_official_only_words",
+                    )
+                validations.append(
+                    LocalAlignmentValidation(
+                        tuple(t.id for t in tokens), left_anchor_id, right_anchor_id,
+                        LocalValidationStatus.RECOVERED, "parakeet_confirmed_official_only_words",
+                        tuple(rec_cands),
+                    )
+                )
+                return
+
+            # Parakeet also did NOT hear the official-only tokens -> exclude + check F1!
+            excl = ExcludedOfficialTokens(
+                tuple(t.id for t in tokens), "arbiter_confirms_official_unspoken", left_anchor_id, right_anchor_id
+            )
+            exclusions.append(excl)
+            validations.append(
+                LocalAlignmentValidation(
+                    tuple(t.id for t in tokens), left_anchor_id, right_anchor_id,
+                    LocalValidationStatus.EXCLUDED, "arbiter_confirms_official_unspoken", (),
+                )
+            )
+            self._maybe_queue_f1_drop(
+                review_items, asr, plans, plan_index, run_end, tokens,
+                audio_duration_ms, arbiter_status="ok", parakeet_text=p_text,
+                reason="arbiter_confirms_official_unspoken",
+            )
+            # Also escalate unrecovered official-only negation inside a real silence gap (>= 400ms) to F2!
+            is_off_neg, neg_reason = is_high_risk_fact_flip((), off_surfaces)
+            if is_off_neg and neg_reason == "negation_flip" and (bound_end - bound_start) >= 400:
+                self._append_review_item(
+                    review_items,
+                    trigger_codes=("F2",),
+                    severity="s0",
+                    start_ms=bound_start,
+                    end_ms=bound_end,
+                    asr_word_ids=(),
+                    official_token_ids=tuple(t.id for t in tokens),
+                    whisper_text="",
+                    parakeet_text=p_text,
+                    official_text=official_surface_text(tokens),
+                    recommended_action="adopt_official",
+                    recommended_text=official_surface_text(tokens),
+                    arbiter_status="ok",
+                    asr=asr,
+                    ctx_start=(plans[plan_index - 1].asr_indices[-1] + 1) if (plan_index > 0 and plans[plan_index - 1].asr_indices) else 0,
+                    ctx_end=plans[run_end].asr_indices[0] if (run_end < len(plans) and plans[run_end].asr_indices) else len(asr),
+                    reason="F2_unrecovered_official_negation_in_silence",
+                )
+            return
+
+        # --- Case 3: ASR-only (possible segment-tail hallucination like "about him.") ---
+        if original and not tokens:
+            asr_surfaces = tuple(w.text for w in original)
+            is_tail_asr = (
+                len(original) <= 3
+                and (
+                    asr_indices[-1] + 1 == len(asr)
+                    or asr[asr_indices[-1] + 1].segment_id != original[-1].segment_id
+                )
+            )
+            is_echo = has_segment_tail_repetition_echo(asr, asr_indices[0], asr_indices[-1] + 1)
+            is_fact_flip_asr, flip_asr_reason = is_high_risk_fact_flip(asr_surfaces, ())
+            low_score_short = len(original) <= 3 and all(
+                w.alignment_score is None or w.alignment_score < 0.50 for w in original
+            )
+            parakeet_silent = (not p_surfaces) or is_trivial_filler_or_function_diff(p_surfaces, ())
+            if parakeet_silent and not is_fact_flip_asr and (is_tail_asr or is_echo or low_score_short):
+                # Parakeet did NOT hear these segment-tail / echo / weak extra ASR words -> auto-omit!
+                for item in original:
+                    excluded_asr.append(
+                        ExcludedAsrWord(item.id, item.start_ms, item.end_ms, "arbiter_confirms_asr_hallucination_unspoken")
+                    )
+                self._emit(
+                    asset_id, EventCode.FUSION_ASR_ONLY_EXCLUDED, EventSeverity.INFO,
+                    action="arbiter_omit_asr_only",
+                    reason="parakeet_heard_no_matching_speech_in_anchored_window",
+                    related_ids={"asr_word_ids": ",".join(w.id for w in original)},
+                    source_text=" ".join(asr_surfaces),
+                    start_ms=original[0].start_ms,
+                    end_ms=original[-1].end_ms,
+                )
+                return
+
+            # Retain ASR words; flag F2 if Parakeet did not hear a high-risk negation/number, or F4 if repetition echo.
+            _append_whisper_original()
+            if parakeet_silent and is_fact_flip_asr:
+                self._append_review_item(
+                    review_items,
+                    trigger_codes=("F2",),
+                    severity="s0",
+                    start_ms=original[0].start_ms,
+                    end_ms=original[-1].end_ms,
+                    asr_word_ids=tuple(w.id for w in original),
+                    official_token_ids=(),
+                    whisper_text=" ".join(asr_surfaces),
+                    parakeet_text=p_text,
+                    official_text="",
+                    recommended_action="adopt_whisper",
+                    recommended_text=" ".join(asr_surfaces),
+                    arbiter_status="ok",
+                    asr=asr,
+                    ctx_start=asr_indices[0],
+                    ctx_end=asr_indices[-1] + 1,
+                    reason=f"F2_parakeet_silent_on_asr_only:{flip_asr_reason}",
+                )
+                return
+            if is_echo:
+                self._append_review_item(
+                    review_items,
+                    trigger_codes=("F4",),
+                    severity="s1",
+                    start_ms=original[0].start_ms,
+                    end_ms=original[-1].end_ms,
+                    asr_word_ids=tuple(w.id for w in original),
+                    official_token_ids=(),
+                    whisper_text=" ".join(asr_surfaces),
+                    parakeet_text=p_text,
+                    official_text="",
+                    recommended_action="delete_asr",
+                    recommended_text="",
+                    arbiter_status="ok",
+                    asr=asr,
+                    ctx_start=asr_indices[0],
+                    ctx_end=asr_indices[-1] + 1,
+                    reason="F4_segment_tail_repetition_echo",
+                )
 
     @staticmethod
     def _difference_window(
@@ -1286,7 +2943,7 @@ class TranscriptFusionService:
         matching: MatchingPolicy,
         config: OfficialAlignmentConfig,
     ) -> _DifferenceWindow | None:
-        if len(asr_indices) > matching.max_group_size or len(official_indices) > matching.max_official_only_words:
+        if len(asr_indices) > matching.max_group_size:
             return None
         if official_indices and not _same_official_context(official, official_indices):
             return None
@@ -1304,7 +2961,15 @@ class TranscriptFusionService:
             return None
         start_ms = left.end_ms if left else 0
         end_ms = right.start_ms if right else audio_duration_ms
-        if not 0 <= end_ms - start_ms <= 5_000:
+        # Unlock >=4 official-only words when acoustic space (gap >= 800ms or inflated neighbor >= 1500ms) exists.
+        long_official = len(official_indices) > matching.max_official_only_words
+        if long_official:
+            has_space = (end_ms - start_ms >= 800) or any(
+                w is not None and (w.end_ms - w.start_ms) >= 1_500 for w in (left, right)
+            )
+            if not has_space or not 0 <= end_ms - start_ms <= 30_000:
+                return None
+        elif not 0 <= end_ms - start_ms <= 5_000:
             return None
 
         context = official_indices[0] if official_indices else before.official_indices[-1]
@@ -1701,8 +3366,20 @@ class TranscriptFusionService:
         results = self._score_windows(asset_id, audio_path, words, tokens, pairs, window, config)
         if results and self._asr_refutes_official(results, window, quantity):
             return None, "stable same-window likelihood and distinct ASR words refute the official reading", None
-        if results and self._publication_evidence(results[0].official, window, results[0].readings, quantity):
-            return results[0].official, "located official reading has valid time and lacks strong ASR refutation", None
+        if results and self._publication_evidence(
+            results[0].official, window, results[0].readings, quantity,
+            competitor=results[0].asr,
+            is_one_to_one=(len(words) == len(tokens) == 1),
+        ):
+            winner = results[0].official
+            # 1-to-1 micro-window (<300ms): inherit anchor word timing if CTC micro-window collapsed timestamps
+            if (
+                len(words) == len(tokens) == 1
+                and (winner.start_ms is None or winner.end_ms is None)
+                and (words[0].end_ms - words[0].start_ms) <= 300
+            ):
+                winner = replace(winner, start_ms=words[0].start_ms, end_ms=words[0].end_ms)
+            return winner, "located official reading has valid time and lacks strong ASR refutation", None
 
         if context is not None and (quantity or (results and results[0].official.start_ms is not None)):
             result = self._compare_context(asset_id, audio_path, words, tokens, window, context, pairs, config)
@@ -1714,7 +3391,11 @@ class TranscriptFusionService:
                 )
                 if checks and self._asr_refutes_official(checks, revised, quantity):
                     return None, "stable likelihood and independent ASR evidence refute the official reading after retiming", None
-                if self._publication_evidence(result.official, revised, result.readings, quantity):
+                if self._publication_evidence(
+                    result.official, revised, result.readings, quantity,
+                    competitor=result.asr,
+                    is_one_to_one=(len(words) == len(tokens) == 1),
+                ):
                     reason = "official reading is supported between jointly verified shared word cuts"
                     if quantity and any(item.score < 0.20 for item in result.official.word_evidence):
                         reason += "; the weakest amount components leave precision ambiguity"
@@ -1723,17 +3404,49 @@ class TranscriptFusionService:
 
     @staticmethod
     def _publication_evidence(
-        reading: AcousticCandidateEvidence, window: _DifferenceWindow, readings: tuple[str, str], quantity: bool,
+        reading: AcousticCandidateEvidence,
+        window: _DifferenceWindow,
+        readings: tuple[str, str],
+        quantity: bool,
+        *,
+        competitor: AcousticCandidateEvidence | None = None,
+        is_one_to_one: bool = False,
     ) -> bool:
-        if not (
-            reading.ctc_log_likelihood is not None
-            and reading.start_ms is not None and reading.end_ms is not None
+        """Degraded arbiter=OFF publication check (ADR-0044 Rank 1 fix: never invert winning official reading)."""
+        if reading.ctc_log_likelihood is None:
+            return False
+        has_valid_span = (
+            reading.start_ms is not None
+            and reading.end_ms is not None
             and window.start_ms <= reading.start_ms < reading.end_ms <= window.end_ms
-            and reading.mean_character_score >= 0.15 and reading.energy_coverage >= 0.25
-        ):
+        )
+        # Rank 1 fix: never discard a winning official reading solely because a short slice (<300ms)
+        # depressed mean_character_score or laughter depressed energy_coverage.
+        official_beat_competitor = (
+            competitor is not None
+            and competitor.ctc_log_likelihood is not None
+            and reading.ctc_log_likelihood >= competitor.ctc_log_likelihood
+        )
+        strong_win = (
+            competitor is not None
+            and competitor.ctc_log_likelihood is not None
+            and (reading.ctc_log_likelihood - competitor.ctc_log_likelihood) >= 2.0
+        )
+        if not has_valid_span:
+            # Allow 1-to-1 micro-window timing inheritance only when non-quantity and official beat ASR
+            if is_one_to_one and not quantity and official_beat_competitor and (window.end_ms - window.start_ms) <= 300:
+                return True
             return False
         if not quantity:
-            return True
+            if strong_win:
+                return True
+            if official_beat_competitor and (reading.mean_character_score >= 0.05 or (window.end_ms - window.start_ms) <= 300):
+                return True
+            if reading.mean_character_score >= 0.15 and reading.energy_coverage >= 0.25:
+                return True
+            return False
+        if not (reading.mean_character_score >= 0.15 and reading.energy_coverage >= 0.25):
+            return False
         indices = TranscriptFusionService._different_word_indices(readings[0], readings[1])
         evidence = reading.word_evidence
         if len(evidence) != len(readings[1].split()):
@@ -1785,15 +3498,27 @@ class TranscriptFusionService:
         with_extra = result.asr_context.ctc_log_likelihood
         without_extra = result.official_context.ctc_log_likelihood
         evidence = result.asr_context_difference
-        omit = (
-            with_extra is not None and without_extra is not None
-            and without_extra - with_extra >= 6.0
+        ctx_margin = (without_extra - with_extra) if (with_extra is not None and without_extra is not None) else None
+        local_margin = (
+            (result.official.ctc_log_likelihood - result.asr.ctc_log_likelihood)
+            if (result.asr.ctc_log_likelihood is not None and result.official.ctc_log_likelihood is not None)
+            else None
+        )
+        # Rank 1 (arbiter=OFF) fix: unlock 6-lock deadlock when contextual omission evidence is overwhelming
+        strict_omit = (
+            ctx_margin is not None and ctx_margin >= 6.0
             and not result.context_refined_for_official
-            and result.asr.ctc_log_likelihood is not None and result.official.ctc_log_likelihood is not None
-            and result.official.ctc_log_likelihood - result.asr.ctc_log_likelihood >= 4.0
+            and local_margin is not None and local_margin >= 4.0
             and bool(evidence) and all(word.score < 0.12 for word in evidence)
             and result.official_context.mean_character_score >= 0.45
         )
+        overwhelming_omit = (
+            ctx_margin is not None and ctx_margin >= 12.0
+            and local_margin is not None and local_margin >= 2.0
+            and bool(evidence) and all(word.score < 0.50 for word in evidence)
+            and result.official_context.mean_character_score >= 0.35
+        )
+        omit = strict_omit or overwhelming_omit
         reason = (
             "complete context supports omission and extra words lack independent speech evidence" if omit
             else "complete context does not justify removing the timed ASR words"

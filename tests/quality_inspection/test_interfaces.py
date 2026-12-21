@@ -143,7 +143,10 @@ def test_full_public_run_and_static_reuse(case, monkeypatch):
     outcome = handler.handle(case.command)
     _, _, html, clips = _assert_publication(case, outcome)
     assert outcome.hard_redline_passed is True
-    assert outcome.redlines == {**dict.fromkeys((f"R{number}" for number in range(1, 7)), "PASS"), "R7": "NOT_RUN"}
+    assert outcome.redlines == {
+        **dict.fromkeys(("R1", "R2", "R3", "R4", "R5", "R6", "R8", "R9", "R10", "R11", "R12", "R13"), "PASS"),
+        "R7": "NOT_RUN",
+    }
     assert outcome.r7_status == "not_run" and outcome.writes == outcome.clip_count + 3
 
     assert not re.search(r"(?:https?:)?//", html)

@@ -46,6 +46,11 @@ class ArtifactType(str, Enum):
     SUBTITLE_RENDER_REPORT = "subtitle_render_report"
     SUBTITLE_RENDER_MANIFEST = "subtitle_render_manifest"
     RENDERED_VIDEO = "rendered_video"
+    REVIEW_DECISIONS = "review_decisions"
+    FUSION_REVIEW_PACKET = "fusion_review_packet"
+    FUSION_REVIEW_DECISIONS = "fusion_review_decisions"
+    REVIEWED_BILINGUAL_DRAFT = "reviewed_bilingual_draft"
+    REVIEW_OVERLAY_MANIFEST = "review_overlay_manifest"
     MANIFEST = "manifest"
     PROVENANCE = "provenance"
 
@@ -88,6 +93,11 @@ CANONICAL_FILENAMES: dict[ArtifactType, str] = {
     ArtifactType.SUBTITLE_RENDER_REPORT: "subtitle_rendering_report.json",
     ArtifactType.SUBTITLE_RENDER_MANIFEST: "subtitle_rendering_manifest.json",
     ArtifactType.RENDERED_VIDEO: "video_中文字幕.mp4",
+    ArtifactType.REVIEW_DECISIONS: "review_decisions.json",
+    ArtifactType.FUSION_REVIEW_PACKET: "fusion_review_packet.json",
+    ArtifactType.FUSION_REVIEW_DECISIONS: "fusion_review_decisions.json",
+    ArtifactType.REVIEWED_BILINGUAL_DRAFT: "reviewed_bilingual_draft.json",
+    ArtifactType.REVIEW_OVERLAY_MANIFEST: "review_overlay_manifest.json",
     ArtifactType.MANIFEST: "manifest.json",
     ArtifactType.PROVENANCE: "provenance.json",
 }

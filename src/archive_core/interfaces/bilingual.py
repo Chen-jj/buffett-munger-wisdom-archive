@@ -22,7 +22,11 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _WORD = re.compile(r"w[1-9][0-9]*")
 _DISPLAY_GROUP = re.compile(r"dg[1-9][0-9]*")
 _Cue = TypeVar("_Cue")
-_STAGES = frozenset({"acquisition", "media_download", "media_derivation", "transcription", "source_chunking", "translation", "bilingual_postprocessing", "srt_export", "subtitle_rendering"})
+_STAGES = frozenset({
+    "acquisition", "media_download", "media_derivation", "transcription",
+    "transcription_fusion", "source_alignment", "source_chunking", "translation",
+    "bilingual_postprocessing", "srt_export", "subtitle_rendering",
+})
 
 
 def _text(value: object, name: str) -> None:

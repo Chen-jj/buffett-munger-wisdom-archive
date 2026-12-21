@@ -71,7 +71,7 @@ def test_prepare_publishes_qc_and_releases_lock(cli_workspace, capsys, passed):
     assert prepared["status"] == "succeeded"
     assert prepared["qc_report_html_path"] == str(html)
     assert prepared["hard_redline_passed"] is report["hard_redline_passed"] is passed
-    redlines = dict.fromkeys(("R1", "R2", "R3", "R4", "R5", "R6"), "PASS")
+    redlines = dict.fromkeys(("R1", "R2", "R3", "R4", "R5", "R6", "R8", "R9", "R10", "R11", "R12", "R13"), "PASS")
     redlines.update(R5="PASS" if passed else "FAIL", R7="NOT_RUN")
     assert prepared["redlines"] == report["redlines"] == redlines
     assert case.calls == ["preflight", "clips"]

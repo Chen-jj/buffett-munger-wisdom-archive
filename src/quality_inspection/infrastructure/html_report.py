@@ -1,4 +1,6 @@
-"""Render a standalone QC report with local video and interactive SVG comparisons."""
+"""Render a standalone offline QC report (ADR-0041) with bullet gauges, funnel, and evidence."""
+
+from __future__ import annotations
 
 from html import escape
 import json
@@ -6,7 +8,7 @@ from pathlib import PurePath
 from urllib.parse import quote
 
 from quality_inspection.domain.models import HistorySnapshot
-from quality_inspection.domain.statistics import compute_history_comparison
+from quality_inspection.domain.statistics import DIRECT_METRIC_BANDS, compute_history_comparison
 
 
 _FINGERPRINT_FIELDS = {
@@ -17,71 +19,54 @@ _FINGERPRINT_FIELDS = {
 }
 _KPI_LABELS = {
     "cue_count": "Cues",
+    "display_group_count": "Chinese display groups",
     "total_duration_ms": "Media duration (ms)",
-    "median_en_cps": "Median English CPS",
-    "median_zh_cps": "Median Chinese CPS",
-    "short_cue_count": "Cues under 0.834 s",
-    "long_cue_count": "Cues over 7.0 s",
-    "short_gap_count": "Gaps under 2 frames",
-    "four_line_count": "Four-line cues",
-    "style_violation_total": "Style violations",
-    "postprocess_rewritten_count": "Rewritten windows",
-    "orphan_ending_ratio": "Orphan function-word endings",
-    "display_merge_pair_count": "Merged Chinese display pairs",
-    "display_merge_coverage_ratio": "English screens sharing Chinese",
-    "display_merge_fallback_count": "Pass 2 mechanical fallbacks",
+    "fusion_divergence_rate": "D1 Fusion divergence (%)",
+    "zh_cps_p95": "D2 ZH CPS P95 (字/秒)",
+    "zh_flash_rate": "D3 ZH flash rate (条/小时)",
+    "zh_multiline_rate": "D4 ZH multiline (%)",
+    "pass1_intervention_rate": "D5 Pass 1 intervention (%)",
+    "pass2_rejection_rate": "D6 Pass 2 rejection (%)",
+    "display_merge_coverage_pct": "Pass 2 merge coverage (%)",
+    "zh_comfort_duration_ratio": "O3 ZH comfort duration (%)",
+    "s1_lint_total": "S1 Lint violations",
 }
-_RATIO_KPIS = {"orphan_ending_ratio", "display_merge_coverage_ratio"}
-_DURATION_BUCKETS = ("<0.834s", "[0.834s, 2.0s)", "[2.0s, 4.0s)", "[4.0s, 7.0s]", ">7.0s")
-_CPS_BUCKETS = ("[0, 5)", "[5, 10)", "[10, 15)", "[15, 20)", "[20, 25)", "[25, 30)", ">=30")
-_CATEGORIES = {"A": "A 风险定向", "B": "B 观感连播", "full": "full"}
-_STATUS_CLASSES = {"PASS": "pass", "FAIL": "fail", "NOT_RUN": "pending"}
-_BAR_WIDTH = 300
-_LAYOUT_WIDTH = 560
+_ZH_CPS_BUCKETS = ("[0, 4)", "[4, 6)", "[6, 8)", "[8, 10)", ">=10")
+_CATEGORIES = {"A": "A 风险定向", "B": "B 无偏连播", "full": "full"}
+_STATUS_CLASSES = {"PASS": "pass", "FAIL": "fail", "WAIVED": "waived", "NOT_RUN": "pending", "WARN": "warn"}
 
 _STYLE = """
-:root { color-scheme: light; font: 16px/1.55 system-ui, sans-serif; color: #202b3e; background: #f1f4f9; }
-body { margin: 0 auto; padding: clamp(1rem, 4vw, 3rem); max-width: 78rem; }
-header, section { background: white; border: 1px solid #d9e2ee; border-radius: .85rem; padding: clamp(1rem, 3vw, 2rem); margin-bottom: 1.25rem; }
-h1, h2, h3, h4, p { margin: 0 0 .7rem; }
-h1 { font-size: clamp(1.7rem, 4vw, 2.65rem); overflow-wrap: anywhere; }
-h2 { font-size: 1.4rem; }
-h3 { font-size: 1rem; }
-.pills, .legend, .kpis { display: flex; flex-wrap: wrap; gap: .55rem; margin-bottom: 1rem; }
-.pill, .delta { border-radius: .45rem; padding: .15rem .55rem; font-size: .85rem; font-weight: 600; }
-.pass { background: #dcfce7; color: #14532d; }
-.fail { background: #fee2e2; color: #991b1b; }
-.pending, .delta { background: #ebeff7; color: #354568; }
-.charts, .clips, .diff-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 29rem), 1fr)); gap: 1rem; }
-figure, article, .kpi { margin: 0; border: 1px solid #d9e2ee; border-radius: .65rem; padding: .85rem; min-width: 0; }
-.kpi { flex: 1 1 9rem; }
-.kpi strong { display: block; font-size: 1.4rem; margin: .2rem 0; }
-figcaption { font-weight: 650; margin-bottom: .4rem; }
-svg { width: 100%; height: auto; display: block; }
-svg text { fill: #26364d; font-size: 15px; }
-.current-bar { fill: #3564a8; }
-.baseline-bar { fill: #9cabc0; }
-.duration-tail { fill: #79539e; }
-.layout-2 { fill: #3564a8; background: #3564a8; }
-.layout-3 { fill: #237c8b; background: #237c8b; }
-.layout-4 { fill: #79539e; background: #79539e; }
-.swatch { display: inline-block; width: .75em; height: .75em; margin-right: .35em; border-radius: .15em; }
-.swatch.current { background: #3564a8; }
-.swatch.baseline { background: #9cabc0; }
-.swatch.tail { background: #79539e; }
-dl { display: grid; grid-template-columns: minmax(8rem, 14rem) 1fr; margin-top: .4rem; }
-dt, dd { padding: .35rem 0; }
-dt { font-weight: 600; }
-dd { margin: 0; }
+:root { color-scheme: dark; font: 15px/1.55 system-ui, -apple-system, sans-serif; color: #e2e8f0; background: #0e1116; }
+body { margin: 0 auto; padding: clamp(1rem, 3vw, 2.5rem); max-width: 82rem; }
+header, section { background: #161b22; border: 1px solid #263040; border-radius: .75rem; padding: 1.35rem 1.5rem; margin-bottom: 1.15rem; }
+h1, h2, h3, h4, p { margin: 0 0 .65rem; }
+h1 { font-size: 1.75rem; overflow-wrap: anywhere; }
+h2 { font-size: 1.2rem; color: #f8fafc; }
+.pills, .kpis { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .85rem; }
+.pill, .delta { border-radius: .4rem; padding: .2rem .55rem; font-size: .82rem; font-weight: 600; font-family: ui-monospace, monospace; }
+.pass { background: #064e3b; color: #a7f3d0; }
+.fail { background: #7f1d1d; color: #fecaca; }
+.waived { background: #1e3a5f; color: #bae6fd; }
+.warn { background: #78350f; color: #fde68a; }
+.pending, .delta { background: #1e293b; color: #cbd5e1; }
+.gate-BLOCKED { background: #991b1b; color: #fff; font-size: .95rem; padding: .35rem .8rem; }
+.gate-REVIEW_NEEDED { background: #92400e; color: #fef3c7; font-size: .95rem; padding: .35rem .8rem; }
+.gate-READY { background: #065f46; color: #d1fae5; font-size: .95rem; padding: .35rem .8rem; }
+.gauges, .funnel, .clips { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr)); gap: .85rem; }
+.card, article, .kpi { background: #0f141b; border: 1px solid #263040; border-radius: .6rem; padding: .9rem; min-width: 0; }
+.kpi { flex: 1 1 10rem; }
+.kpi strong { display: block; font-size: 1.35rem; margin: .15rem 0; font-family: ui-monospace, monospace; }
+.gauge-track { position: relative; height: 14px; background: #1e293b; border-radius: 7px; margin: .5rem 0; overflow: hidden; }
+.gauge-band { position: absolute; top: 0; bottom: 0; background: rgba(16, 185, 129, .24); }
+.gauge-bar { position: absolute; top: 2px; bottom: 2px; left: 0; background: #38bdf8; border-radius: 5px; }
 .table { overflow-x: auto; }
-table { border-collapse: collapse; width: 100%; margin: .65rem 0 1rem; }
-th, td { border-bottom: 1px solid #d9e2ee; text-align: left; vertical-align: top; padding: .5rem; }
+table { border-collapse: collapse; width: 100%; margin: .5rem 0; font-size: .9rem; }
+th, td { border-bottom: 1px solid #263040; text-align: left; vertical-align: top; padding: .48rem; }
 dd, td, article, option { overflow-wrap: anywhere; }
-select { font: inherit; max-width: 100%; margin: .35rem 0; }
-video { width: 100%; max-height: 26rem; margin: .5rem 0; background: #171d2a; border-radius: .4rem; }
-details { margin-top: .75rem; }
+select { font: inherit; background: #0f141b; color: #e2e8f0; border: 1px solid #334155; border-radius: .35rem; padding: .25rem .5rem; }
+video { width: 100%; max-height: 22rem; margin: .5rem 0; background: #000; border-radius: .4rem; }
+details { margin-top: .6rem; }
 summary { cursor: pointer; font-weight: 600; }
-li { margin: .45rem 0; }
 .subtitle { white-space: pre-wrap; }
 """
 
@@ -92,328 +77,253 @@ const number = (value) => value.toLocaleString("en-US", {useGrouping: false, max
 const numeric = (value) => typeof value === "number" && Number.isFinite(value);
 const display = (value) => value == null ? "—" : typeof value === "string" ? value : JSON.stringify(value);
 
-picker.addEventListener("change", () => {
-  const baseline = report.history_snapshots?.[picker.value];
-  const distributions = baseline?.distributions;
-  for (const badge of document.querySelectorAll("[data-kpi-delta]")) {
-    const key = badge.dataset.kpiDelta;
-    const current = report.kpis[key];
-    const previous = baseline?.kpis?.[key];
-    const delta = numeric(current) && numeric(previous) ? current - previous : null;
-    const ratio = badge.hasAttribute("data-kpi-ratio");
-    badge.textContent = delta == null ? "—" :
-      (delta > 0 ? "+" : "") + number(delta * (ratio ? 100 : 1)) + (ratio ? " pp" : "");
-  }
-  for (const row of document.querySelectorAll("[data-fingerprint]")) {
-    const key = row.dataset.fingerprint;
-    const current = report.config_fingerprint?.[key];
-    const previous = baseline?.config_fingerprint?.[key];
-    row.querySelector(".previous").textContent = display(previous);
-    row.querySelector(".change").textContent = baseline ?
-      (JSON.stringify(current) === JSON.stringify(previous) ? "Same" : "Changed") : "—";
-  }
-  for (const chart of document.querySelectorAll("[data-chart]")) {
-    const {chart: metric, group, scale, ratio} = chart.dataset;
-    let values = distributions?.[metric];
-    if (group) values = values?.[group];
-    for (const bar of chart.querySelectorAll("[data-bucket]")) {
-      const bucket = bar.dataset.bucket;
-      const value = values?.[bucket];
-      const width = numeric(value) ? value * Number(scale) : 0;
-      bar.setAttribute("width", width);
-      bar.nextElementSibling.textContent = numeric(value) ?
-        number(value * (ratio ? 100 : 1)) + (ratio ? "%" : "") : "—";
+if (picker) {
+  picker.addEventListener("change", () => {
+    const baseline = report.history_snapshots?.[picker.value];
+    for (const badge of document.querySelectorAll("[data-kpi-delta]")) {
+      const key = badge.dataset.kpiDelta;
+      const current = report.kpis?.[key];
+      const previous = baseline?.kpis?.[key];
+      const delta = numeric(current) && numeric(previous) ? current - previous : null;
+      badge.textContent = delta == null ? "—" : (delta > 0 ? "+" : "") + number(delta);
     }
-  }
-  let offset = 0;
-  for (const bar of document.querySelectorAll("[data-layout]")) {
-    const lines = bar.dataset.layout;
-    const value = distributions?.line_layout_percentages?.[lines];
-    const width = numeric(value) ? value * Number(bar.dataset.scale) : 0;
-    bar.setAttribute("x", offset);
-    bar.setAttribute("width", width);
-    offset += width;
-    document.querySelector('[data-layout-value="' + lines + '"]').textContent =
-      numeric(value) ? number(value) + "%" : "—";
-  }
-});
+    for (const row of document.querySelectorAll("[data-fingerprint]")) {
+      const key = row.dataset.fingerprint;
+      const current = report.config_fingerprint?.[key];
+      const previous = baseline?.config_fingerprint?.[key];
+      row.querySelector(".previous").textContent = display(previous);
+      row.querySelector(".change").textContent = baseline ?
+        (JSON.stringify(current) === JSON.stringify(previous) ? "Same" : "Changed") : "—";
+    }
+  });
+}
 """
 
 
-def _json(value) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+def _number(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    if isinstance(value, int):
+        return str(value)
+    return f"{value:.2f}".rstrip("0").rstrip(".")
 
 
-def _text(value) -> str:
+def _delta(value: object) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "—"
+    prefix = "+" if value > 0 else ""
+    return f"{prefix}{_number(value)}"
+
+
+def _display(value: object) -> str:
     if value is None:
         return "—"
-    return escape(value if isinstance(value, str) else _json(value))
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _numeric(value) -> bool:
-    return type(value) in (int, float)
-
-
-def _number(value, *, multiplier: int = 1, suffix: str = "", signed: bool = False) -> str:
-    if not _numeric(value):
+def _timecode(ms: object) -> str:
+    if type(ms) is not int or ms < 0:
         return "—"
-    sign = "+" if signed and value > 0 else ""
-    return sign + f"{value * multiplier:.2f}".rstrip("0").rstrip(".") + suffix
-
-
-def _status_pill(label: str, status: str) -> str:
-    return f'<span class="pill {_STATUS_CLASSES.get(status, "pending")}">{escape(label)} {escape(status)}</span>'
-
-
-def _findings_table(findings: list[dict]) -> str:
-    if not findings:
-        return ""
-    rows = "".join(
-        f'<tr><td>{_text(row.get("rule_id"))}</td><td>{_text(row.get("code"))}</td>'
-        f'<td>{_text(row.get("cue_id"))}</td><td>{_text(row.get("start_ms"))}–{_text(row.get("end_ms"))}</td>'
-        f'<td>{_text(row.get("reason"))}</td></tr>'
-        for row in findings
-    )
-    return (
-        '<h2>Redline findings</h2><div class="table"><table><thead><tr>'
-        '<th>Rule</th><th>Code</th><th>Cue ID</th><th>Range (ms)</th><th>Reason</th>'
-        f'</tr></thead><tbody>{rows}</tbody></table></div>'
-    )
-
-
-def _overview(report: dict, deltas: dict) -> str:
-    status = "PASS" if report.get("hard_redline_passed") else "FAIL"
-    rules = report.get("redlines", {})
-    pills = "".join(_status_pill(rule, rules.get(rule, "NOT_RUN")) for rule in (f"R{i}" for i in range(1, 8)))
-    fingerprint = report.get("config_fingerprint", {})
-    versions = "".join(f"<dt>{label}</dt><dd>{_text(fingerprint.get(key))}</dd>"
-                       for key, label in _FINGERPRINT_FIELDS.items())
-    cards = []
-    for key, value in report.get("kpis", {}).items():
-        ratio = key in _RATIO_KPIS
-        amount = _number(value, multiplier=100 if ratio else 1, suffix="%" if ratio else "")
-        delta = _number(deltas.get(key), multiplier=100 if ratio else 1, suffix=" pp" if ratio else "", signed=True)
-        ratio_attribute = " data-kpi-ratio" if ratio else ""
-        cards.append(
-            f'<div class="kpi">{escape(_KPI_LABELS.get(key, key))}<strong>{amount}</strong>'
-            f'<span class="delta" data-kpi-delta="{escape(key)}"{ratio_attribute} aria-label="Delta from historical baseline">{delta}</span></div>'
-        )
-    return (
-        f'<header><h1>Quality inspection · {_text(report.get("asset_id"))}</h1>'
-        f'<div class="pills">{_status_pill("Overall redlines", status)}{pills}</div>'
-        f'{_findings_table(report.get("findings", []))}'
-        f'<h2>Configuration fingerprint</h2><dl>{versions}</dl>'
-        f'<h2>Key metrics</h2><div class="kpis">{"".join(cards)}</div></header>'
-    )
-
-
-def _history_panel(history: tuple[HistorySnapshot, ...], selected: int | None, fingerprint: dict) -> str:
-    baseline = history[selected] if selected is not None else None
-    previous = baseline.config_fingerprint if baseline else {}
-    options = []
-    for index, snapshot in enumerate(history):
-        timestamp = f" · {escape(snapshot.completed_at)}" if snapshot.completed_at else ""
-        selected_attr = " selected" if index == selected else ""
-        options.append(f'<option value="{index}"{selected_attr}>{escape(snapshot.run_label)}{timestamp}</option>')
-    disabled = "" if history else " disabled"
-    option_list = "".join(options) if history else "<option>No historical runs</option>"
-    rows = []
-    for key, label in _FINGERPRINT_FIELDS.items():
-        change = "—"
-        if baseline:
-            change = "Same" if fingerprint.get(key) == previous.get(key) and (key in fingerprint) == (key in previous) else "Changed"
-        rows.append(
-            f'<tr data-fingerprint="{key}"><th scope="row">{label}</th><td>{_text(fingerprint.get(key))}</td>'
-            f'<td class="previous">{_text(previous.get(key))}</td><td class="change">{change}</td></tr>'
-        )
-    return (
-        '<section><h2>History comparison</h2><label for="history-baseline">Historical baseline</label> '
-        f'<select id="history-baseline"{disabled}>{option_list}</select>'
-        '<div class="table"><table><caption>Configuration fingerprint differences</caption>'
-        '<thead><tr><th>Field</th><th>Current</th><th>Baseline</th><th>Difference</th></tr></thead>'
-        f'<tbody>{"".join(rows)}</tbody></table></div></section>'
-    )
-
-
-def _series(distributions: dict, metric: str, group: str) -> dict:
-    result = distributions.get(metric, {})
-    return result.get(group, {}) if group else result
-
-
-def _bar_chart(
-    title: str, metric: str, rows: dict[str, str], current: dict, baseline: dict, all_history: list[dict],
-    *, group: str = "", ratio: bool = False, highlights: tuple[str, ...] = (),
-) -> str:
-    values = (value for series in (current, *all_history) for key in rows
-              if _numeric(value := series.get(key)))
-    scale = _BAR_WIDTH / max(1, max(values, default=0))
-    ratio_attr = ' data-ratio="true"' if ratio else ""
-    body = []
-    for index, (key, label) in enumerate(rows.items()):
-        top = index * 40
-        current_value, baseline_value = current.get(key), baseline.get(key)
-        current_width = current_value * scale if _numeric(current_value) else 0
-        baseline_width = baseline_value * scale if _numeric(baseline_value) else 0
-        bar_class = "duration-tail" if key in highlights else "current-bar"
-        multiplier, suffix = (100, "%") if ratio else (1, "")
-        body.append(
-            f'<text x="0" y="{top + 20}">{escape(label)}</text>'
-            f'<rect class="{bar_class}" x="244" y="{top + 2}" width="{current_width:.8g}" height="11" />'
-            f'<text x="554" y="{top + 12}">{_number(current_value, multiplier=multiplier, suffix=suffix)}</text>'
-            f'<rect class="baseline-bar" x="244" y="{top + 18}" width="{baseline_width:.8g}" height="11"'
-            f' data-bucket="{escape(key)}" />'
-            f'<text x="554" y="{top + 28}">{_number(baseline_value, multiplier=multiplier, suffix=suffix)}</text>'
-        )
-    return (
-        f'<figure><figcaption>{title}</figcaption>'
-        f'<svg role="img" aria-label="{title}" viewBox="0 0 620 {max(len(rows), 1) * 40}"'
-        f' data-chart="{metric}" data-group="{group}" data-scale="{scale:.12g}"{ratio_attr}>'
-        f'{"".join(body)}</svg></figure>'
-    )
-
-
-def _layout_chart(current: dict, baseline: dict) -> str:
-    scale = _LAYOUT_WIDTH / 100
-    bars, legend = [], []
-    for label, series, y in (("Current", current, 21), ("Baseline", baseline, 60)):
-        bars.append(f'<text x="0" y="{y - 4}">{label}</text>')
-        offset = 0.0
-        for lines in ("2", "3", "4"):
-            width = series.get(lines, 0) * scale
-            attrs = f' data-layout="{lines}" data-scale="{scale}"' if label == "Baseline" else ""
-            bars.append(
-                f'<rect class="layout-{lines}" x="{offset:.8g}" y="{y}" width="{width:.8g}" height="12"{attrs} />'
-            )
-            offset += width
-    for lines in ("2", "3", "4"):
-        legend.append(
-            f'<li><i class="swatch layout-{lines}"></i>{lines} lines · {_number(current.get(lines), suffix="%")} / '
-            f'<span data-layout-value="{lines}">{_number(baseline.get(lines), suffix="%")}</span></li>'
-        )
-    return (
-        '<figure><figcaption>Subtitle line layout</figcaption>'
-        f'<svg role="img" aria-label="2-line, 3-line and 4-line layout shares" viewBox="0 0 560 78">{"".join(bars)}</svg>'
-        f'<ul class="legend">{"".join(legend)}</ul></figure>'
-    )
-
-
-def _distribution_panel(current: dict, baseline: dict, history: tuple[HistorySnapshot, ...]) -> str:
-    def chart(title, metric, rows, *, group="", ratio=False, highlights=()):
-        return _bar_chart(
-            title, metric, rows, _series(current, metric, group), _series(baseline, metric, group),
-            [_series(run.distributions, metric, group) for run in history], group=group, ratio=ratio,
-            highlights=highlights,
-        )
-
-    style_codes = sorted({
-        code for distributions in (current, *(run.distributions for run in history))
-        for code in _series(distributions, "style_violations", "counts")
-    })
-    charts = [
-        chart("English duration distribution", "english_duration", dict(zip(_DURATION_BUCKETS, _DURATION_BUCKETS)),
-              highlights=(_DURATION_BUCKETS[0], _DURATION_BUCKETS[-1])),
-        chart("Chinese CPS distribution", "chinese_cps", dict(zip(_CPS_BUCKETS, _CPS_BUCKETS)), group="histogram"),
-        chart("English CPS distribution", "english_cps", dict(zip(_CPS_BUCKETS, _CPS_BUCKETS)), group="histogram"),
-        _layout_chart(current.get("line_layout_percentages", {}), baseline.get("line_layout_percentages", {})),
-        chart("Frame gaps", "frame_gaps", {"short_gap_count": "<2 frames", "unverified_gap_count": "Unverified"}),
-        chart("Orphan function-word endings", "orphan_endings", {"ratio": "Share of cues"}, ratio=True),
-        chart("ADR-0033 style violations", "style_violations", {code: code for code in style_codes}, group="counts"),
-        chart("ADR-0034 postprocessing", "postprocessing",
-              {"trigger_count": "Triggers", "rewritten_count": "Rewrites", "fallback_count": "Fallbacks"}),
-    ]
-    return (
-        '<section><h2>Distribution overview</h2><div class="legend">'
-        '<span><i class="swatch current"></i>Current</span>'
-        '<span><i class="swatch baseline"></i>Baseline</span>'
-        '<span><i class="swatch tail"></i>Duration tails</span>'
-        f'</div><div class="charts">{"".join(charts)}</div></section>'
-    )
-
-
-def _timestamp(ms: int | None) -> str:
-    if ms is None:
-        return "—"
-    minutes, remainder = divmod(ms, 60_000)
+    seconds, millis = divmod(ms, 1000)
+    minutes, seconds = divmod(seconds, 60)
     hours, minutes = divmod(minutes, 60)
-    seconds, milliseconds = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{milliseconds:03d}"
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}.{millis:03d}"
 
 
-def _subtitles(chinese, english) -> str:
+def _clip_src(output_path: object) -> str:
+    name = PurePath(str(output_path or "")).name
+    return f"clips/{quote(name, safe='')}"
+
+
+def _bullet_gauge(metric_id: str, spec: dict, value: object, extra: str = "") -> str:
+    scale_max = float(spec.get("scale_max") or 100.0)
+    cmin = max(0.0, min(100.0, float(spec.get("comfort_min") or 0.0) / scale_max * 100.0))
+    cmax = max(cmin, min(100.0, float(spec.get("comfort_max") or scale_max) / scale_max * 100.0))
+    pct = max(0.0, min(100.0, float(value) / scale_max * 100.0)) if isinstance(value, (int, float)) else 0.0
+    unit = spec.get("unit", "")
     return (
-        f'<div class="subtitle" lang="zh">{_text(chinese)}</div>'
-        f'<div class="subtitle" lang="en">{_text(english)}</div>'
+        f'<div class="card">'
+        f'<div><strong>{escape(metric_id)} {escape(spec["label"])}</strong> '
+        f'<span class="pill pending">{escape(_number(value))} {escape(unit)}</span></div>'
+        f'<div class="gauge-track">'
+        f'<div class="gauge-band" style="left:{cmin:.1f}%;width:{max(1.0, cmax - cmin):.1f}%"></div>'
+        f'<div class="gauge-bar" style="width:{pct:.1f}%"></div>'
+        f'</div>'
+        f'<div style="font-size:.82rem;color:#94a3b8">舒适区 {escape(_number(spec["comfort_min"]))}–'
+        f'{escape(_number(spec["comfort_max"]))} {escape(unit)}{escape(extra)}</div>'
+        f'</div>'
     )
 
 
-def _postprocessing_diff(window: dict) -> str:
-    columns = []
-    for phase in ("before", "after"):
-        subtitles = _subtitles(window.get(f"{phase}_chinese"), window.get(f"{phase}_english"))
-        boundaries = ""
-        if window.get("boundary_changed") and window.get(phase):
-            ranges = "".join(
-                f'<li>{_timestamp(row.get("start_ms"))}–{_timestamp(row.get("end_ms"))}'
-                f'{" · Omitted" if row.get("omitted") else ""}</li>'
-                for row in window[phase]
-            )
-            boundaries = f'<ul>{ranges}</ul>'
-        columns.append(f'<div><h4>{phase.title()}</h4>{subtitles}{boundaries}</div>')
-    label = "ADR-0038 display merge" if window.get("pass") == 2 else "ADR-0034 postprocessing"
+def _clip_html(clip: dict) -> str:
+    category = _CATEGORIES.get(clip.get("category"), clip.get("category", ""))
+    heading = f"{category} · {clip.get('dimension', '')}"
+    timing = f"{_timecode(clip.get('start_ms'))}–{_timecode(clip.get('end_ms'))}"
+    cues = [
+        f'<li class="subtitle"><strong>{escape(str(cue.get("cue_id", "")))}</strong> '
+        f'{escape(str(cue.get("chinese_text", "")))}<br>{escape(str(cue.get("english_text", "")))}</li>'
+        for cue in clip.get("cues", ())
+    ]
+    cues_block = f"<details><summary>Subtitles ({len(cues)})</summary><ul>{''.join(cues)}</ul></details>" if cues else ""
     return (
-        f'<details open><summary>{label} · {_text(window.get("window_id"))}</summary>'
-        f'<div class="diff-pair">{"".join(columns)}</div></details>'
-    )
-
-
-def _clip_card(clip: dict, windows: list[dict]) -> str:
-    start, end = clip["start_ms"], clip["end_ms"]
-    filename = PurePath(clip["output_path"]).name
-    source = escape("clips/" + quote(filename, safe=""))
-    category = clip.get("category")
-    cues = "".join(
-        f'<li><strong>{_text(cue.get("cue_id"))}</strong>'
-        f'{_subtitles(cue.get("chinese_text"), cue.get("english_text"))}</li>'
-        for cue in clip.get("cues", [])
-    )
-    cue_list = f"<details><summary>Bilingual cues</summary><ul>{cues}</ul></details>" if cues else ""
-    diffs = "".join(
-        _postprocessing_diff(window) for window in windows
-        if window.get("start_ms") is not None and window.get("end_ms") is not None
-        and max(start, window["start_ms"]) < min(end, window["end_ms"])
-    )
-    return (
-        f'<article><h3>{_text(_CATEGORIES.get(category, category))} · {_text(clip.get("dimension"))}</h3>'
-        f'<p>{_timestamp(start)}–{_timestamp(end)}</p><p>{_text(clip.get("reason"))}</p>'
-        f'<video controls preload="metadata" src="{source}"></video>{cue_list}{diffs}</article>'
+        f"<article><h3>{escape(heading)}</h3>"
+        f"<p>{escape(str(clip.get('reason', '')))} ({escape(timing)})</p>"
+        f'<video controls preload="metadata" src="{escape(_clip_src(clip.get("output_path")), quote=True)}"></video>'
+        f"{cues_block}</article>"
     )
 
 
 class LocalHtmlReportRenderer:
+    """Render an offline ADR-0041 QC report with no external URLs."""
+
     def render(self, report_data: dict) -> str:
-        history = tuple(HistorySnapshot(
-            row["run_label"], row.get("workspace_path", ""), row.get("completed_at"),
-            row.get("config_fingerprint", {}), row.get("kpis", {}), row.get("distributions", {}),
-        ) for row in report_data.get("history_snapshots", []))
+        asset_id = str(report_data.get("asset_id", ""))
+        redlines = report_data.get("redlines", {})
+        passed = bool(report_data.get("hard_redline_passed"))
+        gate_status = str(report_data.get("gate_status") or ("READY" if passed else "BLOCKED"))
+        unresolved_s0 = int(report_data.get("unresolved_s0_count") or 0)
+        findings = report_data.get("findings", ())
+        s1_lint = report_data.get("s1_lint", {})
+        direct_metrics = report_data.get("direct_metrics", {})
+        outcome_metrics = report_data.get("outcome_metrics", {})
+        funnel = report_data.get("health_funnel", ())
+        review_queue = report_data.get("review_queue", {})
+        kpis = report_data.get("kpis", {})
         fingerprint = report_data.get("config_fingerprint", {})
-        distributions = report_data.get("distributions", {})
-        comparison = compute_history_comparison(report_data.get("kpis", {}), distributions, fingerprint, history)
-        baseline = comparison["baseline"]
-        selected = next((index for index, row in enumerate(history)
-                         if baseline and (row.run_label, row.workspace_path, row.completed_at)
-                         == (baseline["run_label"], baseline["workspace_path"], baseline["completed_at"])), None)
-        clips = "".join(_clip_card(clip, report_data.get("postprocessing_diffs", []))
-                        for clip in report_data.get("clips", []))
-        if report_data.get("preview_error"):
-            clips = f'<p>Preview unavailable. {_text(report_data["preview_error"])}</p>'
-        embedded = _json(report_data).replace("<", r"\u003c").replace("://", r":\/\/")
+        history = report_data.get("history_snapshots", ())
+
+        comparison = compute_history_comparison(
+            kpis, report_data.get("distributions", {}), fingerprint,
+            tuple(HistorySnapshot(
+                item.get("run_label", ""), item.get("workspace_path", ""), item.get("completed_at"),
+                item.get("config_fingerprint", {}), item.get("kpis", {}), item.get("distributions", {}),
+            ) for item in history),
+        ) if history else {"baseline": None, "kpi_deltas": {}, "fingerprint_diffs": {}}
+
+        baseline_index = next(
+            (i for i, item in enumerate(history)
+             if comparison["baseline"]
+             and item.get("run_label") == comparison["baseline"]["run_label"]
+             and item.get("workspace_path") == comparison["baseline"]["workspace_path"]),
+            0,
+        ) if history else None
+
+        pills = [
+            f'<span class="pill gate-{escape(gate_status)}">{escape(gate_status)}</span>',
+            f'<span class="pill {"pass" if passed else "fail"}">Overall redlines {"PASS" if passed else "FAIL"}</span>',
+            f'<span class="pill {"fail" if unresolved_s0 else "pass"}">Unresolved S0: {unresolved_s0}</span>',
+            *(f'<span class="pill {_STATUS_CLASSES.get(status, "pending")}">{escape(rule)} {escape(str(status))}</span>'
+              for rule, status in redlines.items()),
+        ]
+
+        findings_rows = [
+            f"<tr><td>{escape(str(item.get('rule_id', '')))}</td>"
+            f"<td>{escape(str(item.get('code', '')))}</td>"
+            f"<td>{escape(str(item.get('cue_id') or '—'))}</td>"
+            f"<td>{escape(_timecode(item.get('start_ms')))}–{escape(_timecode(item.get('end_ms')))}</td>"
+            f"<td>{escape(str(item.get('reason', '')))}</td></tr>"
+            for item in findings
+        ]
+        findings_section = (
+            f'<div class="table"><table><thead><tr><th>Rule</th><th>Code</th><th>Cue</th><th>Window</th><th>Reason</th></tr></thead>'
+            f'<tbody>{"".join(findings_rows)}</tbody></table></div>'
+        ) if findings_rows else ""
+
+        # Bullet Gauges for D1-D6 + O3
+        gauges_html = []
+        for metric_id, spec in DIRECT_METRIC_BANDS.items():
+            entry = direct_metrics.get(metric_id, {})
+            val = entry.get("value", kpis.get(spec["key"]))
+            extra = ""
+            if metric_id == "D6" and entry.get("coverage_pct") is not None:
+                extra = f" · 合屏覆盖率 {_number(entry['coverage_pct'])}%"
+            gauges_html.append(_bullet_gauge(metric_id, spec, val, extra))
+        o3_val = (outcome_metrics.get("O3") or {}).get("value", kpis.get("zh_comfort_duration_ratio"))
+        gauges_html.append(_bullet_gauge(
+            "O3",
+            {"label": "中文阅读舒适时长占比", "unit": "%", "comfort_min": 92.0, "comfort_max": 100.0, "scale_max": 100.0},
+            o3_val,
+            "（仅物理可读性，不代表语义分）",
+        ))
+
+        # Four-stage funnel
+        funnel_cards = [
+            f'<div class="card"><h3>{escape(str(stage.get("title", "")))} '
+            f'<span class="pill {_STATUS_CLASSES.get(stage.get("status", "PASS"), "pending")}">{escape(str(stage.get("status", "")))}</span></h3>'
+            f'<p>{escape(str((stage.get("primary_metric") or {}).get("label", "")))}: '
+            f'<strong>{escape(_number((stage.get("primary_metric") or {}).get("value")))} '
+            f'{escape(str((stage.get("primary_metric") or {}).get("unit", "")))}</strong></p>'
+            f'<p style="font-size:.82rem;color:#94a3b8">S0 阻断: {int(stage.get("s0_blockers") or 0)}</p></div>'
+            for stage in funnel
+        ]
+        funnel_section = f'<section><h2>四阶段健康漏斗</h2><div class="funnel">{"".join(funnel_cards)}</div></section>' if funnel_cards else ""
+
+        # KPI cards + History comparison
+        options = [
+            f'<option value="{i}"{" selected" if i == baseline_index else ""}>'
+            f'{escape(str(item.get("run_label", "")))} ({escape(str(item.get("completed_at") or "unknown"))})</option>'
+            for i, item in enumerate(history)
+        ]
+        picker = (
+            f'<select id="history-baseline">{"".join(options)}</select>'
+            if options else '<select id="history-baseline" disabled><option>No historical runs</option></select>'
+        )
+        baseline_fp = history[baseline_index].get("config_fingerprint", {}) if baseline_index is not None else {}
+        fp_rows = []
+        for key, label in _FINGERPRINT_FIELDS.items():
+            cur, prev = fingerprint.get(key), baseline_fp.get(key) if baseline_index is not None else None
+            changed = "—" if baseline_index is None else ("Same" if cur == prev else "Changed")
+            fp_rows.append(
+                f'<tr data-fingerprint="{key}"><td>{label}</td><td>{escape(_display(cur))}</td>'
+                f'<td class="previous">{escape(_display(prev))}</td><td class="change">{changed}</td></tr>'
+            )
+        kpi_cards = [
+            f'<div class="kpi"><span>{escape(_KPI_LABELS.get(key, key))}</span>'
+            f'<strong>{escape(_number(value))}</strong>'
+            f'<span class="delta" data-kpi-delta="{escape(key)}">{escape(_delta(comparison["kpi_deltas"].get(key)))}</span></div>'
+            for key, value in kpis.items()
+        ]
+
+        # Review queue summary
+        q_summary = review_queue.get("summary") or {}
+        queue_section = (
+            f'<section><h2>审片队列概览</h2><div class="pills">'
+            f'<span class="pill fail">必审阻断 Must-Review: {int(q_summary.get("must_review_count", 0))}</span>'
+            f'<span class="pill warn">高危排序 Cat-A: {int(q_summary.get("cat_a_count", 0))}</span>'
+            f'<span class="pill waived">无偏连播 Cat-B: {int(q_summary.get("cat_b_count", 0))}</span>'
+            f'<span class="pill pending">S1 Lint: {int(s1_lint.get("total", 0))}</span>'
+            f'</div><p style="color:#94a3b8">使用 <code>python -m cli review --asset-id {escape(asset_id)} --output-root &lt;DIR&gt;</code> 启动本地交互审片台。</p></section>'
+        )
+
+        # Clips or preview error
+        clips = report_data.get("clips", ())
+        preview_error = report_data.get("preview_error")
+        if preview_error is not None:
+            clips_body = f"<p>Preview unavailable. {escape(str(preview_error))}</p>"
+        elif clips:
+            clips_body = f'<div class="clips">{"".join(_clip_html(clip) for clip in clips)}</div>'
+        else:
+            clips_body = "<p>No preview clips rendered (use local WebUI for full-timeline playback).</p>"
+
+        embedded = (
+            json.dumps(report_data, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            .replace("<", r"\u003c")
+            .replace("://", r":\/\/")
+        )
         return (
-            '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width, initial-scale=1">'
-            f'<title>Quality inspection · {_text(report_data.get("asset_id"))}</title><style>{_STYLE}</style></head><body>'
-            f'{_overview(report_data, comparison["kpi_deltas"])}'
-            f'{_distribution_panel(distributions, comparison["baseline_distributions"] or {}, history)}'
-            f'{_history_panel(history, selected, fingerprint)}'
-            f'<section><h2>Audio-video samples</h2><div class="clips">{clips}</div></section>'
-            f'<script id="qc-report-data" type="application/json">{embedded}</script><script>{_SCRIPT}</script></body></html>\n'
+            f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>QC Report · {escape(asset_id)}</title><style>{_STYLE}</style></head><body>'
+            f'<header><h1>Quality Inspection · {escape(asset_id)}</h1>'
+            f'<div class="pills">{"".join(pills)}</div>{findings_section}</header>'
+            f'<section><h2>核心直觉指标（Bullet Gauges · D1–D6 &amp; O3）</h2><div class="gauges">{"".join(gauges_html)}</div></section>'
+            f'{funnel_section}'
+            f'{queue_section}'
+            f'<section><h2>历史基线对比与配置指纹</h2><p><label for="history-baseline">Baseline run </label>{picker}</p>'
+            f'<div class="kpis">{"".join(kpi_cards)}</div>'
+            f'<div class="table"><table><thead><tr><th>Setting</th><th>Current</th><th>Baseline</th><th>Status</th></tr></thead>'
+            f'<tbody>{"".join(fp_rows)}</tbody></table></div></section>'
+            f'<section><h2>Preview Clips</h2>{clips_body}</section>'
+            f'<script id="qc-report-data" type="application/json">{embedded}</script>'
+            f'<script>{_SCRIPT}</script></body></html>'
         )

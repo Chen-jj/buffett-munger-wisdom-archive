@@ -26,6 +26,7 @@ def format_result(payload, *, json_output):
         ("Rendered video", "rendered_video_path"),
         ("R7", "r7_status"),
         ("QC report", "qc_report_html_path"),
+        ("Review URL", "url"),
     ):
         value = payload.get(key)
         if value is not None:

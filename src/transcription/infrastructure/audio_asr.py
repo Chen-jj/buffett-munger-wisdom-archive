@@ -39,6 +39,11 @@ from transcription.domain import (
     VadRegion,
     tokenize_surface_text,
 )
+from transcription.domain.audio_asr import (
+    AsrInferenceWindow,
+    build_asr_inference_windows,
+    stitch_overlap_segment_text,
+)
 from transcription.domain.fusion import fusion_candidate_text
 from transcription.domain.fusion_acoustics import (
     AcousticCandidateEvidence,
@@ -272,6 +277,80 @@ class PyannoteVadDetector:
         return {"waveform": waveform, "sample_rate": sample_rate}
 
 
+def _lowest_rms_energy_ms(
+    audio_path: str,
+    start_ms: int,
+    end_ms: int,
+    *,
+    frame_ms: int = 30,
+) -> int | None:
+    """Find the midpoint of the lowest short-time RMS energy frame in [start_ms, end_ms]."""
+    if not Path(audio_path).is_file() or end_ms - start_ms < frame_ms:
+        return None
+    try:
+        import numpy as np
+
+        with wave.open(audio_path, "rb") as source:
+            if (source.getnchannels(), source.getsampwidth(), source.getframerate()) != (1, 2, 16000):
+                return None
+            total_frames = source.getnframes()
+            s0 = max(0, min(total_frames, start_ms * 16))
+            s1 = max(s0, min(total_frames, end_ms * 16))
+            if s1 - s0 < frame_ms * 16:
+                return None
+            source.setpos(s0)
+            raw = source.readframes(s1 - s0)
+        samples = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        step = frame_ms * 16
+        count = len(samples) // step
+        if count <= 0:
+            return None
+        frames = samples[: count * step].reshape(count, step)
+        energies = np.mean(frames * frames, axis=1)
+        best_idx = int(np.argmin(energies))
+        return start_ms + best_idx * frame_ms + frame_ms // 2
+    except Exception:
+        return None
+
+
+def _build_precomputed_vad_adapter(windows: tuple[AsrInferenceWindow, ...]) -> Any:
+    """Create a WhisperX-compatible Vad object that feeds precomputed natural-pause windows directly."""
+    try:
+        from whisperx.vads.vad import Vad as _BaseVad
+    except ImportError:
+        class _BaseVad:  # type: ignore[no-redef]
+            def __init__(self, vad_onset: float = 0.5) -> None:
+                self.vad_onset = vad_onset
+
+    segments = [
+        {"start": window.decode_start_ms / 1000.0, "end": window.decode_end_ms / 1000.0}
+        for window in windows
+    ]
+
+    class _PrecomputedVad(_BaseVad):
+        def __init__(self) -> None:
+            super().__init__(vad_onset=0.5)
+            self._segments = segments
+
+        def __call__(self, audio: Any, **kwargs: Any) -> list[dict[str, float]]:
+            return list(self._segments)
+
+        @staticmethod
+        def preprocess_audio(audio: Any) -> Any:
+            return audio
+
+        @staticmethod
+        def merge_chunks(
+            segments_list: Any,
+            chunk_size: int,
+            onset: float = 0.5,
+            offset: float | None = None,
+        ) -> list[dict[str, float]]:
+            return list(segments_list)
+
+    return _PrecomputedVad()
+
+
 class WhisperXAsrEngine:
     PRODUCTION_MODEL = "large-v3"
 
@@ -297,7 +376,26 @@ class WhisperXAsrEngine:
             and config.model != self.PRODUCTION_MODEL
         ):
             raise ValueError("WhisperX production profile must use large-v3")
-        model = self._model(config, vad.config)
+        probe = (
+            (lambda s, e: _lowest_rms_energy_ms(audio_path, s, e))
+            if Path(audio_path).is_file()
+            else None
+        )
+        windows = build_asr_inference_windows(
+            vad.regions,
+            duration_ms=vad.audio_duration_ms,
+            padding_ms=vad.config.padding_ms,
+            target_min_ms=config.vad_target_min_ms,
+            target_max_ms=config.vad_target_max_ms,
+            hard_max_ms=config.vad_hard_max_ms,
+            natural_pause_ms=config.vad_natural_pause_ms,
+            rms_energy_probe=probe,
+        )
+        if not windows:
+            return ()
+        model = self._model(config, vad.config, windows)
+        if hasattr(model, "vad_model") and self._model_loader is None:
+            model.vad_model = _build_precomputed_vad_adapter(windows)
         result = model.transcribe(
             audio_path,
             batch_size=config.batch_size,
@@ -307,17 +405,59 @@ class WhisperXAsrEngine:
         raw_segments = result.get("segments", [])
         if not isinstance(raw_segments, list):
             raise RuntimeError("WhisperX result segments must be an array")
-        return tuple(
-            RawAsrSegment(
-                id=f"seg{position}",
-                text=segment["text"],
-                start_ms=_seconds_to_ms(segment["start"]),
-                end_ms=_seconds_to_ms(segment["end"]),
-            )
-            for position, segment in enumerate(raw_segments, start=1)
-        )
+        return self._normalize_segments(raw_segments, windows, vad.audio_duration_ms)
 
-    def _model(self, config: AsrConfig, vad_config: VadConfig) -> Any:
+    @staticmethod
+    def _normalize_segments(
+        raw_segments: Sequence[Mapping[str, Any]],
+        windows: tuple[AsrInferenceWindow, ...],
+        duration_ms: int,
+    ) -> tuple[RawAsrSegment, ...]:
+        has_window_match = len(raw_segments) == len(windows)
+        output: list[RawAsrSegment] = []
+        previous_end = 0
+        previous_text = ""
+        for idx, segment in enumerate(raw_segments):
+            text = str(segment["text"]).strip()
+            if not text:
+                continue
+            start_ms = _seconds_to_ms(segment["start"])
+            end_ms = _seconds_to_ms(segment["end"])
+            forced_split_end = False
+            if has_window_match:
+                window = windows[idx]
+                forced_split_end = window.forced_split_end
+                # Tier 3 overlap decode deduplication + monotonic window clamping
+                if window.decode_start_ms < window.start_ms and previous_text:
+                    text = stitch_overlap_segment_text(previous_text, text)
+                    if not text:
+                        continue
+                start_ms = max(window.start_ms, min(start_ms, window.end_ms - 1))
+                end_ms = min(window.end_ms, max(end_ms, start_ms + 1))
+            if start_ms < previous_end:
+                start_ms = previous_end
+            end_ms = min(duration_ms, end_ms)
+            if end_ms <= start_ms:
+                continue
+            output.append(
+                RawAsrSegment(
+                    id=f"seg{len(output) + 1}",
+                    text=text,
+                    start_ms=start_ms,
+                    end_ms=end_ms,
+                    forced_split_end=forced_split_end,
+                )
+            )
+            previous_end = end_ms
+            previous_text = text
+        return tuple(output)
+
+    def _model(
+        self,
+        config: AsrConfig,
+        vad_config: VadConfig,
+        windows: tuple[AsrInferenceWindow, ...],
+    ) -> Any:
         key = (
             config.profile.value,
             config.model,
@@ -326,25 +466,37 @@ class WhisperXAsrEngine:
             config.language,
             config.task,
             config.beam_size,
+            config.condition_on_previous_text,
+            float(config.compression_ratio_threshold),
+            float(config.no_speech_threshold),
+            float(config.log_prob_threshold),
             float(vad_config.onset),
             float(vad_config.offset),
         )
         if key in self._models:
             return self._models[key]
         loader = self._model_loader or self._default_model_loader
-        model = loader(
-            config.model,
-            config.device,
-            compute_type=config.compute_type,
-            language=config.language,
-            task=config.task,
-            asr_options={"beam_size": config.beam_size},
-            vad_method="pyannote",
-            vad_options={
+        asr_options = {
+            "beam_size": config.beam_size,
+            "condition_on_previous_text": config.condition_on_previous_text,
+            "compression_ratio_threshold": float(config.compression_ratio_threshold),
+            "no_speech_threshold": float(config.no_speech_threshold),
+            "log_prob_threshold": float(config.log_prob_threshold),
+        }
+        kwargs: dict[str, Any] = {
+            "compute_type": config.compute_type,
+            "language": config.language,
+            "task": config.task,
+            "asr_options": asr_options,
+            "vad_method": "pyannote",
+            "vad_options": {
                 "vad_onset": float(vad_config.onset),
                 "vad_offset": float(vad_config.offset),
             },
-        )
+        }
+        if self._model_loader is None:
+            kwargs["vad_model"] = _build_precomputed_vad_adapter(windows)
+        model = loader(config.model, config.device, **kwargs)
         self._models[key] = model
         return model
 

@@ -21,6 +21,7 @@ from transcription.domain import (
     VadConfig,
     VadRegion,
 )
+from transcription.domain.arbiter import ArbiterDecodeResult, ArbiterToken
 from transcription.domain.fusion_acoustics import AcousticCandidateEvidence
 from transcription.domain.word_boundaries import WordBoundaryDecision, WordBoundaryPolicy
 
@@ -137,6 +138,34 @@ class OfficialTranscriptAligner(Protocol):
         config: OfficialAlignmentConfig,
     ) -> tuple[AcousticCandidateEvidence, ...]:
         """Score candidate readings in order on the same acoustic emissions."""
+
+
+class SecondaryAsrArbiter(Protocol):
+    """Provider-neutral port for an optional local heterogeneous secondary ASR arbiter (ADR-0044)."""
+
+    @property
+    def identity(self) -> ProviderIdentity:
+        """Return the secondary ASR model and backend identity for cache keys."""
+
+    def transcribe_window(
+        self,
+        audio_path: str,
+        start_ms: int,
+        end_ms: int,
+        *,
+        audio_sha256: str,
+    ) -> ArbiterDecodeResult:
+        """Decode one bounded source-audio window into word-level timestamped tokens."""
+
+    def transcribe_full(
+        self,
+        audio_path: str,
+        *,
+        audio_sha256: str,
+        duration_ms: int,
+        vad_regions: tuple[VadRegion, ...] = (),
+    ) -> tuple[ArbiterToken, ...]:
+        """Decode a full audio file in natural-pause chunks for no-transcript divergence detection."""
 
 
 class SentenceBoundaryDetector(Protocol):

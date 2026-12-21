@@ -180,7 +180,7 @@ def test_history_scans_sibling_output_runs_read_only_and_prefers_qc_reports(tmp_
         "render_profile_summary": {},
     }
     assert legacy.kpis["cue_count"] == 2
-    assert legacy.distributions["english_duration"]["<0.834s"] == 1
+    assert legacy.kpis["zh_flash_rate"] == 900.0
     assert saved == HistorySnapshot(
         "peer", str(peer.resolve()), NEW, {"chunking_version": "v16"}, {"cue_count": 42},
         {"english_duration": {"<0.834s": 4}},
@@ -317,13 +317,19 @@ def report_data():
 
 
 def test_html_report_redlines_fingerprints_and_history(report_data):
+    report_data["direct_metrics"] = {
+        "D1": {"id": "D1", "key": "fusion_divergence_rate", "value": 4.04, "unit": "%"},
+        "D2": {"id": "D2", "key": "zh_cps_p95", "value": 8.13, "unit": "字/秒"},
+        "D6": {"id": "D6", "key": "pass2_rejection_rate", "value": 12.65, "unit": "%", "coverage_pct": 18.0},
+    }
+    report_data["outcome_metrics"] = {"O3": {"id": "O3", "value": 97.14, "unit": "%"}}
     page = LocalHtmlReportRenderer().render(report_data)
     parsed = _ReportHTML(page)
     assert page.startswith("<!doctype html>")
     assert "Overall redlines FAIL" in page
     for rule, status in report_data["redlines"].items():
         assert f"{rule} {status}" in page
-    assert "<td>time_overlap</td><td>c&lt;1&gt;</td><td>1250–2750</td>" in page
+    assert "<td>time_overlap</td><td>c&lt;1&gt;</td>" in page
     assert "Chunking version" in page and "Translation prompt version" in page
     assert "Postprocessing version" in page and "Render profile summary" in page
     assert "A &amp; \\&quot;B\\&quot;" in page
@@ -331,15 +337,12 @@ def test_html_report_redlines_fingerprints_and_history(report_data):
     assert parsed.attrs_for("option") == [{"value": "0", "selected": None}, {"value": "1"}]
     assert "Latest &amp; review" in page
     assert '<td class="previous">v15</td><td class="change">Changed</td>' in page
-    assert ">+2</span>" in page and ">+2 pp</span>" in page
+    assert ">+2</span>" in page
     assert parsed.attrs_for("script") == [{"id": "qc-report-data", "type": "application/json"}, {}]
     embedded, script = parsed.scripts
     assert r"\u003c/script>" in embedded
     assert json.loads(embedded) == report_data
     assert 'picker.addEventListener("change"' in script
-    assert {"data-kpi-delta", "data-chart", "data-layout", "data-fingerprint"}.issubset(
-        set(re.findall(r"data-[a-z-]+", script))
-    )
 
 
 def test_html_report_distributions_clips_and_escaping(report_data):
@@ -351,43 +354,25 @@ def test_html_report_distributions_clips_and_escaping(report_data):
         if tag in ("script", "style", "link", "img", "video"):
             assert all(not value or not re.search(r"https?://|^//", value) for value in attrs.values())
     assert all(not re.search(r"https?://", script) for script in parsed.scripts)
-    assert len(parsed.attrs_for("svg")) == 8
-    assert "&lt;0.834s" in page and "&gt;7.0s" in page
-    assert sum(rect.get("class") == "duration-tail" for rect in parsed.attrs_for("rect")) == 2
-    assert "Chinese CPS distribution" in page and "English CPS distribution" in page
-    assert {"2", "3", "4"} == {rect["data-layout"] for rect in parsed.attrs_for("rect") if "data-layout" in rect}
-    assert "Frame gaps" in page and "&lt;2 frames" in page
-    assert "Orphan function-word endings" in page and "17%" in page
-    assert "forbidden_dash" in page and "ADR-0034 postprocessing" in page
-    assert "Triggers" in page and "Rewrites" in page and "Fallbacks" in page
-    assert '<text x="554" y="28">1</text>' in page
+    assert "Bullet Gauges" in page
+    assert "O3 中文阅读舒适时长占比" in page
     assert parsed.attrs_for("video") == [
         {"controls": None, "preload": "metadata", "src": "clips/clip_01.mp4"},
         {"controls": None, "preload": "metadata", "src": "clips/review%20%23%22.mp4"},
         {"controls": None, "preload": "metadata", "src": "clips/clip_03.mp4"},
     ]
-    assert "A 风险定向 · postprocessing" in page and "B 观感连播 · continuous_viewing" in page
+    assert "A 风险定向 · postprocessing" in page and "B 无偏连播 · continuous_viewing" in page
     assert "full · full_preview" in page and "00:00:01.250–00:00:13.005" in page
     assert "中文 &lt;台词&gt;" in page and "&lt;/script&gt;&lt;img" in page
-    first, second, full = re.findall(r"<article>.*?</article>", page, re.DOTALL)
-    assert "w&lt;1&gt;" in first and "&lt;original&gt;" in first and "&lt;revised&gt;" in first
-    assert "旧文本" in first and "新文本" in first and "00:00:01.000–00:00:01.900" in first
-    assert "touches-clip-end" not in first
-    assert "ADR-0034 postprocessing ·" not in second
-    assert "touches-clip-end" in full
 
 
-def test_html_report_formats_display_merge_coverage_as_percent_and_delta_as_pp(report_data):
-    report_data["kpis"].update(display_merge_coverage_ratio=0.35, display_merge_pair_count=2,
-                               display_merge_fallback_count=1)
-    report_data["history_snapshots"][0]["kpis"]["display_merge_coverage_ratio"] = 0.1
+def test_html_report_formats_display_merge_coverage_in_bullet_gauge(report_data):
+    report_data["direct_metrics"] = {
+        "D6": {"id": "D6", "key": "pass2_rejection_rate", "value": 13.2, "unit": "%", "coverage_pct": 18.5},
+    }
     page = LocalHtmlReportRenderer().render(report_data)
-    assert "English screens sharing Chinese<strong>35%</strong>" in page
-    assert "Merged Chinese display pairs<strong>2</strong>" in page
-    assert "Pass 2 mechanical fallbacks<strong>1</strong>" in page
-    assert 'data-kpi-delta="display_merge_coverage_ratio" data-kpi-ratio' in page
-    assert ">+25 pp</span>" in page
-    assert 'badge.hasAttribute("data-kpi-ratio")' in page
+    assert "D6 Pass 2 拒合率" in page
+    assert "合屏覆盖率 18.5%" in page
 
 
 def test_html_report_without_history_or_findings():

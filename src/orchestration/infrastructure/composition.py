@@ -16,9 +16,17 @@ from .local import LocalAssetLock, LocalRunStore
 
 from acquisition.interfaces import AcquisitionCommand, build_acquisition_handler
 from media_download.interfaces import DownloadCommand, MediaDerivationCommand, build_download_handler, build_media_derivation_handler
-from transcription.interfaces import TranscriptionCommand, build_transcription_handler, verify_transcription
+from transcription.interfaces import (
+    TranscriptionCommand,
+    build_transcription_handler,
+    verify_transcription,
+    verify_transcription_fusion,
+)
 from srt_processing.interfaces.source_chunking import SourceChunkingCommand, build_source_chunking_handler, verify_source_chunking
-from srt_processing.interfaces.workflow import SrtProcessingCommand, build_srt_processing_handler, verify_srt_export
+from srt_processing.interfaces.workflow import (
+    ReviewOverlayExportCommand, SrtProcessingCommand, apply_review_overlay_export,
+    build_srt_processing_handler, verify_srt_export,
+)
 from translation.interfaces import (
     TranslationCommand, BilingualPostprocessingCommand, build_translation_handler,
     build_bilingual_postprocessing_handler,
@@ -32,10 +40,13 @@ from quality_inspection.interfaces import (
     QualityInspectionCommand, QualityInspectionR7Command, build_quality_inspection_handler,
     verify_quality_inspection, refresh_quality_inspection_r7,
 )
+from webui.interfaces import ReviewWorkbenchConfig, build_review_server
 
 
 _MARKERS = {"acquisition": "acquisition_receipt.json", "media_download": "download_manifest.json",
-            "media_derivation": "media_derivation_manifest.json", "transcription": "transcription_manifest.json",
+            "media_derivation": "media_derivation_manifest.json",
+            "transcription_fusion": "transcription_manifest.json",
+            "source_alignment": "transcription_manifest.json",
             "source_chunking": "source_chunking_manifest.json", "translation": "translation_manifest.json",
             "bilingual_postprocessing": "bilingual_postprocessing_manifest.json", "srt_export": "srt_processing_manifest.json",
             "quality_inspection": "quality_inspection_manifest.json",
@@ -74,9 +85,16 @@ class ProductionStage:
         if self.name == "media_derivation":
             return MediaDerivationCommand(command.source_asset_id, command.asset_id, command.selection.start_ms,
                                          command.selection.end_ms, command.selection.chapter_numbers)
-        if self.name == "transcription":
+        if self.name in {"transcription_fusion", "source_alignment"}:
             chapters = workspace / "chapters.json"
-            return TranscriptionCommand(command.asset_id, str(workspace / "download_manifest.json"), evidence(chapters).sha256 if chapters.exists() else None)
+            gate_mode = "auto_apply_arbiter" if command.review_gate_mode == "auto" else "pause"
+            return TranscriptionCommand(
+                command.asset_id,
+                str(workspace / "download_manifest.json"),
+                evidence(chapters).sha256 if chapters.exists() else None,
+                disable_fusion_arbiter=command.disable_fusion_arbiter,
+                review_gate_mode=gate_mode,
+            )
         if self.name == "source_chunking":
             return SourceChunkingCommand(command.asset_id.value, str(workspace / "transcription_manifest.json"), str(workspace / "media_boundary.json"))
         if self.name == "translation":
@@ -101,7 +119,7 @@ class ProductionStage:
             )
         if self.name == "media_derivation":
             return build_media_derivation_handler(output_root=root, process_runner=process_runner)
-        if self.name == "transcription":
+        if self.name in {"transcription_fusion", "source_alignment"}:
             return build_transcription_handler(output_root=root, runtime=self.runtime)
         if self.name == "source_chunking":
             return build_source_chunking_handler(output_root=root, model_bundle_path=command.model_bundle_path)
@@ -148,11 +166,28 @@ class ProductionStage:
                 build_download_handler(output_root=command.output_root).verify(DownloadCommand(command.source_asset_id, height=command.download_height))
                 return StageInspection("absent", reason="download verified; local frame evidence pending")
             # Failed/interrupted transcription keeps its valid layered cache; execute may resume it.
-            if self.name == "transcription" and read_json(marker).get("workflow", {}).get("status") != "succeeded":
-                return StageInspection("absent", reason="transcription retains an unfinished layered checkpoint")
+            if self.name == "transcription_fusion":
+                data = read_json(marker)
+                records = data.get("records", {})
+                if "aligned_asr" not in records:
+                    return StageInspection("absent", reason="transcription_fusion retains an unfinished layered checkpoint")
+            if self.name == "source_alignment" and read_json(marker).get("workflow", {}).get("status") != "succeeded":
+                return StageInspection("absent", reason="source_alignment pending after transcription_fusion")
             stage_command = self._command(command)
             root = str(Path(command.output_root).resolve())
-            if self.name == "transcription":
+            if self.name == "transcription_fusion":
+                fusion_info = verify_transcription_fusion(stage_command, output_root=root, runtime=self.runtime or {})
+                return StageInspection(
+                    "verified",
+                    fusion_info["bindings"],
+                    gate_passed=bool(fusion_info["gate_passed"]),
+                    gate_reason=str(fusion_info["gate_reason"]),
+                    summary={
+                        "pending_review_count": fusion_info["pending_review_count"],
+                        "fusion_review_packet_path": fusion_info["packet_path"],
+                    },
+                )
+            elif self.name == "source_alignment":
                 verify_transcription(stage_command, output_root=root, runtime=self.runtime or {})
             elif self.name == "source_chunking":
                 result = verify_source_chunking(stage_command, output_root=root, model_bundle_path=command.model_bundle_path)
@@ -163,9 +198,9 @@ class ProductionStage:
                 if result.status == "failed":
                     raise ValueError(result.error_message)
             elif self.name == "quality_inspection":
-                result = verify_quality_inspection(stage_command, output_root=root)
-                if result.status == "failed":
-                    raise ValueError(result.error_message)
+                qc_result = verify_quality_inspection(stage_command, output_root=root)
+                if qc_result.status == "failed":
+                    raise ValueError(qc_result.error_message)
             elif self.name == "subtitle_rendering":
                 result = verify_subtitle_rendering(stage_command, output_root=root, config_path=self.config_path)
                 if result.status == "failed":
@@ -181,7 +216,7 @@ class ProductionStage:
                 manifest = StageManifestDTO.from_dict(data)
                 for item in (*manifest.inputs.values(), *manifest.outputs.values()):
                     bindings[item.path] = item.sha256
-            elif self.name == "transcription":
+            elif self.name == "source_alignment":
                 for record in data["records"].values():
                     bindings[record["path"]] = record["sha256"]
             elif self.name == "media_download":
@@ -195,15 +230,15 @@ class ProductionStage:
                 for item in data["outputs"].values():
                     bindings[str(workspace / item["path"])] = item["sha256"]
             if self.name == "quality_inspection":
-                gate_passed = bool(data.get("hard_redline_passed", False))
+                gate_passed = bool(qc_result.hard_redline_passed)
                 gate_reason = "" if gate_passed else (
                     f"quality_inspection hard redline failed; inspect {data.get('qc_report_html_path')}"
                 )
                 return StageInspection(
                     "verified", bindings, gate_passed=gate_passed, gate_reason=gate_reason,
-                    summary={"hard_redline_passed": data.get("hard_redline_passed"),
+                    summary={"hard_redline_passed": gate_passed,
                              "qc_report_html_path": data.get("qc_report_html_path"),
-                             "redlines": data.get("redlines"), "comparison_summary": data.get("comparison_summary")},
+                             "redlines": qc_result.redlines, "comparison_summary": data.get("comparison_summary")},
                 )
             return StageInspection("verified", bindings)
         except Exception as error:
@@ -229,11 +264,29 @@ class ProductionStage:
         workspace = self._workspace(command)
         before = _stage_snapshot(workspace)
         handler = self._handler(command, process_runner=observed_process)
-        if self.name == "transcription":
-            result = handler.execute(stage_command)
+        if self.name == "transcription_fusion":
+            result = handler.execute_fusion(stage_command)
             counts = dict(handler.last_counts)
-            data = {"status": "reused" if not any(counts.values()) else "succeeded",
-                    "manifest_path": result.manifest_path, "counts": counts, "cache_hits": list(result.cache_hits)}
+            data = {
+                "status": "reused" if not any(counts.values()) else "succeeded",
+                "manifest_path": result.manifest_path,
+                "review_packet_path": result.review_packet_path,
+                "gate_passed": result.gate_passed,
+                "gate_reason": result.gate_reason,
+                "pending_review_count": result.pending_review_count,
+                "counts": counts,
+                "cache_hits": list(result.cache_hits),
+            }
+        elif self.name == "source_alignment":
+            result = handler.execute_source_alignment(stage_command)
+            counts = dict(handler.last_counts)
+            data = {
+                "status": "reused" if not any(counts.values()) else "succeeded",
+                "manifest_path": result.manifest_path,
+                "source_alignment_path": result.source_alignment_path,
+                "counts": counts,
+                "cache_hits": list(result.cache_hits),
+            }
         else:
             result = handler.handle(stage_command)
             if self.name == "media_download":
@@ -335,3 +388,125 @@ def build_pipeline_handler(*, runtime=None, translation_config_path=None):
     return PipelineService(stages={name: ProductionStage(name, runtime=runtime,
                                                          translation_config_path=translation_config_path) for name in STAGES},
                            store=LocalRunStore(), lock=LocalAssetLock())
+
+
+def build_review_workbench_impl(
+    *,
+    asset_id,
+    output_root,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    mode: str = "final_qc",
+    translation_config_path=None,
+    media_fallback_workspace=None,
+):
+    """Assemble the local review WebUI server with injected overlay-export/QC/render callbacks."""
+    root = str(Path(output_root).resolve())
+    workspace = build_asset_workspace(asset_id, Path(root))
+    postprocess_manifest = str(workspace / "bilingual_postprocessing_manifest.json")
+    srt_manifest = str(workspace / "srt_processing_manifest.json")
+
+    def apply_and_rerun(*, review_decisions_path: str) -> dict:
+        if mode == "pre_chunking":
+            chapters = workspace / "chapters.json"
+            download_manifest = workspace / "download_manifest.json"
+            if not download_manifest.is_file():
+                return {"status": "reused", "modified": False, "message": "缺少 download_manifest.json，仅保留切块前核听裁决落盘"}
+            handler = build_transcription_handler(output_root=root)
+            outcome = handler.execute_source_alignment(
+                TranscriptionCommand(
+                    asset_id=asset_id,
+                    download_manifest_path=str(download_manifest),
+                    chapters_sha256=evidence(chapters).sha256 if chapters.exists() else None,
+                    overwrite=True,
+                )
+            )
+            return {
+                "status": "succeeded",
+                "modified": True,
+                "source_alignment_path": outcome.source_alignment_path,
+                "manifest_path": outcome.manifest_path,
+            }
+        if not Path(postprocess_manifest).is_file():
+            return {"status": "reused", "modified": False, "message": "缺少后处理清单，仅保留裁决落盘"}
+        overlay_outcome = apply_review_overlay_export(
+            ReviewOverlayExportCommand(
+                asset_id=asset_id.value,
+                bilingual_postprocessing_manifest_path=postprocess_manifest,
+                review_decisions_path=review_decisions_path,
+                overwrite=True,
+            ),
+            output_root=root,
+        )
+        if overlay_outcome.status == "failed":
+            raise RuntimeError(overlay_outcome.error_message or "review overlay export failed")
+        if overlay_outcome.writes == 0:
+            verified = verify_quality_inspection(
+                QualityInspectionCommand(asset_id.value, srt_manifest),
+                output_root=root,
+            )
+            return {
+                "status": "reused",
+                "modified": False,
+                "hard_redline_passed": verified.hard_redline_passed,
+                "gate_status": verified.gate_status,
+                "message": "纯豁免放行，未改字幕不重导出 SRT",
+            }
+        qc_handler = build_quality_inspection_handler(
+            output_root=root,
+            render_preflight=partial(inspect_render_preflight, config_path=translation_config_path),
+            media_auditor=audit_rendered_media,
+        )
+        qc_outcome = qc_handler.handle(
+            QualityInspectionCommand(asset_id.value, srt_manifest, overwrite=True, render_clips=False)
+        )
+        if qc_outcome.status == "failed":
+            raise RuntimeError(qc_outcome.error_message or "QC rerun failed")
+        return {
+            "status": qc_outcome.status,
+            "modified": True,
+            "srt_writes": overlay_outcome.writes,
+            "qc_writes": qc_outcome.writes,
+            "hard_redline_passed": qc_outcome.hard_redline_passed,
+            "gate_status": qc_outcome.gate_status,
+            "redlines": qc_outcome.redlines,
+        }
+
+    def continue_render() -> dict:
+        from .local import load_latest_run_identity_from_store
+        identity = load_latest_run_identity_from_store(asset_id, root)
+        locator = identity.locator if identity is not None else "local:review"
+        source_asset = identity.source_asset_id if identity is not None else asset_id
+        command = PipelineCommand(
+            asset_id=asset_id,
+            source_asset_id=source_asset,
+            locator=locator,
+            output_root=root,
+            selection=identity.selection if identity is not None else None,
+            target_stage="subtitle_rendering",
+            allowed_actions=("subtitle_rendering",),
+            max_stage_executions=1,
+            model_bundle_path=identity.model_bundle_path if identity is not None else None,
+            download_height=identity.download_height if identity is not None else None,
+        )
+        handler = build_pipeline_handler(translation_config_path=translation_config_path)
+        return handler.run_asset(command)
+
+    config = ReviewWorkbenchConfig(
+        workspace=workspace,
+        host=host,
+        port=port,
+        mode=mode,
+        media_fallback_workspace=media_fallback_workspace,
+    )
+    can_apply = (
+        (workspace / "download_manifest.json").is_file()
+        if mode == "pre_chunking"
+        else Path(postprocess_manifest).is_file()
+    )
+    can_render = Path(postprocess_manifest).is_file() and mode != "pre_chunking"
+    return build_review_server(
+        config,
+        apply_and_rerun=apply_and_rerun if can_apply else None,
+        continue_render=continue_render if can_render else None,
+    )

@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import AbstractSet, Mapping, Sequence
 
 from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId, ArtifactType, canonical_filename
@@ -38,7 +38,12 @@ from transcription.domain import (
     select_boundary_signal,
 )
 
-from transcription.domain.editorial import EDITORIAL_POLICY_VERSION, separate_editorial_breaks
+from transcription.domain.editorial import (
+    EDITORIAL_POLICY_VERSION,
+    EditorialPunctuationRestoration,
+    separate_editorial_breaks,
+)
+from transcription.domain.sentences import is_forced_split_false_period
 from transcription.domain.speakers import (
     SPEAKER_PROJECTION_VERSION, SpeakerSegment, apply_speaker_evidence, sentence_text_source,
 )
@@ -123,6 +128,7 @@ def recover_sentences(
     effective_chapters: EffectiveChapterPlan | None = None,
     *,
     speaker_segments: tuple[SpeakerSegment, ...] = (),
+    forced_split_asr_word_ids: AbstractSet[str] = frozenset(),
 ) -> SentenceBoundaryPlan:
     """Recover complete sentences without applying subtitle display constraints."""
 
@@ -139,6 +145,14 @@ def recover_sentences(
         for boundary in document_section_boundaries(chapter_plan)
     }
     surfaces = tuple(word.text for word in timed_words)
+    no_official = not official_tokens
+    suppressed_indices: set[int] = set()
+    if no_official and forced_split_asr_word_ids:
+        for idx, word in enumerate(timed_words[:-1]):
+            if any(aid in forced_split_asr_word_ids for aid in word.asr_word_ids):
+                gap_ms = max(0, timed_words[idx + 1].start_ms - word.end_ms)
+                if is_forced_split_false_period(surfaces, idx, inter_word_gap_ms=gap_ms):
+                    suppressed_indices.add(idx)
     sentences: list[SourceSentenceDTO] = []
     start = 0
     known_speaker = None
@@ -166,7 +180,12 @@ def recover_sentences(
                     BoundaryStatus.VERIFIED,
                 )
 
-        if decision is None and index in detected and is_sentence_terminal(surfaces, index, policy):
+        if (
+            decision is None
+            and index in detected
+            and index not in suppressed_indices
+            and is_sentence_terminal(surfaces, index, policy)
+        ):
             decision = _BoundaryDecision(
                 BoundarySource.FUSED_PUNCTUATION,
                 BoundaryStatus.VERIFIED,
@@ -390,13 +409,53 @@ class SentenceBoundaryService:
             )
 
         try:
+            restorations: list[EditorialPunctuationRestoration] = []
             canonical_words, annotations = separate_editorial_breaks(
-                fusion.words, official_tokens, source=asset_id.source
+                fusion.words,
+                official_tokens,
+                source=asset_id.source,
+                aligned_words=aligned.artifact.words,
+                excluded_official=fusion.artifact.excluded_official if fusion.artifact is not None else (),
+                restorations_out=restorations,
             )
+            for item in restorations:
+                self._emit(
+                    asset_id,
+                    EventCode.EDITORIAL_PUNCTUATION_RESTORED,
+                    EventSeverity.INFO,
+                    action="restore_asr_punctuation_after_editorial_strip",
+                    reason=item.reason,
+                    related_ids={"timed_word_id": item.word_id, "asr_word_id": item.asr_word_id},
+                    source_text=item.before_text,
+                    details={
+                        "after_text": item.after_text,
+                        "restored_punctuation": item.restored_punctuation,
+                    },
+                )
             surfaces = tuple(word.text for word in canonical_words)
             chapter_plan = derive_effective_chapters(fusion.words, official_tokens)
             self._emit_chapter_assignments(asset_id, chapter_plan)
             detector_boundaries = self.detector.detect(surfaces, selected_boundary)
+            forced_split_asr_word_ids: frozenset[str] = frozenset()
+            if not official_tokens:
+                raw_asr_path = str(workspace / canonical_filename(ArtifactType.RAW_ASR))
+                if self.artifacts.exists(raw_asr_path):
+                    try:
+                        raw_asr_data = self.artifacts.read_json(raw_asr_path)
+                        forced_segs = {
+                            str(seg.get("id"))
+                            for seg in raw_asr_data.get("segments", ())
+                            if isinstance(seg, Mapping) and seg.get("forced_split_end")
+                        }
+                        if forced_segs:
+                            last_word_by_seg: dict[str, str] = {}
+                            for aw in aligned.artifact.words:
+                                last_word_by_seg[aw.segment_id] = aw.id
+                            forced_split_asr_word_ids = frozenset(
+                                last_word_by_seg[sid] for sid in forced_segs if sid in last_word_by_seg
+                            )
+                    except Exception:
+                        forced_split_asr_word_ids = frozenset()
             plan = recover_sentences(
                 canonical_words,
                 aligned.artifact.words,
@@ -405,6 +464,7 @@ class SentenceBoundaryService:
                 selected_boundary,
                 chapter_plan,
                 speaker_segments=speaker_evidence.segments if speaker_evidence is not None else (),
+                forced_split_asr_word_ids=forced_split_asr_word_ids,
             )
             for sentence in plan.sentences:
                 self._emit_boundary(

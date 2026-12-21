@@ -14,7 +14,8 @@ _PREPARE_ACTIONS = (
     "acquisition",
     "media_download",
     "media_derivation",
-    "transcription",
+    "transcription_fusion",
+    "source_alignment",
     "source_chunking",
     "translation",
     "bilingual_postprocessing",
@@ -60,7 +61,12 @@ def _config_path(raw):
 
 def _build_parser():
     parser = argparse.ArgumentParser(prog="python -m cli", description="Run or inspect the archive pipeline.")
-    parser.set_defaults(video_cache=None, no_video_cache=False)
+    parser.set_defaults(
+        video_cache=None,
+        no_video_cache=False,
+        disable_fusion_arbiter=False,
+        review_gate_mode="pause",
+    )
     commands = parser.add_subparsers(dest="subcommand", required=True)
     for name, description in (
         ("prepare", "Prepare media and run quality inspection."),
@@ -79,9 +85,35 @@ def _build_parser():
             cache = command.add_mutually_exclusive_group()
             cache.add_argument("--video-cache", type=_resolved_path, metavar="DIR", help="Use this local video cache.")
             cache.add_argument("--no-video-cache", action="store_true", help="Disable local video cache reads and writes.")
+            command.add_argument(
+                "--disable-fusion-arbiter",
+                action="store_true",
+                help="Disable local Parakeet-TDT fusion arbiter (degraded single-ASR branch).",
+            )
+            command.add_argument(
+                "--review-gate-mode",
+                default="pause",
+                choices=("pause", "auto"),
+                help="Pre-chunking listening gate mode: pause (default) or auto (headless).",
+            )
         if name != "verify":
             command.add_argument("--dry-run", action="store_true", help="Show the execution plan.")
             command.add_argument("--open", action="store_true", help="Open the QC report in a browser.")
+    review = commands.add_parser(
+        "review",
+        help="Start the local interactive QC review workbench.",
+        description="Start the local interactive QC review workbench.",
+    )
+    review.add_argument("--asset-id", required=True, type=_asset_id, metavar="SOURCE:GROUP:ITEM")
+    review.add_argument("--output-root", required=True, type=_resolved_path, metavar="DIR")
+    review.add_argument("--config", type=_config_path, metavar="PATH")
+    review.add_argument("--host", default="127.0.0.1")
+    review.add_argument("--port", default=8765, type=_positive_int)
+    review.add_argument("--mode", default="final_qc", choices=("final_qc", "pre_chunking"))
+    review.add_argument("--media-fallback", type=_resolved_path, metavar="DIR")
+    review.add_argument("--open", action="store_true", help="Open the review workbench in a browser.")
+    review.add_argument("--json", action="store_true", help="Emit one JSON result.")
+    review.add_argument("--check", action="store_true", help="Verify server startup and exit immediately.")
     return parser
 
 
@@ -127,7 +159,7 @@ def _build_command(args):
             raise _UsageError("no model bundle directory found; supply --model-bundle")
 
     if args.subcommand == "prepare":
-        target, actions, budget = "quality_inspection", _PREPARE_ACTIONS, 9
+        target, actions, budget = "quality_inspection", _PREPARE_ACTIONS, len(_PREPARE_ACTIONS)
     elif args.subcommand == "render":
         target, actions, budget = "subtitle_rendering", ("subtitle_rendering",), 1
     else:
@@ -146,6 +178,8 @@ def _build_command(args):
         start_stage=None,
         video_cache_dir=str(args.video_cache) if args.video_cache is not None else None,
         disable_video_cache=args.no_video_cache,
+        disable_fusion_arbiter=bool(getattr(args, "disable_fusion_arbiter", False)),
+        review_gate_mode=str(getattr(args, "review_gate_mode", "pause")),
     )
 
 
@@ -221,13 +255,52 @@ def _execute(args, command):
     return payload, 0
 
 
+def _run_review(args):
+    server = orchestration_interfaces.build_review_workbench(
+        args.asset_id,
+        args.output_root,
+        host=args.host,
+        port=args.port,
+        mode=args.mode,
+        translation_config_path=args.config,
+        media_fallback_workspace=args.media_fallback,
+    )
+    url = server.url
+    payload = {
+        "status": "ready" if args.check else "stopped",
+        "asset_id": args.asset_id.value,
+        "url": url,
+        "mode": args.mode,
+    }
+    if args.check:
+        server.server_close()
+        return payload, 0
+    if args.open:
+        try:
+            webbrowser.open(url)
+        except Exception as error:
+            print(f"Could not open review workbench {url}: {error}", file=sys.stderr)
+    if not args.json:
+        print(f"Review workbench running at {url} (Ctrl+C to stop)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return payload, 0
+
+
 def main(argv=None):
     arguments = sys.argv[1:] if argv is None else argv
     parser = _build_parser()
     try:
         args = parser.parse_args(arguments)
-        command = _build_command(args)
-        payload, code = _execute(args, command)
+        if args.subcommand == "review":
+            payload, code = _run_review(args)
+        else:
+            command = _build_command(args)
+            payload, code = _execute(args, command)
         payload = {**payload, "subcommand": args.subcommand, "exit_code": code}
         print(format_result(payload, json_output=args.json))
         return code

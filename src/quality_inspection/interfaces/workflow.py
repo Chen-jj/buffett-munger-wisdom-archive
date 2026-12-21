@@ -10,6 +10,7 @@ class QualityInspectionCommand:
     asset_id: str
     srt_processing_manifest_path: str
     overwrite: bool = False
+    render_clips: bool = True
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,8 @@ class QualityInspectionOutcome:
     clip_count: int
     finding_count: int
     writes: int
+    gate_status: str = "READY"
+    unresolved_s0_count: int = 0
     error_category: str | None = None
     error_message: str | None = None
 
@@ -68,6 +71,7 @@ class QualityInspectionCommandHandler:
                 asset_id=command.asset_id,
                 srt_processing_manifest_path=command.srt_processing_manifest_path,
                 overwrite=command.overwrite,
+                render_clips=command.render_clips,
             )
         except QualityInspectionWorkflowError as error:
             return _failed_outcome(error)

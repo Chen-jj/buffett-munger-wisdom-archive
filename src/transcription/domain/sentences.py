@@ -94,6 +94,36 @@ def is_sentence_terminal(
     return True
 
 
+_FORCED_SPLIT_CONTINUATIONS = frozenset({
+    "and", "but", "or", "so", "because", "that", "which", "who", "whom", "whose",
+    "to", "of", "in", "for", "with", "as", "if", "when", "while", "then", "than",
+    "into", "onto", "from", "by", "at", "about", "nor", "yet", "still", "where",
+    "whether", "although", "though", "until", "unless", "since",
+})
+
+
+def is_forced_split_false_period(
+    words: Sequence[str],
+    index: int,
+    *,
+    inter_word_gap_ms: int,
+    max_gap_ms: int = 350,
+) -> bool:
+    """Detect a bogus period injected by a hard-capped ASR segment split across continuous speech."""
+    if index + 1 >= len(words) or inter_word_gap_ms >= max_gap_ms:
+        return False
+    current = word_lexical_surface(words[index])
+    if not current.endswith(".") or current.endswith("..."):
+        return False
+    next_surface = word_lexical_surface(words[index + 1])
+    if not next_surface:
+        return False
+    if next_surface[0].islower():
+        return True
+    lowered_next = next_surface.rstrip(".,!?;:\"'”’").casefold()
+    return lowered_next in _FORCED_SPLIT_CONTINUATIONS
+
+
 def _starts_with_uppercase(text: str) -> bool:
     lexical = word_lexical_surface(text)
     return bool(lexical) and lexical[0].isupper()

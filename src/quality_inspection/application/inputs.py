@@ -1,4 +1,6 @@
-"""Read canonical QC evidence without applying the upstream semantic contracts."""
+"""Read canonical QC evidence without applying upstream semantic mutations (ADR-0041)."""
+
+from __future__ import annotations
 
 from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
@@ -11,6 +13,7 @@ from archive_core.application import build_asset_workspace
 from archive_core.domain import ArtifactType, AssetId, canonical_filename
 from archive_core.interfaces.bilingual import FinalBilingualDraftDTO, StageManifestDTO, chinese_display_groups
 from archive_core.interfaces.rendering import SubtitleRenderPlanDTO
+from archive_core.interfaces.review import ReviewDecisionsDTO
 from archive_core.interfaces.subtitles import SrtExportReportDTO
 from quality_inspection.domain.models import ConfigFingerprint, CueRecord, HistorySnapshot, PreflightCueMetric, SrtCueRecord
 from quality_inspection.domain.statistics import compute_distributions_and_kpis
@@ -38,6 +41,10 @@ _KINDS = {
     "source_alignment": ArtifactType.SOURCE_ALIGNMENT,
     "media_boundary": ArtifactType.MEDIA_BOUNDARY,
     "video": ArtifactType.SOURCE_VIDEO,
+}
+_OPTIONAL_UPSTREAM_KINDS = {
+    "transcript_fusion": ArtifactType.TRANSCRIPT_FUSION,
+    "aligned_asr": ArtifactType.ALIGNED_ASR,
 }
 _TRACKS = ("english", "chinese", "bilingual")
 _SRT_TIME = r"[0-9]{2,}:[0-5][0-9]:[0-5][0-9],[0-9]{3}"
@@ -78,6 +85,17 @@ class QcInputs:
     chunking_version: str
     translation_prompt_version: str
     postprocessing_version: str
+    fusion_data: dict = None  # type: ignore[assignment]
+    aligned_asr_data: dict = None  # type: ignore[assignment]
+    confirmed_official_drops: frozenset[str] = frozenset()
+    review_decisions: ReviewDecisionsDTO | None = None
+    using_reviewed_draft: bool = False
+
+    def __post_init__(self) -> None:
+        if self.fusion_data is None:
+            object.__setattr__(self, "fusion_data", {})
+        if self.aligned_asr_data is None:
+            object.__setattr__(self, "aligned_asr_data", {})
 
     @property
     def duration_ms(self) -> int:
@@ -166,7 +184,6 @@ def _analytical_cues(draft_data: dict) -> tuple[CueRecord, ...]:
     try:
         chinese_display_groups(records)
     except ValueError:
-        # R4 diagnoses invalid display groups from the unmodified source rows.
         return tuple(replace(cue, chinese_display_group_id=None) for cue in records)
     return records
 
@@ -329,7 +346,8 @@ def _verify_stage(data: dict, stage: str, asset_id: str, evidence: dict[str, dic
             raise ValueError(f"{stage} manifest output {key} differs")
 
 
-def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: str) -> None:
+def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: str, *,
+                  using_reviewed_draft: bool = False) -> None:
     for name, version in (
         ("final_bilingual_draft", FinalBilingualDraftDTO.schema_version),
         ("bilingual_postprocessing_report", "translation.postprocessing-report.v5"),
@@ -340,9 +358,12 @@ def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: 
     chunking_inputs = {"transcription_manifest", "source_alignment", "media_boundary", "video"}
     translation_inputs = {"transcription_manifest", "source_alignment", "source_chunking_manifest", "source_chunks"}
     postprocessing_inputs = translation_inputs | {"translation_manifest", "translation_result", "video"}
+    srt_required = postprocessing_inputs | {"bilingual_postprocessing_manifest", "final_bilingual_draft",
+                                            "media_boundary", "video"}
+    if using_reviewed_draft:
+        srt_required = srt_required | {"reviewed_bilingual_draft", "review_decisions"}
     _verify_stage(parsed["srt_processing_manifest"], "srt_export", asset_id, evidence,
-                  required_inputs=postprocessing_inputs | {"bilingual_postprocessing_manifest", "final_bilingual_draft",
-                                                           "media_boundary", "video"},
+                  required_inputs=srt_required,
                   outputs={**{f"{name}_srt": f"{name}_srt" for name in _TRACKS}, "report": "srt_processing_report"},
                   exact_inputs=True)
     _verify_stage(parsed["bilingual_postprocessing_manifest"], "bilingual_postprocessing", asset_id, evidence,
@@ -365,12 +386,24 @@ def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: 
             or parsed["media_boundary"].get("video_sha256") != video_hash):
         raise ValueError("transcription and media evidence differ")
 
-    for name, links in (
+    # Verify optional upstream observation artifacts (transcript_fusion / aligned_asr) when recorded.
+    for opt_name in ("transcript_fusion", "aligned_asr"):
+        opt_record = _object(transcription.get("records")).get(opt_name)
+        if isinstance(opt_record, dict) and opt_name in evidence:
+            if opt_record.get("status") != "succeeded" or any(
+                opt_record.get(key) != value for key, value in evidence[opt_name].items()
+            ):
+                raise ValueError(f"{opt_name} evidence differs from transcription manifest")
+
+    link_specs = [
         ("source_alignment", ()), ("source_chunks", ("source_alignment",)),
         ("translation_result", ("source_alignment", "source_chunks")),
         ("final_bilingual_draft", ("source_alignment", "source_chunks", "translation_result")),
         ("source_chunking_report", ()), ("bilingual_postprocessing_report", ()), ("srt_processing_report", ()),
-    ):
+    ]
+    if using_reviewed_draft and "reviewed_bilingual_draft" in parsed:
+        link_specs.append(("reviewed_bilingual_draft", ("source_alignment", "source_chunks", "translation_result")))
+    for name, links in link_specs:
         data = parsed[name]
         if data.get("asset_id", asset_id) != asset_id:
             raise ValueError(f"{name} asset identity differs")
@@ -380,6 +413,49 @@ def _verify_chain(parsed: dict[str, dict], evidence: dict[str, dict], asset_id: 
                 raise ValueError(f"{name} source fingerprint for {link} differs")
         if _object(data.get("media")).get("video_sha256", video_hash) != video_hash:
             raise ValueError(f"{name} video fingerprint differs")
+
+
+def _load_fusion_review_confirmed_drops(workspace: Path, artifacts: QualityArtifactStore) -> frozenset[str]:
+    """Read optional ADR-0044 pre-chunking fusion listening decisions file if present."""
+    path = str(workspace / canonical_filename(ArtifactType.FUSION_REVIEW_DECISIONS))
+    if not artifacts.exists(path):
+        return frozenset()
+    try:
+        data = artifacts.read_json(path)
+    except (ValueError, OSError):
+        return frozenset()
+    confirmed: set[str] = set()
+    for item in _rows(data.get("decisions")):
+        if item.get("action") == "confirm_drop" or item.get("status") in {"confirmed_drop", "pass", "waive"}:
+            for key in (item.get("span_key"), item.get("item_id"), item.get("card_id")):
+                if isinstance(key, str) and key:
+                    confirmed.add(key)
+    for key in _strings(data.get("confirmed_drop_keys")):
+        confirmed.add(key)
+    return frozenset(confirmed)
+
+
+def load_bound_review_decisions(
+    workspace: Path,
+    artifacts: QualityArtifactStore,
+    *,
+    asset_id: str,
+    final_bilingual_draft_sha256: str,
+    qc_report_sha256: str | None = None,
+) -> ReviewDecisionsDTO | None:
+    """Load `review_decisions.json` only if it matches the workspace's bound SHA-256 chain."""
+    path = str(workspace / canonical_filename(ArtifactType.REVIEW_DECISIONS))
+    if not artifacts.exists(path):
+        return None
+    try:
+        dto = ReviewDecisionsDTO.from_dict(artifacts.read_json(path))
+    except (ValueError, OSError, TypeError):
+        return None
+    if dto.asset_id != asset_id or dto.final_bilingual_draft_sha256 != final_bilingual_draft_sha256:
+        return None
+    if qc_report_sha256 is not None and dto.qc_report_sha256 != qc_report_sha256:
+        return None
+    return dto
 
 
 def load_qc_inputs(asset_id: str, srt_processing_manifest_path: str, artifacts: QualityArtifactStore,
@@ -400,13 +476,59 @@ def load_qc_inputs(asset_id: str, srt_processing_manifest_path: str, artifacts: 
                 srt_tracks[name.removesuffix("_srt")] = parse_srt_bytes(raw)
             else:
                 parsed[name] = _object(json.loads(raw))
-        _verify_chain(parsed, evidence, asset_id)
+
+        # Check if srt_processing_manifest references a reviewed overlay draft.
+        srt_manifest_inputs = _object(parsed["srt_processing_manifest"].get("inputs"))
+        using_reviewed_draft = "reviewed_bilingual_draft" in srt_manifest_inputs
+        if using_reviewed_draft:
+            for extra_name, kind in (
+                ("reviewed_bilingual_draft", ArtifactType.REVIEWED_BILINGUAL_DRAFT),
+                ("review_decisions", ArtifactType.REVIEW_DECISIONS),
+            ):
+                extra_path = str(workspace / canonical_filename(kind))
+                if Path(extra_path).resolve() != Path(extra_path):
+                    raise ValueError(f"{extra_name} path is not canonical")
+                raw = artifacts.read_bytes(extra_path)
+                evidence[extra_name] = {"path": extra_path, "size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+                parsed[extra_name] = _object(json.loads(raw))
+
+        # Read-only load transcript_fusion.json & aligned_asr.json when available.
+        fusion_data: dict = {}
+        aligned_asr_data: dict = {}
+        transcription_records = _object(parsed["transcription_manifest"].get("records"))
+        for opt_name, kind in _OPTIONAL_UPSTREAM_KINDS.items():
+            opt_path = str(workspace / canonical_filename(kind))
+            recorded_in_manifest = opt_name in transcription_records
+            if artifacts.exists(opt_path):
+                if Path(opt_path).resolve() != Path(opt_path):
+                    raise ValueError(f"{opt_name} path is not canonical")
+                raw = artifacts.read_bytes(opt_path)
+                if recorded_in_manifest:
+                    evidence[opt_name] = {"path": opt_path, "size_bytes": len(raw), "sha256": sha256(raw).hexdigest()}
+                data_obj = _object(json.loads(raw))
+                if opt_name == "transcript_fusion":
+                    fusion_data = data_obj
+                else:
+                    aligned_asr_data = data_obj
+            elif recorded_in_manifest:
+                raise ValueError(f"missing {opt_name} recorded in transcription manifest")
+
+        _verify_chain(parsed, evidence, asset_id, using_reviewed_draft=using_reviewed_draft)
+
         alignment, chunks = parsed["source_alignment"], parsed["source_chunks"]
-        translation, draft, media = parsed["translation_result"], parsed["final_bilingual_draft"], parsed["media_boundary"]
+        translation, media = parsed["translation_result"], parsed["media_boundary"]
+        active_draft = parsed["reviewed_bilingual_draft"] if using_reviewed_draft else parsed["final_bilingual_draft"]
         if type(media.get("duration_ms")) is not int or media["duration_ms"] <= 0:
             raise ValueError("media boundary must provide a positive duration")
         postprocessing, srt_report = _summary_reports(parsed["bilingual_postprocessing_report"], parsed["srt_processing_report"])
-        chunking_version, translation_prompt_version, postprocessing_version = _versions(parsed, chunks, draft)
+        chunking_version, translation_prompt_version, postprocessing_version = _versions(parsed, chunks, active_draft)
+        confirmed_drops = _load_fusion_review_confirmed_drops(workspace, artifacts)
+        review_decisions = load_bound_review_decisions(
+            workspace,
+            artifacts,
+            asset_id=asset_id,
+            final_bilingual_draft_sha256=evidence["final_bilingual_draft"]["sha256"],
+        )
         return QcInputs(
             workspace=workspace,
             video_path=paths["video"],
@@ -414,21 +536,26 @@ def load_qc_inputs(asset_id: str, srt_processing_manifest_path: str, artifacts: 
             alignment_data=alignment,
             chunks_data=chunks,
             translation_data=translation,
-            draft_data=draft,
+            draft_data=active_draft,
             media_data=media,
             postprocessing_report=postprocessing,
             srt_report=srt_report,
             source_chunking_report=parsed["source_chunking_report"],
             srt_tracks=srt_tracks,
-            cues=_analytical_cues(draft),
+            cues=_analytical_cues(active_draft),
             sentences=tuple(row for row in _rows(alignment.get("sentences"))
                             if type(row.get("start_ms")) is int and type(row.get("end_ms")) is int),
             postprocessing_diffs=_postprocessing_diffs(
-                chunks, translation, draft, postprocessing["windows"], postprocessing.get("display_merge"),
+                chunks, translation, active_draft, postprocessing["windows"], postprocessing.get("display_merge"),
             ),
             chunking_version=chunking_version,
             translation_prompt_version=translation_prompt_version,
             postprocessing_version=postprocessing_version,
+            fusion_data=fusion_data,
+            aligned_asr_data=aligned_asr_data,
+            confirmed_official_drops=confirmed_drops,
+            review_decisions=review_decisions,
+            using_reviewed_draft=using_reviewed_draft,
         )
     except QualityInspectionInputError:
         raise
@@ -464,8 +591,13 @@ def compute_history_snapshot_from_workspace(workspace: Path, asset_id: str,
                                                 "translation_manifest", "source_chunking_manifest")}
         if any(data.get("asset_id", asset_id) != asset_id for data in (chunks, postprocessing, srt_report, *stages.values())):
             return None
+        fusion_path = str(workspace / canonical_filename(ArtifactType.TRANSCRIPT_FUSION))
+        fusion_data = artifacts.read_json(fusion_path) if artifacts.exists(fusion_path) else {}
         profile, metrics = _historical_layout(workspace, asset_id, artifacts)
-        statistics = compute_distributions_and_kpis(_analytical_cues(draft), media, metrics, postprocessing, srt_report)
+        statistics = compute_distributions_and_kpis(
+            _analytical_cues(draft), media, metrics, postprocessing, srt_report,
+            fusion_data=fusion_data, initial_chunk_count=len(_rows(chunks.get("chunks"))),
+        )
         completed_at = next((value for stage in stages.values()
                              if isinstance(value := stage.get("completed_at"), str)), None)
         fingerprint = ConfigFingerprint(*_versions(stages, chunks, draft), profile)

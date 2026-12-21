@@ -208,3 +208,25 @@ def test_cli_source_respects_boundaries(source):
 
     for forbidden in ("qc_report.json", "pipeline_runs"):
         assert forbidden not in content, f"{path}: {forbidden}"
+
+
+def test_review_subcommand_delegates_to_orchestration_interfaces(tmp_path, monkeypatch, capsys):
+    fake_server = SimpleNamespace(url="http://127.0.0.1:9999", server_close=Mock(), serve_forever=Mock())
+    builder = Mock(return_value=fake_server)
+    monkeypatch.setattr(cli.orchestration_interfaces, "build_review_workbench", builder, raising=False)
+
+    code = cli.main([
+        "review",
+        "--asset-id", "cnbc:2020:part2",
+        "--output-root", str(tmp_path),
+        "--port", "9999",
+        "--check",
+        "--json",
+    ])
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["subcommand"] == "review"
+    assert payload["url"] == "http://127.0.0.1:9999"
+    assert payload["status"] == "ready"
+    fake_server.server_close.assert_called_once()
+    fake_server.serve_forever.assert_not_called()

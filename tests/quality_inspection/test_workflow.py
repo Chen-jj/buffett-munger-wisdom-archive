@@ -18,7 +18,10 @@ from tests.support.current_bilingual import alignment, populate_current_chain
 
 
 COMPLETED_AT = "2026-12-12T01:02:03Z"
-PASS_REDLINES = {**dict.fromkeys(("R1", "R2", "R3", "R4", "R5", "R6"), "PASS"), "R7": "NOT_RUN"}
+PASS_REDLINES = {
+    **dict.fromkeys(("R1", "R2", "R3", "R4", "R5", "R6", "R8", "R9", "R10", "R11", "R12", "R13"), "PASS"),
+    "R7": "NOT_RUN",
+}
 STAGE_MANIFESTS = (
     "source_chunking_manifest.json", "translation_manifest.json",
     "bilingual_postprocessing_manifest.json", "srt_processing_manifest.json",
@@ -230,7 +233,7 @@ def assert_published(case, result, *, redlines=PASS_REDLINES, r7_status="not_run
     assert result.clips_dir == case.path("qc/clips")
     report = case.store.read_json(result.qc_report_json_path)
     manifest = case.store.read_json(result.manifest_path)
-    assert report["schema_version"] == "quality_inspection.report.v1"
+    assert report["schema_version"] == "quality_inspection.report.v2"
     assert manifest["schema_version"] == "quality_inspection.manifest.v1"
     assert manifest["stage"] == "quality_inspection"
     assert manifest["status"] == "succeeded"
@@ -267,8 +270,8 @@ def test_grouped_qc_reports_pass_one_and_pass_two_without_duplicating_chinese(tm
 
     result = case.execute()
     report, _ = assert_published(case, result)
-    assert report["kpis"]["display_merge_coverage_ratio"] == 1.0
-    assert report["kpis"]["display_merge_pair_count"] == 1
+    assert report["kpis"]["display_merge_coverage_pct"] == 100.0
+    assert report["direct_metrics"]["D6"]["coverage_pct"] == 100.0
     pass_one, pass_two = report["postprocessing_diffs"]
     assert pass_one["window_id"] == "win1"
     assert pass_one["after_chinese"] == pass_two["after_chinese"] == "我们确实同意"
@@ -290,7 +293,8 @@ def test_pass_publishes_complete_report_and_static_verify_is_read_only(case):
     assert manifest["execution"]["writes"] == result.writes
     assert report["findings"] == [] and report["r7_audit"] is None
     assert report["kpis"]["cue_count"] == 2
-    assert report["distributions"]["line_layout_percentages"]["2"] == 100.0
+    assert report["kpis"]["zh_multiline_rate"] == 0.0
+    assert report["outcome_metrics"]["O3"]["value"] == 100.0
     assert report["history_snapshots"][0]["run_label"] == "baseline"
     assert result.comparison_summary["kpi_deltas"]["cue_count"] == 1
     fingerprint = report["config_fingerprint"]

@@ -87,10 +87,30 @@ def test_missing_authorization_and_budget_block_before_lock_or_write():
 
 def test_target_limits_plan_and_successful_execution():
     workflow, stages, store, _ = service()
-    result = workflow.run_asset(command(target_stage="transcription", allowed_actions=STAGES, max_stage_executions=4))
+    result = workflow.run_asset(command(target_stage="source_alignment", allowed_actions=STAGES, max_stage_executions=5))
     assert result["status"] == "succeeded"
-    assert [item["stage"] for item in result["stages"]] == list(STAGES[:4])
-    assert all(stage.calls == (index < 4) for index, stage in enumerate(stages.values()))
+    assert [item["stage"] for item in result["stages"]] == list(STAGES[:5])
+    assert all(stage.calls == (index < 5) for index, stage in enumerate(stages.values()))
+
+
+def test_transcription_fusion_gate_blocks_source_alignment_until_resolved():
+    workflow, stages, _, _ = service()
+    original_inspect = stages["transcription_fusion"].inspect
+
+    def gated_inspect(cmd):
+        insp = original_inspect(cmd)
+        if insp.status == "verified":
+            return StageInspection("verified", insp.evidence, gate_passed=False, gate_reason="pending pre-chunking listening")
+        return insp
+
+    stages["transcription_fusion"].inspect = gated_inspect
+    result = workflow.run_asset(command(target_stage="source_chunking", allowed_actions=STAGES, max_stage_executions=6))
+    assert result["status"] == "blocked"
+    stage_statuses = {item["stage"]: item["status"] for item in result["stages"]}
+    assert stage_statuses["transcription_fusion"] == "succeeded"
+    assert stage_statuses["source_alignment"] == "blocked"
+    assert stage_statuses["source_chunking"] == "blocked"
+    assert stages["source_alignment"].calls == 0
 
 
 def test_failure_stops_successors_and_resume_reuses_successful_predecessors():

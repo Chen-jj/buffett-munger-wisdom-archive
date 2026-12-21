@@ -20,7 +20,8 @@ PREPARE_ACTIONS = (
     "acquisition",
     "media_download",
     "media_derivation",
-    "transcription",
+    "transcription_fusion",
+    "source_alignment",
     "source_chunking",
     "translation",
     "bilingual_postprocessing",
@@ -75,7 +76,7 @@ def test_python_module_help():
         timeout=15,
     )
     assert result.returncode == 0, result.stderr
-    assert "{prepare,render,verify}" in result.stdout
+    assert "{prepare,render,verify,review}" in result.stdout
 
 
 def verification_summary(*stages, has_conflict=False):
@@ -258,7 +259,7 @@ def test_prepare_prefers_explicit_bundle_to_repo_default(tmp_path, pipeline, def
     assert command.model_bundle_path == str(explicit)
     assert command.target_stage == "quality_inspection"
     assert command.allowed_actions == PREPARE_ACTIONS
-    assert command.max_stage_executions == 9
+    assert command.max_stage_executions == 10
     pipeline.service.plan_asset.assert_not_called()
 
 
@@ -409,3 +410,19 @@ def test_verify_shows_next_step_after_prepare(tmp_path, pipeline, capsys):
     )
     assert invoke("verify", "--locator", "source", output_root=tmp_path) == 0
     assert "Run render to continue." in capsys.readouterr().out
+
+
+def test_prepare_parses_adr0044_arbiter_and_gate_flags(tmp_path, pipeline, default_bundle):
+    default_bundle.mkdir(parents=True)
+    assert invoke(
+        "prepare",
+        "--locator",
+        "source",
+        "--disable-fusion-arbiter",
+        "--review-gate-mode",
+        "auto",
+        output_root=tmp_path,
+    ) == 0
+    command = pipeline.service.run_asset.call_args.args[0]
+    assert command.disable_fusion_arbiter is True
+    assert command.review_gate_mode == "auto"

@@ -243,3 +243,73 @@ def normalized_chinese_numbers(text: str) -> set[tuple[Decimal, bool]]:
             continue
         values.add((-value if match["negative"] else value, bool(match["percent"] or match["suffix"])))
     return values
+
+
+_ZH_FRACTION_RE = re.compile(
+    r"(?P<denom>[0-9零〇一二两三四五六七八九十百千万亿]+)分之(?P<num>[0-9零〇一二两三四五六七八九十百千万亿半]+)"
+)
+_ZH_APPROX_PAIR_RE = re.compile(
+    r"(?<![0-9零〇一二两三四五六七八九十百千万亿])"
+    r"(?:一两|两三|三四|四五|五六|六七|七八|八九|三两|十有八九|数十[万亿千百]?|数百|数千|数万|数亿)"
+)
+_ZH_LEXICAL_NUM_RE = re.compile(
+    r"百货|十分|一般|一切|一起|一直|一定|一样|一下|一如既往|一度|一再|一律|一致|一方面|唯一|统一|"
+    r"独一无二|一塌糊涂|一帆风顺|一视同仁|一模一样|一目了然|一清二楚|一干二净|一举两得|一石二鸟|"
+    r"一败涂地|一蹶不振|一意孤行|一筹莫展|一知半解|一窍不通|一针见血|一概而论|一成不变|一劳永逸|"
+    r"一厢情愿|一气呵成|一脉相承|一往无前|一马当先|一枝独秀|一触即发|一蹴而就|一跃而起|一落千丈|"
+    r"两方面|两边|两手|两难|两者|二战|百姓|千方百计|千真万确|千差万别|万一|万分|万不得已|万无一失|"
+    r"(?:星期|周)[一二三四五六]|疯狂三月"
+)
+_ZH_APPROX_SCALE_JOIN_RE = re.compile(r"(?<=[0-9零〇一二两三四五六七八九十百千万亿])[多余来几](?=[十百千万亿])")
+_ZH_VERIFIED_NUMBER_RE = re.compile(
+    rf"(?P<percent>百分之\s*)?"
+    rf"(?P<negative>零下负?|负|(?<![A-Za-z0-9零〇一二两三四五六七八九十百千万亿])-)?"
+    rf"(?P<value>"
+    rf"(?:(?:{_ARABIC_MAGNITUDE})|[零〇一二两三四五六七八九十百千万亿半几])"
+    rf"(?:(?:{_ARABIC_MAGNITUDE})|[零〇一二两三四五六七八九十百千万亿半几]|(?<=[0-9零〇一二两三四五六七八九十百千万亿])点(?=[0-9零〇一二两三四五六七八九]))*"
+    rf")"
+    rf"(?P<suffix>\s*%)?",
+)
+_ZH_COVID_RE = re.compile(r"(?i)(?<![A-Za-z])COVID-19(?![0-9])")
+
+
+def verified_chinese_numbers(text: str) -> tuple[set[tuple[Decimal, bool]], bool]:
+    """Return `(values, has_explicit_numeric)` after filtering idioms and weak '一'.
+
+    Used by ADR-0041 R12 (`verified_number_mismatch`):
+    - Eliminates false positives from Chinese idioms / measure words / weak '一'
+      (e.g. 一如既往, 这一趟, 一段时间, 一切顺利).
+    - Fixes decimal '点' parsing so '起点1789' and '381.17点' are parsed accurately.
+    - Returns `has_explicit_numeric = True` only when Chinese text contains Arabic digits,
+      a cardinal >= 2, or an explicit scale/percentage marker (十/百/千/万/亿/%).
+    """
+    norm = normalize("NFKC", text)
+    # Remove disease identifier hyphenated number and lexicalized non-numeric compounds.
+    cleaned = _ZH_COVID_RE.sub(" ", norm)
+    cleaned = _ZH_LEXICAL_NUM_RE.sub(" ", cleaned)
+    cleaned = _ZH_APPROX_PAIR_RE.sub(" ", cleaned)
+    cleaned = _ZH_APPROX_SCALE_JOIN_RE.sub("", cleaned)
+
+    values: set[tuple[Decimal, bool]] = set()
+    has_explicit = False
+
+    cleaned = _ZH_FRACTION_RE.sub(" ", cleaned)
+
+    for match in _ZH_VERIFIED_NUMBER_RE.finditer(cleaned):
+        expression = match["value"]
+        if "几" in expression:
+            continue
+        is_arabic = any(ch.isdigit() for ch in expression)
+        is_percent = bool(match["percent"] or match["suffix"])
+        has_scale = any(ch in expression for ch in "十百千万亿")
+        try:
+            value = _chinese_value(expression)
+        except ValueError:
+            continue
+        if not is_arabic and not is_percent and not has_scale and value <= 1:
+            # Weak bare '一' / '半' / '零' (e.g. 这一趟, 一段时间, 一个, 一切)
+            continue
+        if is_arabic or is_percent or has_scale or value >= 2:
+            has_explicit = True
+        values.add((-value if match["negative"] else value, is_percent))
+    return values, has_explicit

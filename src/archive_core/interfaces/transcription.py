@@ -268,6 +268,7 @@ class TextSource(str, Enum):
     ASR = "asr"
     OFFICIAL_TRANSCRIPT = "official_transcript"
     MIXED = "mixed"
+    HUMAN_VERIFIED = "human_verified"
 
 
 class TimingSource(str, Enum):
@@ -501,6 +502,7 @@ class EditorialBreakDTO:
     source: str = "cnbc"
     kind: str = "editorial_break"
     policy_version: str = "cnbc-editorial-break.v1"
+    migrated_from_excluded: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or re.fullmatch(r"e[1-9][0-9]*", self.id) is None:
@@ -511,17 +513,36 @@ class EditorialBreakDTO:
         if not tokens or any(re.fullmatch(r"ot[1-9][0-9]*", token) is None for token in tokens):
             raise ValueError("annotation must carry official token provenance")
         object.__setattr__(self, "official_token_ids", tokens)
-        if (self.source, self.kind, self.policy_version) != ("cnbc", "editorial_break", "cnbc-editorial-break.v1"):
+        if not isinstance(self.migrated_from_excluded, bool):
+            raise ValueError("migrated_from_excluded must be a bool")
+        is_v1 = (self.source, self.kind, self.policy_version) == ("cnbc", "editorial_break", "cnbc-editorial-break.v1")
+        is_v2 = (
+            isinstance(self.source, str)
+            and bool(self.source.strip())
+            and self.kind == "editorial_break"
+            and self.policy_version == "editorial-break.v2"
+        )
+        if not (is_v1 or is_v2):
             raise ValueError("unsupported editorial annotation policy")
 
     def to_dict(self) -> dict[str, Any]:
-        return {"id": self.id, "after_word_id": self.after_word_id,
-                "official_token_ids": list(self.official_token_ids), "source": self.source,
-                "kind": self.kind, "policy_version": self.policy_version}
+        data: dict[str, Any] = {
+            "id": self.id,
+            "after_word_id": self.after_word_id,
+            "official_token_ids": list(self.official_token_ids),
+            "source": self.source,
+            "kind": self.kind,
+            "policy_version": self.policy_version,
+        }
+        if self.migrated_from_excluded:
+            data["migrated_from_excluded"] = True
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EditorialBreakDTO":
-        if not isinstance(data, Mapping) or set(data) != {"id", "after_word_id", "official_token_ids", "source", "kind", "policy_version"}:
+        base_fields = {"id", "after_word_id", "official_token_ids", "source", "kind", "policy_version"}
+        allowed_fields = base_fields | {"migrated_from_excluded"}
+        if not isinstance(data, Mapping) or not base_fields <= set(data) or not set(data) <= allowed_fields:
             raise ValueError("editorial annotation has missing or unknown fields")
         return cls(**data)
 
@@ -561,7 +582,10 @@ class SourceAlignmentDTO:
             if not isinstance(annotation, EditorialBreakDTO) or annotation.id != f"e{position}":
                 raise ValueError("annotations must use e1..eN in order")
             word = word_map.get(annotation.after_word_id)
-            if word is None or not set(annotation.official_token_ids) <= set(word.official_token_ids):
+            if word is None or (
+                not annotation.migrated_from_excluded
+                and not set(annotation.official_token_ids) <= set(word.official_token_ids)
+            ):
                 raise ValueError("annotation provenance must belong to its source word")
             current_position = int(word.id[1:])
             if current_position < previous_position:

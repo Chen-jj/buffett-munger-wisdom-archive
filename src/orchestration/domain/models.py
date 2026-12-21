@@ -8,8 +8,10 @@ from typing import Mapping
 from archive_core.domain import AssetId
 
 
-STAGES = ("acquisition", "media_download", "media_derivation", "transcription", "source_chunking",
-          "translation", "bilingual_postprocessing", "srt_export", "quality_inspection", "subtitle_rendering")
+STAGES = ("acquisition", "media_download", "media_derivation",
+          "transcription_fusion", "source_alignment", "source_chunking",
+          "translation", "bilingual_postprocessing", "srt_export",
+          "quality_inspection", "subtitle_rendering")
 
 
 @dataclass(frozen=True)
@@ -41,6 +43,8 @@ class PipelineCommand:
     start_stage: str | None = None
     video_cache_dir: str | None = None
     disable_video_cache: bool = False
+    disable_fusion_arbiter: bool = False
+    review_gate_mode: str = "pause"
 
     def __post_init__(self):
         if not isinstance(self.asset_id, AssetId) or not isinstance(self.source_asset_id, AssetId):
@@ -62,6 +66,10 @@ class PipelineCommand:
             raise ValueError("stage execution budget must be a nonnegative integer")
         if not self.locator.strip() or not self.output_root.strip():
             raise ValueError("pipeline requires source locator and output root")
+        if not isinstance(self.disable_fusion_arbiter, bool):
+            raise ValueError("disable_fusion_arbiter must be a bool")
+        if self.review_gate_mode not in ("pause", "auto"):
+            raise ValueError("review_gate_mode must be pause or auto")
 
     def to_dict(self):
         data = {"asset_id": self.asset_id.value, "source_asset_id": self.source_asset_id.value,
@@ -76,6 +84,10 @@ class PipelineCommand:
             data["video_cache_dir"] = self.video_cache_dir
         if self.disable_video_cache:
             data["disable_video_cache"] = self.disable_video_cache
+        if self.disable_fusion_arbiter:
+            data["disable_fusion_arbiter"] = self.disable_fusion_arbiter
+        if self.review_gate_mode != "pause":
+            data["review_gate_mode"] = self.review_gate_mode
         return data
 
     def input_identity(self):

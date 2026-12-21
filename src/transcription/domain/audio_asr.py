@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
+import math
+import re
 from typing import Any, Mapping, Sequence
 
 
@@ -108,6 +111,14 @@ class AsrConfig:
     beam_size: int
     language: str = "en"
     task: str = "transcribe"
+    condition_on_previous_text: bool = False
+    compression_ratio_threshold: float = 2.4
+    no_speech_threshold: float = 0.6
+    log_prob_threshold: float = -1.0
+    vad_target_min_ms: int = 10_000
+    vad_target_max_ms: int = 18_000
+    vad_hard_max_ms: int = 20_000
+    vad_natural_pause_ms: int = 400
 
     def __post_init__(self) -> None:
         if not isinstance(self.profile, TranscriptionProfile):
@@ -121,6 +132,17 @@ class AsrConfig:
             raise ValueError("language must be en")
         if self.task != "transcribe":
             raise ValueError("task must be transcribe")
+        if not isinstance(self.condition_on_previous_text, bool):
+            raise ValueError("condition_on_previous_text must be a bool")
+        for name in ("compression_ratio_threshold", "no_speech_threshold", "log_prob_threshold"):
+            value = _require_float(getattr(self, name), name)
+            if not math.isfinite(value):
+                raise ValueError(f"{name} must be finite")
+        _require_int(self.vad_target_min_ms, "vad_target_min_ms", minimum=1)
+        _require_int(self.vad_target_max_ms, "vad_target_max_ms", minimum=self.vad_target_min_ms)
+        _require_int(self.vad_hard_max_ms, "vad_hard_max_ms", minimum=self.vad_target_max_ms)
+        _require_int(self.vad_natural_pause_ms, "vad_natural_pause_ms", minimum=1)
+
     @classmethod
     def production(
         cls,
@@ -130,6 +152,10 @@ class AsrConfig:
         compute_type: str,
         batch_size: int = 8,
         beam_size: int = 5,
+        condition_on_previous_text: bool = False,
+        compression_ratio_threshold: float = 2.4,
+        no_speech_threshold: float = 0.6,
+        log_prob_threshold: float = -1.0,
     ) -> "AsrConfig":
         return cls(
             profile=TranscriptionProfile.PRODUCTION,
@@ -138,6 +164,10 @@ class AsrConfig:
             compute_type=compute_type,
             batch_size=batch_size,
             beam_size=beam_size,
+            condition_on_previous_text=condition_on_previous_text,
+            compression_ratio_threshold=compression_ratio_threshold,
+            no_speech_threshold=no_speech_threshold,
+            log_prob_threshold=log_prob_threshold,
         )
 
     @classmethod
@@ -169,6 +199,14 @@ class AsrConfig:
             "compute_type": self.compute_type,
             "batch_size": self.batch_size,
             "beam_size": self.beam_size,
+            "condition_on_previous_text": self.condition_on_previous_text,
+            "compression_ratio_threshold": float(self.compression_ratio_threshold),
+            "no_speech_threshold": float(self.no_speech_threshold),
+            "log_prob_threshold": float(self.log_prob_threshold),
+            "vad_target_min_ms": self.vad_target_min_ms,
+            "vad_target_max_ms": self.vad_target_max_ms,
+            "vad_hard_max_ms": self.vad_hard_max_ms,
+            "vad_natural_pause_ms": self.vad_natural_pause_ms,
         }
 
     @classmethod
@@ -182,6 +220,14 @@ class AsrConfig:
             compute_type=data.get("compute_type"),
             batch_size=data.get("batch_size"),
             beam_size=data.get("beam_size"),
+            condition_on_previous_text=data.get("condition_on_previous_text", False),
+            compression_ratio_threshold=data.get("compression_ratio_threshold", 2.4),
+            no_speech_threshold=data.get("no_speech_threshold", 0.6),
+            log_prob_threshold=data.get("log_prob_threshold", -1.0),
+            vad_target_min_ms=data.get("vad_target_min_ms", 10_000),
+            vad_target_max_ms=data.get("vad_target_max_ms", 18_000),
+            vad_hard_max_ms=data.get("vad_hard_max_ms", 20_000),
+            vad_natural_pause_ms=data.get("vad_natural_pause_ms", 400),
         )
 
 
@@ -447,11 +493,218 @@ class VadArtifact:
 
 
 @dataclass(frozen=True)
+class AsrInferenceWindow:
+    """Non-overlapping natural-pause ASR inference window with optional Tier-3 overlap decode bounds."""
+
+    start_ms: int
+    end_ms: int
+    decode_start_ms: int
+    decode_end_ms: int
+    forced_split_end: bool = False
+    split_tier: str = "natural_pause"
+
+    def __post_init__(self) -> None:
+        SourceTimeSpan(self.start_ms, self.end_ms)
+        SourceTimeSpan(self.decode_start_ms, self.decode_end_ms)
+        if self.decode_start_ms > self.start_ms or self.decode_end_ms < self.end_ms:
+            raise ValueError("decode bounds must enclose the assigned window bounds")
+        if not isinstance(self.forced_split_end, bool):
+            raise ValueError("forced_split_end must be a bool")
+        _require_text(self.split_tier, "split_tier")
+
+
+def build_asr_inference_windows(
+    regions: Sequence[VadRegion],
+    *,
+    duration_ms: int,
+    padding_ms: int = 250,
+    target_min_ms: int = 10_000,
+    target_max_ms: int = 18_000,
+    hard_max_ms: int = 20_000,
+    natural_pause_ms: int = 400,
+    fallback_pause_ms: int = 150,
+    fallback_pause_min_ms: int = 14_000,
+    rms_min_ms: int = 16_000,
+    tier3_overlap_ms: int = 1_500,
+    rms_energy_probe: Callable[[int, int], int | None] | None = None,
+) -> tuple[AsrInferenceWindow, ...]:
+    """Partition VAD speech regions into natural-pause 10-18s non-overlapping windows (hard cap 20s)."""
+
+    _require_int(duration_ms, "duration_ms", minimum=1)
+    _require_int(padding_ms, "padding_ms")
+    _require_int(target_min_ms, "target_min_ms", minimum=1)
+    _require_int(target_max_ms, "target_max_ms", minimum=target_min_ms)
+    _require_int(hard_max_ms, "hard_max_ms", minimum=target_max_ms)
+    if not regions:
+        return ()
+
+    # Step 1: Split any individual VAD region longer than hard_max_ms using Tier 2 (RMS valley) or Tier 3 (overlap).
+    atomic: list[tuple[int, int, bool, str]] = []  # (start_ms, end_ms, forced_split_end, split_tier)
+    previous_end = 0
+    for region in regions:
+        if region.start_ms < previous_end or region.end_ms > duration_ms:
+            raise ValueError("VAD regions must be monotonic and within audio duration")
+        previous_end = region.end_ms
+        cursor = region.start_ms
+        while region.end_ms - cursor > hard_max_ms:
+            cut: int | None = None
+            tier = "tier3_overlap"
+            if rms_energy_probe is not None:
+                probe_start = cursor + min(rms_min_ms, hard_max_ms - 1)
+                probe_end = min(region.end_ms, cursor + hard_max_ms)
+                if probe_start < probe_end:
+                    candidate = rms_energy_probe(probe_start, probe_end)
+                    if candidate is not None and cursor < candidate < region.end_ms and candidate - cursor <= hard_max_ms:
+                        cut = candidate
+                        tier = "tier2_rms_valley"
+            if cut is None:
+                cut = cursor + hard_max_ms
+            atomic.append((cursor, cut, True, tier))
+            cursor = cut
+        if cursor < region.end_ms:
+            atomic.append((cursor, region.end_ms, False, "natural_pause"))
+
+    # Step 2: Greedily pack atomic spans into 10-18s target windows (hard cap 20s), breaking at natural pauses >= 400ms.
+    raw_groups: list[tuple[int, int, bool, str]] = []
+    index = 0
+    total = len(atomic)
+    while index < total:
+        group_start = atomic[index][0]
+        group_end = atomic[index][1]
+        group_forced = atomic[index][2]
+        group_tier = atomic[index][3]
+        # Track best pause cut inside the current group: (gap_ms, span_index, end_ms)
+        natural_cuts: list[tuple[int, int, int]] = []
+        fallback_cuts: list[tuple[int, int, int]] = []
+        last_idx = index
+
+        if not group_forced:
+            probe = index + 1
+            while probe < total:
+                next_start, next_end, next_forced, next_tier = atomic[probe]
+                gap = next_start - group_end
+                span_before = group_end - group_start
+                # If we already reached target_min_ms and hit a natural pause >= 400ms, close cleanly if adding next exceeds target_max_ms
+                # or if adding next would keep going past a strong pause once >= target_min_ms.
+                if gap >= natural_pause_ms and span_before >= target_min_ms:
+                    break
+                if next_end - group_start > hard_max_ms:
+                    # Try Tier 1 fallback: split at best natural pause, else longest >= 150ms gap in [14s, 20s]
+                    if natural_cuts:
+                        _, chosen_idx, chosen_end = natural_cuts[-1]
+                        last_idx = chosen_idx
+                        group_end = chosen_end
+                        group_forced = False
+                        group_tier = "natural_pause"
+                    elif fallback_cuts:
+                        _, chosen_idx, chosen_end = max(fallback_cuts, key=lambda item: (item[0], item[1]))
+                        last_idx = chosen_idx
+                        group_end = chosen_end
+                        group_forced = False
+                        group_tier = "tier1_fallback_pause"
+                    else:
+                        # No usable internal pause; check if gap before next itself is >= fallback_pause_ms
+                        if gap >= natural_pause_ms:
+                            group_forced = False
+                            group_tier = "natural_pause"
+                        elif gap >= fallback_pause_ms:
+                            group_forced = False
+                            group_tier = "tier1_fallback_pause"
+                        else:
+                            group_forced = True
+                            group_tier = "tier2_rms_valley" if rms_energy_probe is not None else "tier3_overlap"
+                    break
+                # Record candidate internal cuts before advancing
+                if gap >= natural_pause_ms:
+                    natural_cuts.append((gap, last_idx, group_end))
+                elif gap >= fallback_pause_ms and span_before >= fallback_pause_min_ms:
+                    fallback_cuts.append((gap, last_idx, group_end))
+                group_end = next_end
+                last_idx = probe
+                group_forced = next_forced
+                group_tier = next_tier
+                if next_forced:
+                    break
+                probe += 1
+
+        raw_groups.append((group_start, group_end, group_forced, group_tier))
+        index = last_idx + 1
+
+    # Step 3: Apply strict bilateral clamped padding: min(padding_ms, gap_ms // 2) -> guarantees seg_k.end_ms <= seg_{k+1}.start_ms.
+    windows: list[AsrInferenceWindow] = []
+    for pos, (raw_start, raw_end, forced_end, split_tier) in enumerate(raw_groups):
+        if pos == 0:
+            left_pad = min(padding_ms, raw_start)
+        else:
+            prev_raw_end = raw_groups[pos - 1][1]
+            left_gap = max(0, raw_start - prev_raw_end)
+            left_pad = min(padding_ms, left_gap // 2)
+        if pos + 1 == len(raw_groups):
+            right_pad = min(padding_ms, duration_ms - raw_end)
+        else:
+            next_raw_start = raw_groups[pos + 1][0]
+            right_gap = max(0, next_raw_start - raw_end)
+            right_pad = min(padding_ms, right_gap // 2)
+
+        # Enforce hard_max_ms including bilateral padding so final window duration never exceeds hard_max_ms.
+        pad_budget = max(0, hard_max_ms - (raw_end - raw_start))
+        if left_pad + right_pad > pad_budget:
+            half_budget = pad_budget // 2
+            left_pad = min(left_pad, half_budget)
+            right_pad = min(right_pad, pad_budget - left_pad)
+
+        start_ms = max(0, raw_start - left_pad)
+        end_ms = min(duration_ms, raw_end + right_pad)
+        if windows and start_ms < windows[-1].end_ms:
+            start_ms = windows[-1].end_ms
+        if end_ms <= start_ms:
+            continue
+        decode_start_ms = start_ms
+        decode_end_ms = end_ms
+        # Tier 3 forced split adds controlled overlap decode context (deduped at word level before clamping).
+        if pos > 0 and raw_groups[pos - 1][3] == "tier3_overlap":
+            decode_start_ms = max(0, start_ms - tier3_overlap_ms)
+        if split_tier == "tier3_overlap" and pos + 1 < len(raw_groups):
+            decode_end_ms = min(duration_ms, end_ms + tier3_overlap_ms)
+        windows.append(
+            AsrInferenceWindow(
+                start_ms=start_ms,
+                end_ms=end_ms,
+                decode_start_ms=decode_start_ms,
+                decode_end_ms=decode_end_ms,
+                forced_split_end=forced_end,
+                split_tier=split_tier,
+            )
+        )
+    return tuple(windows)
+
+
+def stitch_overlap_segment_text(previous_text: str, next_text: str, *, max_overlap_words: int = 8) -> str:
+    """Remove duplicate prefix words in next_text that overlap the suffix of previous_text."""
+    prev_words = previous_text.split()
+    next_words = next_text.split()
+    if not prev_words or not next_words:
+        return next_text.strip()
+
+    def _norm(token: str) -> str:
+        return re.sub(r"[^\w]", "", token).casefold()
+
+    prev_norm = [_norm(w) for w in prev_words]
+    next_norm = [_norm(w) for w in next_words]
+    limit = min(max_overlap_words, len(prev_norm), len(next_norm))
+    for k in range(limit, 0, -1):
+        if prev_norm[-k:] == next_norm[:k] and any(prev_norm[-k:]):
+            return " ".join(next_words[k:]).strip()
+    return next_text.strip()
+
+
+@dataclass(frozen=True)
 class RawAsrSegment:
     id: str
     text: str
     start_ms: int
     end_ms: int
+    forced_split_end: bool = False
 
     def __post_init__(self) -> None:
         _require_text(self.id, "id")
@@ -460,14 +713,19 @@ class RawAsrSegment:
             raise ValueError("raw ASR segment id must use seg<one-based position>")
         _require_text(self.text, "text")
         SourceTimeSpan(self.start_ms, self.end_ms)
+        if not isinstance(self.forced_split_end, bool):
+            raise ValueError("forced_split_end must be a bool")
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "text": self.text,
             "start_ms": self.start_ms,
             "end_ms": self.end_ms,
         }
+        if self.forced_split_end:
+            data["forced_split_end"] = True
+        return data
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "RawAsrSegment":
@@ -476,6 +734,7 @@ class RawAsrSegment:
             text=data.get("text"),
             start_ms=data.get("start_ms"),
             end_ms=data.get("end_ms"),
+            forced_split_end=bool(data.get("forced_split_end", False)),
         )
 
 

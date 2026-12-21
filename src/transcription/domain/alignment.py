@@ -15,8 +15,11 @@ ALIGNED_ASR_SCHEMA_VERSION = "transcription.aligned-asr.v1"
 
 _OPENING_PUNCTUATION = frozenset("([{“‘$")
 _LEXICAL_OR_PUNCTUATION_RE = re.compile(
-    r"[$£€]?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?"
+    r"\d+(?:-[A-Za-z0-9]+)+"
+    r"|\d+(?:['’]?s|st|nd|rd|th)\b"
+    r"|[$£€]?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?"
     r"|[$£€]?\d+(?:\.\d+)?%?"
+    r"|(?<!\w)\.\d+%?"
     r"|[\w]+(?:['’-][\w]+)*"
     r"|[^\w\s]+",
     re.UNICODE,

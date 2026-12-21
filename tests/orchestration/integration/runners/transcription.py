@@ -13,11 +13,11 @@ def run_transcription_scenario(output_root):
     if Path(output_root).exists():
         raise ValueError("ASR integration requires a fresh output root")
     pipeline = build_pipeline_handler()
-    request = command(output_root, DEFAULT_MODEL_BUNDLE, target_stage="transcription")
+    request = command(output_root, DEFAULT_MODEL_BUNDLE, target_stage="source_alignment")
     first = pipeline.run_asset(request)
     assert first["status"] == "succeeded", first
     before = snapshot(output_root)
-    second = pipeline.run_asset(command(output_root, DEFAULT_MODEL_BUNDLE, reuse=True, target_stage="transcription"))
+    second = pipeline.run_asset(command(output_root, DEFAULT_MODEL_BUNDLE, reuse=True, target_stage="source_alignment"))
     assert second["status"] == "reused", second
     assert snapshot(output_root) == before
     return first, second

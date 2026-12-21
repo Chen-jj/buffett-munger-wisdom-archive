@@ -111,9 +111,10 @@ def test_composed_display_merge_handoff_and_new_process_verification(tmp_path, m
     assert (workspace / "english.srt").read_text().count("-->") == 2
     assert (workspace / "bilingual.srt").read_text().count("-->") == 2
     report = json.loads((workspace / "qc/qc_report.json").read_bytes())
-    assert report["kpis"]["display_merge_pair_count"] == 1
+    assert report["kpis"]["display_merge_coverage_pct"] == 100.0
+    assert report["direct_metrics"]["D6"]["merged_group_count"] == 1
     assert report["postprocessing_diffs"][0]["after_chinese"] == "这件事我们同意"
-    assert "<strong>100%</strong>" in (workspace / "qc/qc_report.html").read_text()
+    assert "合屏覆盖率 100%" in (workspace / "qc/qc_report.html").read_text()
 
     calls.clear()
     before_verify = composition._stage_snapshot(workspace)

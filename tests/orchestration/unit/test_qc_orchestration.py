@@ -90,8 +90,12 @@ def workspace_case(tmp_path, monkeypatch):
 
 
 def test_qc_stage_order():
-    assert STAGES == ("acquisition", "media_download", "media_derivation", "transcription", "source_chunking",
-                      "translation", "bilingual_postprocessing", "srt_export", "quality_inspection", "subtitle_rendering")
+    assert STAGES == (
+        "acquisition", "media_download", "media_derivation",
+        "transcription_fusion", "source_alignment", "source_chunking",
+        "translation", "bilingual_postprocessing", "srt_export",
+        "quality_inspection", "subtitle_rendering",
+    )
 
 
 @pytest.mark.parametrize("passed", [True, False])
@@ -301,3 +305,52 @@ def test_latest_run_identity_uses_successful_receipts_and_orders_ties(tmp_path):
     assert identity == RunIdentity(asset, source, command.locator, str(tmp_path), selection,
                                    command.model_bundle_path, command.download_height, latest, "reused")
     assert not hasattr(identity, "start_stage")
+
+
+def test_sha256_bound_review_decisions_waiver_unblocks_r8_render_gate(workspace_case):
+    import json as _json
+    from hashlib import sha256 as _sha256
+    from archive_core.interfaces.review import ReviewCardDecisionDTO, ReviewDecisionsDTO
+
+    case, service, command = workspace_case
+    # Inject an R8 lowercase untranslated ASCII word into final_bilingual_draft and re-sign.
+    draft = read_json(case.workspace / "final_bilingual_draft.json")
+    draft["cues"][0]["chinese_text"] = "我们warns同意"
+    write_json(case.workspace / "final_bilingual_draft.json", draft)
+    for track in ("chinese", "bilingual"):
+        p = case.workspace / f"{track}.srt"
+        p.write_text(p.read_text(encoding="utf-8").replace("我们 同意。", "我们warns同意"), encoding="utf-8")
+    # Refresh manifest hashes in workspace on disk.
+    for filename in ("bilingual_postprocessing_manifest.json", "srt_processing_manifest.json"):
+        m = read_json(case.workspace / filename)
+        for group in (m["inputs"], m["outputs"]):
+            for item in group.values():
+                item.update(evidence(item["path"]).to_dict())
+        write_json(case.workspace / filename, m)
+
+    prepare = replace(command, target_stage="quality_inspection", allowed_actions=("quality_inspection",), max_stage_executions=1)
+    prepared = service.run_asset(prepare)
+    assert prepared["hard_redline_passed"] is False
+    assert prepared["redlines"]["R8"] == "FAIL"
+
+    render = replace(command, allowed_actions=("subtitle_rendering",), max_stage_executions=1)
+    assert service.plan_asset(render).stages[-1].action == "blocked"
+
+    # Write a STALE review_decisions.json (wrong qc_report_sha256) -> MUST stay blocked!
+    draft_sha = evidence(case.workspace / "final_bilingual_draft.json").sha256
+    report_sha = evidence(case.workspace / "qc/qc_report.json").sha256
+    stale = ReviewDecisionsDTO(
+        asset_id=case.asset_id, qc_report_sha256="0" * 64, final_bilingual_draft_sha256=draft_sha,
+        decisions=(ReviewCardDecisionDTO("must_001", "must_review", ("c1",), "waive", rule_ids=("R8",)),),
+    )
+    write_json(case.workspace / "review_decisions.json", stale.to_dict())
+    assert service.plan_asset(render).stages[-1].action == "blocked"
+
+    # Bind exact qc_report_sha256 -> pure waive unblocks render gate with zero re-export!
+    bound = ReviewDecisionsDTO(
+        asset_id=case.asset_id, qc_report_sha256=report_sha, final_bilingual_draft_sha256=draft_sha,
+        decisions=(ReviewCardDecisionDTO("must_001", "must_review", ("c1",), "waive", rule_ids=("R8",)),),
+    )
+    write_json(case.workspace / "review_decisions.json", bound.to_dict())
+    plan = service.plan_asset(render)
+    assert plan.stages[-1].action == "execute"

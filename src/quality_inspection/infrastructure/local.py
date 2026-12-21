@@ -111,7 +111,7 @@ class LocalHistoryScanner:
             report = self.artifacts.read_json(str(path))
         except (ValueError, OSError):
             return None
-        if report.get("schema_version") != "quality_inspection.report.v1" or report.get("asset_id") != asset_id:
+        if report.get("schema_version") not in {"quality_inspection.report.v1", "quality_inspection.report.v2"} or report.get("asset_id") != asset_id:
             return None
         completed_at = report.get("completed_at")
         fingerprint = report.get("config_fingerprint", {})

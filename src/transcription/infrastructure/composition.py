@@ -7,7 +7,12 @@ import os
 from typing import Any, Mapping
 
 from infrastructure.infrastructure.process import run_process
-from transcription.interfaces.workflow import TranscriptionCommand, TranscriptionCommandHandler, TranscriptionResult
+from transcription.interfaces.workflow import (
+    TranscriptionCommand,
+    TranscriptionCommandHandler,
+    TranscriptionFusionStageResult,
+    TranscriptionResult,
+)
 from transcription.application import (
     AudioVadAsrService,
     ForcedAlignmentService,
@@ -27,8 +32,10 @@ from transcription.domain import (
     TranscriptionQaPolicy,
     VadConfig,
 )
+from transcription.domain.arbiter import FusionArbiterConfig
 from transcription.domain.word_boundaries import WordBoundaryPolicy
 from transcription.application.speakers import SpeakerDiarizationService
+from transcription.infrastructure.parakeet_arbiter import ParakeetTdtArbiter, resolve_default_parakeet_model_dir
 from transcription.infrastructure.speakers import SherpaSpeakerDiarizer
 from transcription.infrastructure import (
     FfmpegAudioExtractor,
@@ -167,10 +174,21 @@ class LocalTranscriptionHandler:
         self.process_runner = process_runner
         self.boundary_policy = WordBoundaryPolicy(**self.runtime.get("word_boundary_policy", {}))
 
-    def execute(self, command: TranscriptionCommand) -> TranscriptionResult:
+    def _build_workflow(self, command: TranscriptionCommand) -> tuple[TranscriptionCommandHandler, dict[str, int]]:
         asset_id = command.asset_id
         events = TranscriptionWorkflowEventRecorder(asset_id.value)
-        counts = {key: 0 for key in ("audio_encoding_calls", "vad_calls", "asr_calls", "alignment_calls", "official_alignment_calls", "writes")}
+        counts = {
+            key: 0
+            for key in (
+                "audio_encoding_calls",
+                "vad_calls",
+                "asr_calls",
+                "alignment_calls",
+                "official_alignment_calls",
+                "arbiter_calls",
+                "writes",
+            )
+        }
         if "speaker_diarization" in self.runtime:
             counts["speaker_diarization_calls"] = 0
         self.last_counts = counts
@@ -209,6 +227,29 @@ class LocalTranscriptionHandler:
                 _Observed(SherpaSpeakerDiarizer(settings), counts, {"detect": "speaker_diarization_calls"}),
                 artifacts, checksum,
             )
+        arbiter = None
+        arbiter_enabled = (
+            not command.disable_fusion_arbiter
+            and bool(self.runtime.get("fusion_arbiter_enabled", True))
+        )
+        arbiter_config = FusionArbiterConfig(
+            enabled=arbiter_enabled,
+            model_dir=self.runtime.get("fusion_arbiter_model_dir"),
+        )
+        if arbiter_enabled:
+            model_dir = (
+                self.runtime.get("fusion_arbiter_model_dir")
+                or str(resolve_default_parakeet_model_dir())
+            )
+            if os.path.isdir(model_dir):
+                arbiter = _Observed(
+                    ParakeetTdtArbiter(
+                        FusionArbiterConfig(enabled=True, model_dir=model_dir),
+                        cache_dir=os.path.join(self.output_root, ".arbiter_cache"),
+                    ),
+                    counts,
+                    {"transcribe_window": "arbiter_calls", "transcribe_full": "arbiter_calls"},
+                )
         workflow = TranscriptionWorkflow(
             audio_vad_asr=AudioVadAsrService(
                 audio_extractor=_Observed(FfmpegAudioExtractor(
@@ -234,6 +275,8 @@ class LocalTranscriptionHandler:
                     "align_official_window": "official_alignment_calls",
                     "score_candidates": "official_alignment_calls",
                 }),
+                arbiter=arbiter,
+                arbiter_config=arbiter_config,
                 **common,
             ),
             sentence_boundaries=SentenceBoundaryService(
@@ -245,7 +288,19 @@ class LocalTranscriptionHandler:
             config=_workflow_config(self.runtime),
             output_root=self.output_root,
         )
-        return TranscriptionCommandHandler(workflow).execute(command)
+        return TranscriptionCommandHandler(workflow), counts
+
+    def execute_fusion(self, command: TranscriptionCommand) -> TranscriptionFusionStageResult:
+        handler, _ = self._build_workflow(command)
+        return handler.execute_fusion(command)
+
+    def execute_source_alignment(self, command: TranscriptionCommand) -> TranscriptionResult:
+        handler, _ = self._build_workflow(command)
+        return handler.execute_source_alignment(command)
+
+    def execute(self, command: TranscriptionCommand) -> TranscriptionResult:
+        handler, _ = self._build_workflow(command)
+        return handler.execute(command)
 
 
 def build_transcription_handler(*, output_root: str = "output", runtime: Mapping[str, Any] | None = None, process_runner=run_process) -> LocalTranscriptionHandler:
