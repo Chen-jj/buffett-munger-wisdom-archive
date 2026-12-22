@@ -45,6 +45,10 @@ class ReviewWorkbenchService:
         self._default_mode = default_mode
         self._lock = RLock()
 
+    @property
+    def default_mode(self) -> str:
+        return self._default_mode
+
     def _effective_mode(self, mode: str | None) -> str:
         return mode or self._default_mode
 
@@ -119,6 +123,7 @@ class ReviewWorkbenchService:
                         decisions_dto=dto,
                         media_info=self._store.media_info(),
                         can_apply_and_rerun=self._apply_and_rerun is not None,
+                        has_qc_report=self._store.has_qc_report(),
                     )
             report, report_sha, draft_sha, dto = self._load_bound_state()
             return build_session_view(
@@ -149,6 +154,7 @@ class ReviewWorkbenchService:
                         decisions_dto=updated,
                         media_info=self._store.media_info(),
                         can_apply_and_rerun=self._apply_and_rerun is not None,
+                        has_qc_report=self._store.has_qc_report(),
                     )
                     session["saved_path"] = saved_path
                     return session
@@ -201,6 +207,7 @@ class ReviewWorkbenchService:
                         decisions_dto=updated,
                         media_info=self._store.media_info(),
                         can_apply_and_rerun=self._apply_and_rerun is not None,
+                        has_qc_report=self._store.has_qc_report(),
                     )
                     session["saved_path"] = saved_path
                     return session

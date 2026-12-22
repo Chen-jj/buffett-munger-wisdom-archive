@@ -929,6 +929,10 @@
     $("mode-switch").addEventListener("click", (ev) => {
       const btn = ev.target.closest("[data-mode]");
       if (!btn || btn.dataset.mode === state.mode) return;
+      if (btn.dataset.mode === "pre_chunking") {
+        window.location.href = "/?mode=pre_chunking";
+        return;
+      }
       state.mode = btn.dataset.mode;
       for (const b of document.querySelectorAll("#mode-switch .mode-btn")) {
         b.classList.toggle("active", b === btn);

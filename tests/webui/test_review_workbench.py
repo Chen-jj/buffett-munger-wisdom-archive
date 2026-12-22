@@ -3,8 +3,16 @@
 from hashlib import sha256
 import io
 import json
+import math
+import struct
 from types import SimpleNamespace
+import wave
 
+from archive_core.interfaces.review import (
+    FusionReviewDecisionsDTO,
+    FusionReviewItemDTO,
+    FusionReviewPacketDTO,
+)
 from webui.infrastructure.server import _ReviewRequestHandler
 from webui.interfaces import ReviewWorkbenchConfig, build_review_service
 
@@ -206,3 +214,195 @@ def test_webui_http_routes_range_streaming_decisions_and_persistence(tmp_path):
     # 10. Invalid card returns 400
     status, _, _ = _dispatch(service, "POST", "/api/decisions", json_body={"card_id": "nonexistent", "status": "pass"})
     assert status == 400
+
+
+def _write_test_wav(path, duration_ms: int = 3000, sample_rate: int = 16000) -> None:
+    nframes = int(sample_rate * duration_ms / 1000)
+    samples = [
+        int(12000 * math.sin(2 * math.pi * 440 * i / sample_rate))
+        for i in range(nframes)
+    ]
+    with wave.open(str(path), "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(sample_rate)
+        wav.writeframes(struct.pack(f"<{nframes}h", *samples))
+
+
+def _build_pre_chunking_workspace(tmp_path, *, with_valid_wav: bool = True):
+    ws = tmp_path / "cnbc_2020_prechunk_ui"
+    ws.mkdir(parents=True)
+    if with_valid_wav:
+        _write_test_wav(ws / "audio.wav", duration_ms=3000)
+    packet = FusionReviewPacketDTO(
+        asset_id="cnbc:2020:prechunk_ui",
+        audio_sha256="1" * 64,
+        aligned_asr_sha256="2" * 64,
+        transcript_fusion_sha256="3" * 64,
+        mode="official",
+        arbiter_enabled=True,
+        audio_duration_ms=3000,
+        items=(
+            FusionReviewItemDTO(
+                item_id="fr001",
+                span_key="asr:aw10|off:ot10|500-1200",
+                trigger_codes=("F3",),
+                severity="s0",
+                start_ms=500,
+                end_ms=1200,
+                asr_word_ids=("aw10",),
+                official_token_ids=("ot10",),
+                whisper_text="Faust",
+                parakeet_text="Fauci",
+                official_text="Fauci",
+                recommended_action="adopt_official",
+                recommended_text="Fauci",
+                arbiter_status="ok",
+                context_before="like Dr.",
+                context_after="said today",
+                reason="F3_oov_proper_noun",
+            ),
+            FusionReviewItemDTO(
+                item_id="fr002",
+                span_key="asr:none|off:ot20,ot21,ot22,ot23|1600-2400",
+                trigger_codes=("F1",),
+                severity="s0",
+                start_ms=1600,
+                end_ms=2400,
+                asr_word_ids=(),
+                official_token_ids=("ot20", "ot21", "ot22", "ot23"),
+                whisper_text="",
+                parakeet_text="",
+                official_text="every single year since",
+                recommended_action="confirm_drop",
+                recommended_text="",
+                arbiter_status="ok",
+                context_before="we have done that",
+                context_after="1965 in Omaha",
+                reason="F1_large_official_drop(4w): unspoken",
+            ),
+        ),
+    )
+    (ws / "fusion_review_packet.json").write_text(json.dumps(packet.to_dict(), ensure_ascii=False), encoding="utf-8")
+    return ws
+
+
+def test_pre_chunking_dedicated_ui_audio_slice_and_resolved_results(tmp_path):
+    ws = _build_pre_chunking_workspace(tmp_path, with_valid_wav=True)
+    service = build_review_service(ReviewWorkbenchConfig(workspace=ws, mode="pre_chunking"))
+
+    # 1. Default root serves dedicated ASR listening UI (no video/heatmap/KPI clutter)
+    status, _, html = _dispatch(service, "GET", "/")
+    assert status == 200
+    assert "ASR 核听".encode("utf-8") in html
+    assert b"/static/pre_chunking.js" in html
+    assert b"/static/pre_chunking.css" in html
+    assert b"<video" not in html
+    assert b"TIMELINE RISK SCRUBBER" not in html
+    assert b"O1 Keep" not in html
+
+    # Explicit static assets load cleanly
+    status, _, js = _dispatch(service, "GET", "/static/pre_chunking.js")
+    assert status == 200 and b"/api/media/audio_slice" in js
+    status, _, css = _dispatch(service, "GET", "/static/pre_chunking.css")
+    assert status == 200 and b".slice-deck" in css
+
+    # 2. WAV audio slice endpoint extracts accurate PCM clip and supports Range 206
+    status, hdrs, wav_body = _dispatch(service, "GET", "/api/media/audio_slice?start_ms=500&end_ms=1500")
+    assert status == 200
+    assert hdrs["content-type"] == "audio/wav"
+    assert hdrs["x-slice-start-ms"] == "500"
+    assert hdrs["x-slice-end-ms"] == "1500"
+    assert hdrs["x-audio-duration-ms"] == "3000"
+    with wave.open(io.BytesIO(wav_body), "rb") as sliced:
+        assert sliced.getnchannels() == 1
+        assert sliced.getsampwidth() == 2
+        assert sliced.getframerate() == 16000
+        assert sliced.getnframes() == 16000
+
+    status, hdrs, partial = _dispatch(
+        service,
+        "GET",
+        "/api/media/audio_slice?start_ms=500&end_ms=1500",
+        headers={"Range": "bytes=0-43"},
+    )
+    assert status == 206
+    assert hdrs["content-range"].startswith("bytes 0-43/")
+    assert partial[:4] == b"RIFF" and partial[8:12] == b"WAVE"
+
+    # Malformed slice queries return 400
+    assert _dispatch(service, "GET", "/api/media/audio_slice?start_ms=500")[0] == 400
+    assert _dispatch(service, "GET", "/api/media/audio_slice?start_ms=1500&end_ms=500")[0] == 400
+    assert _dispatch(service, "GET", "/api/media/audio_slice?start_ms=abc&end_ms=500")[0] == 400
+
+    # 3. Enriched pre-chunking session tracks stats, resolved_result, and confirm_drop toggle cleanup
+    status, _, body = _dispatch(service, "GET", "/api/session?mode=pre_chunking")
+    assert status == 200
+    session = json.loads(body)
+    assert session["has_qc_report"] is False
+    assert session["stats"]["total_count"] == 2
+    assert session["stats"]["pending_count"] == 2
+    assert session["media"]["audio_slice_url_template"] == "/api/media/audio_slice?start_ms={start_ms}&end_ms={end_ms}"
+    assert session["review_queue"]["all_cards"][0]["resolved_result"] is None
+
+    # First confirm_drop on fr002 -> adds to confirmed_drop_keys
+    status, _, body = _dispatch(
+        service,
+        "POST",
+        "/api/decisions?mode=pre_chunking",
+        json_body={"item_id": "fr002", "action": "confirm_drop", "note": "not spoken"},
+    )
+    assert status == 200
+    s1 = json.loads(body)
+    card2 = next(c for c in s1["review_queue"]["all_cards"] if c["item_id"] == "fr002")
+    assert card2["resolved_result"]["action"] == "confirm_drop"
+    assert card2["resolved_result"]["text"] == ""
+    persisted = FusionReviewDecisionsDTO.from_dict(json.loads((ws / "fusion_review_decisions.json").read_text()))
+    assert "asr:none|off:ot20,ot21,ot22,ot23|1600-2400" in persisted.confirmed_drop_keys
+
+    # Re-decide fr002 to adopt_official -> removes span_key from confirmed_drop_keys!
+    status, _, body = _dispatch(
+        service,
+        "POST",
+        "/api/decisions?mode=pre_chunking",
+        json_body={"item_id": "fr002", "action": "adopt_official", "note": "actually heard"},
+    )
+    assert status == 200
+    s2 = json.loads(body)
+    card2 = next(c for c in s2["review_queue"]["all_cards"] if c["item_id"] == "fr002")
+    assert card2["resolved_result"]["action"] == "adopt_official"
+    assert card2["resolved_result"]["text"] == "every single year since"
+    assert card2["resolved_result"]["is_override"] is True
+    persisted2 = FusionReviewDecisionsDTO.from_dict(json.loads((ws / "fusion_review_decisions.json").read_text()))
+    assert "asr:none|off:ot20,ot21,ot22,ot23|1600-2400" not in persisted2.confirmed_drop_keys
+
+    # Custom text decision on fr001
+    status, _, body = _dispatch(
+        service,
+        "POST",
+        "/api/decisions?mode=pre_chunking",
+        json_body={"item_id": "fr001", "action": "custom_text", "custom_text": "Dr. Fauci"},
+    )
+    assert status == 200
+    s3 = json.loads(body)
+    card1 = next(c for c in s3["review_queue"]["all_cards"] if c["item_id"] == "fr001")
+    assert card1["resolved_result"]["text"] == "Dr. Fauci"
+    assert card1["resolved_result"]["is_override"] is True
+    assert s3["stats"]["pending_count"] == 0
+
+
+def test_audio_slice_handles_missing_and_corrupted_audio(tmp_path):
+    ws = _build_pre_chunking_workspace(tmp_path, with_valid_wav=False)
+    service = build_review_service(ReviewWorkbenchConfig(workspace=ws, mode="pre_chunking"))
+    assert _dispatch(service, "GET", "/api/media/audio_slice?start_ms=0&end_ms=500")[0] == 404
+
+    (ws / "audio.wav").write_bytes(b"NOT_A_VALID_WAV")
+    assert _dispatch(service, "GET", "/api/media/audio_slice?start_ms=0&end_ms=500")[0] == 422
+
+    # Final QC workspace still serves index.html at / and pre_chunking.html at /?mode=pre_chunking
+    qc_ws, _ = _build_workspace(tmp_path)
+    qc_service = build_review_service(ReviewWorkbenchConfig(workspace=qc_ws, mode="final_qc"))
+    status, _, html_qc = _dispatch(qc_service, "GET", "/")
+    assert status == 200 and b"QC DESK" in html_qc
+    status, _, html_pre = _dispatch(qc_service, "GET", "/?mode=pre_chunking")
+    assert status == 200 and b"/static/pre_chunking.js" in html_pre

@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ASR 核听工作台 · 切块前人工仲裁</title>
+  <link rel="stylesheet" href="/static/pre_chunking.css">
+</head>
+<body>
+  <div id="asr-app" class="asr-shell">
+    <!-- Top Studio Header: Progress + Essential Workflow Actions Only -->
+    <header class="studio-header">
+      <div class="header-left">
+        <div class="studio-brand">
+          <span class="brand-glyph" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
+              <rect x="2" y="9" width="2.6" height="6" rx="1.3" fill="currentColor" opacity="0.55"/>
+              <rect x="6.5" y="5" width="2.6" height="14" rx="1.3" fill="currentColor" opacity="0.85"/>
+              <rect x="11" y="2.5" width="2.6" height="19" rx="1.3" fill="currentColor"/>
+              <rect x="15.5" y="6.5" width="2.6" height="11" rx="1.3" fill="currentColor" opacity="0.85"/>
+              <rect x="20" y="9.5" width="2.6" height="5" rx="1.3" fill="currentColor" opacity="0.55"/>
+            </svg>
+          </span>
+          <span class="brand-name">ASR 核听</span>
+        </div>
+        <span id="asset-badge" class="meta-chip mono">loading...</span>
+        <span id="pipeline-mode-badge" class="meta-chip">双路核听</span>
+      </div>
+
+      <div class="header-center">
+        <div class="progress-cluster" id="progress-cluster">
+          <div class="progress-text">
+            <span>核听进度</span>
+            <strong id="progress-fraction" class="mono">0 / 0</strong>
+            <span id="progress-remaining" class="remaining-tag">待审 0</span>
+          </div>
+          <div class="progress-rail" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="progress-rail">
+            <div class="progress-fill" id="progress-fill"></div>
+          </div>
+        </div>
+        <button id="btn-next-pending" class="pill-btn" type="button" title="跳到下一条未核听问题 (N)">
+          下一待审 <kbd>N</kbd>
+        </button>
+      </div>
+
+      <div class="header-right">
+        <span id="save-indicator" class="save-indicator">
+          <i class="save-dot"></i>
+          <span id="save-indicator-text">就绪</span>
+        </span>
+        <button id="btn-summary" class="btn btn-ghost" type="button" title="查看全部冲突与人审结果汇总">结果汇总</button>
+        <button id="btn-theme" class="btn btn-icon" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">☾</button>
+        <a id="link-final-qc" class="btn btn-ghost hidden" href="/?mode=final_qc" title="切换到终审台">终审台 ↗</a>
+        <button id="btn-signoff" class="btn btn-primary" type="button">签字放行</button>
+        <button id="btn-apply-rerun" class="btn btn-emerald hidden" type="button">应用并重跑对齐</button>
+      </div>
+    </header>
+
+    <!-- Main Two-Column Listening Workspace -->
+    <div class="studio-body">
+      <!-- Left Sidebar: Focused Conflict Queue -->
+      <aside class="queue-sidebar" aria-label="待核听冲突列表">
+        <div class="sidebar-controls">
+          <div class="status-segmented" id="status-filter" role="tablist">
+            <button type="button" class="seg-tab active" data-status-filter="all">
+              全部 <span id="tab-count-all" class="tab-count mono">0</span>
+            </button>
+            <button type="button" class="seg-tab" data-status-filter="pending">
+              待审 <span id="tab-count-pending" class="tab-count mono">0</span>
+            </button>
+            <button type="button" class="seg-tab" data-status-filter="decided">
+              已审 <span id="tab-count-decided" class="tab-count mono">0</span>
+            </button>
+          </div>
+          <div class="trigger-filter-row" id="trigger-filters"></div>
+          <label class="auto-advance-toggle">
+            <input type="checkbox" id="chk-auto-advance" checked>
+            <span>定标后自动跳到下一待审</span>
+          </label>
+        </div>
+
+        <div class="conflict-list" id="conflict-list" role="listbox" aria-label="冲突队列"></div>
+      </aside>
+
+      <!-- Right Stage: Active Audio Slice + 3-Way Conflict + Human Result -->
+      <main class="review-stage" id="review-stage">
+        <div id="empty-state" class="empty-stage hidden">
+          <div class="empty-icon" aria-hidden="true">✓</div>
+          <h2 id="empty-title">暂无待核听冲突</h2>
+          <p id="empty-desc">所有片段已通过自动裁判校验，无需人工干预。</p>
+          <div id="empty-actions" class="empty-actions"></div>
+        </div>
+
+        <article id="item-workspace" class="item-workspace hidden">
+          <!-- Band 1: Compact Issue Header -->
+          <section class="issue-header">
+            <div class="issue-header-main">
+              <div class="issue-tags-row">
+                <span id="item-seq" class="seq-badge mono">#01 / 01</span>
+                <span id="item-id-chip" class="mono-tag">fr001</span>
+                <span id="item-severity-badge" class="sev-badge">S0 高危</span>
+                <span id="item-triggers-wrap" class="trigger-group"></span>
+                <span id="item-arbiter-badge" class="arbiter-badge">Parakeet 已校验</span>
+              </div>
+              <p id="item-reason-text" class="issue-reason"></p>
+            </div>
+            <div class="issue-header-right">
+              <div class="clip-meta-box">
+                <span class="clip-meta-label">冲突区间</span>
+                <span id="item-span-time" class="mono clip-meta-val">00:00:00.0 – 00:00:00.0</span>
+                <span id="item-span-dur" class="mono clip-meta-dur">0.0s</span>
+              </div>
+              <div class="nav-pair">
+                <button id="btn-prev-item" class="btn btn-ghost btn-sm" type="button" title="上一题 (K)">↑ 上一题</button>
+                <button id="btn-next-item" class="btn btn-ghost btn-sm" type="button" title="下一题 (J)">下一题 ↓</button>
+              </div>
+            </div>
+          </section>
+
+          <!-- Band 2: Dedicated Per-Item Audio Slice Player -->
+          <section class="slice-deck" aria-label="本题音频切片播放器">
+            <audio id="slice-audio" preload="auto"></audio>
+
+            <div class="slice-deck-top">
+              <div class="slice-deck-title">
+                <span class="live-led" id="playback-led"></span>
+                <strong>音频切片</strong>
+                <span id="slice-window-meta" class="slice-meta mono">加载中...</span>
+              </div>
+              <div class="pad-switcher" id="pad-switcher" role="group" aria-label="切片前后语境时长">
+                <span class="pad-label">前后语境</span>
+                <button type="button" class="pad-btn" data-pad-ms="1000">±1s</button>
+                <button type="button" class="pad-btn active" data-pad-ms="2500">±2.5s</button>
+                <button type="button" class="pad-btn" data-pad-ms="5000">±5s</button>
+                <button type="button" class="pad-btn" data-pad-ms="10000">±10s</button>
+              </div>
+            </div>
+
+            <div class="waveform-stage" id="waveform-stage">
+              <canvas id="waveform-canvas" class="waveform-canvas"></canvas>
+              <div id="conflict-zone-tag" class="conflict-zone-tag hidden">冲突段</div>
+              <div id="waveform-hover-tip" class="waveform-hover-tip mono hidden">0.00s</div>
+              <div id="audio-status-overlay" class="audio-status-overlay hidden"></div>
+            </div>
+
+            <div class="slice-controls">
+              <div class="controls-left">
+                <button id="btn-play" class="deck-play-btn" type="button" title="播放 / 暂停切片 (Space)">
+                  <span id="play-icon">▶</span>
+                  <span id="play-label">播放切片</span>
+                </button>
+                <button id="btn-replay" class="deck-btn" type="button" title="从头重播切片 (R)">↺ 重播</button>
+                <button id="btn-play-conflict" class="deck-btn" type="button" title="聚焦播放冲突片段 (C)">◎ 仅听冲突</button>
+                <button id="btn-loop" class="deck-btn" type="button" aria-pressed="false" title="循环播放 (L)">⟳ 循环</button>
+                <span class="deck-divider"></span>
+                <button id="btn-nudge-back" class="deck-btn mono" type="button" title="切片内回退 0.5s (←)">-0.5s</button>
+                <button id="btn-nudge-fwd" class="deck-btn mono" type="button" title="切片内前进 0.5s (→)">+0.5s</button>
+              </div>
+              <div class="controls-right">
+                <div class="speed-group" id="speed-group" role="group" aria-label="播放倍速">
+                  <button type="button" class="speed-btn" data-rate="0.75">0.75×</button>
+                  <button type="button" class="speed-btn" data-rate="0.9">0.9×</button>
+                  <button type="button" class="speed-btn active" data-rate="1">1.0×</button>
+                  <button type="button" class="speed-btn" data-rate="1.25">1.25×</button>
+                </div>
+                <span id="slice-clock" class="slice-clock mono">0.00s / 0.00s</span>
+              </div>
+            </div>
+          </section>
+
+          <!-- Band 3: Spoken Context Ribbon + 3-Way ASR vs Official Conflict Matrix -->
+          <section class="conflict-panel">
+            <div class="context-ribbon">
+              <div class="ribbon-head">
+                <span class="eyebrow">所在原句语境</span>
+                <span id="context-preview-tag" class="preview-tag">高亮处为冲突片段</span>
+              </div>
+              <div id="context-sentence" class="context-sentence"></div>
+            </div>
+
+            <div class="diagnosis-banner" id="diagnosis-banner"></div>
+
+            <div class="candidate-grid" id="candidate-grid"></div>
+          </section>
+
+          <!-- Band 4: Custom Transcription, Special Resolutions & Resolved Human Result -->
+          <section class="resolution-panel">
+            <div class="resolution-tools">
+              <div class="custom-transcribe-box">
+                <div class="tool-head">
+                  <label for="custom-text-input" class="eyebrow">人工自定义听写 <kbd>4</kbd></label>
+                  <div class="quick-fill-chips" id="quick-fill-chips"></div>
+                </div>
+                <div class="custom-input-row">
+                  <input id="custom-text-input" type="text" autocomplete="off" spellcheck="false" placeholder="若三方读数均不准确，在此输入你听到的准确英文...">
+                  <button id="btn-save-custom" class="btn btn-primary" type="button">采用此听写</button>
+                </div>
+              </div>
+
+              <div class="special-actions-row">
+                <div class="special-buttons" id="special-buttons">
+                  <button id="btn-keep-default" class="action-pill" type="button" data-action="keep_default">
+                    保留系统默认
+                  </button>
+                  <button id="btn-delete-asr" class="action-pill action-danger" type="button" data-action="delete_asr">
+                    删除多出 ASR 词 <kbd>D</kbd>
+                  </button>
+                  <button id="btn-confirm-drop" class="action-pill action-amber" type="button" data-action="confirm_drop">
+                    确认原声未说 <kbd>X</kbd>
+                  </button>
+                </div>
+
+                <div class="note-box">
+                  <input id="reviewer-note-input" type="text" placeholder="听审备注（可选，定标时一并保存；已定标后回车可更新）">
+                  <button id="btn-save-note" class="btn btn-ghost btn-sm" type="button">更新备注</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Explicit Human Review Outcome Display -->
+            <div id="human-result-card" class="human-result-card pending"></div>
+          </section>
+
+          <!-- Subtle Keyboard Shortcut Bar -->
+          <footer class="hotkey-footer mono">
+            <span><kbd>Space</kbd> 播/停</span>
+            <span><kbd>R</kbd> 重播</span>
+            <span><kbd>C</kbd> 听冲突段</span>
+            <span><kbd>L</kbd> 循环</span>
+            <span><kbd>←</kbd><kbd>→</kbd> ±0.5s</span>
+            <span><kbd>1</kbd> Whisper</span>
+            <span><kbd>2</kbd> Parakeet</span>
+            <span><kbd>3</kbd> 官网稿</span>
+            <span><kbd>4</kbd> 听写</span>
+            <span><kbd>D</kbd> 删ASR</span>
+            <span><kbd>X</kbd> 确认未说</span>
+            <span><kbd>J</kbd>/<kbd>K</kbd> 切题</span>
+            <span><kbd>N</kbd> 下一待审</span>
+          </footer>
+        </article>
+      </main>
+    </div>
+  </div>
+
+  <!-- Summary Modal: Overview of All Conflicts & Human Review Results -->
+  <div id="summary-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="summary-modal-title">
+    <div class="modal-sheet">
+      <div class="modal-head">
+        <div>
+          <h2 id="summary-modal-title">人审结果汇总</h2>
+          <p id="summary-modal-sub" class="modal-sub"></p>
+        </div>
+        <button id="btn-close-summary" class="btn btn-ghost btn-sm" type="button">关闭 (Esc)</button>
+      </div>
+      <div id="summary-stats-bar" class="summary-stats-bar"></div>
+      <div class="summary-table-wrap">
+        <table class="summary-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>类型</th>
+              <th>Whisper (主)</th>
+              <th>Parakeet (副)</th>
+              <th>官网逐字稿</th>
+              <th>人审结果</th>
+              <th>备注</th>
+            </tr>
+          </thead>
+          <tbody id="summary-table-body"></tbody>
+        </table>
+      </div>
+      <div class="modal-foot">
+        <span class="modal-foot-hint">点击任意行可跳回该题复听或修改裁决</span>
+        <button id="btn-modal-signoff" class="btn btn-primary" type="button">签字放行</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/pre_chunking.js"></script>
+</body>
+</html>

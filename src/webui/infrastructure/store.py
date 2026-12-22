@@ -52,6 +52,9 @@ class LocalReviewWorkspaceStore:
     def final_draft_path(self) -> Path:
         return self.workspace / canonical_filename(ArtifactType.FINAL_BILINGUAL_DRAFT)
 
+    def has_qc_report(self) -> bool:
+        return self.qc_report_path.is_file()
+
     def load_qc_report(self) -> tuple[dict[str, Any], str]:
         if not self.qc_report_path.is_file():
             raise FileNotFoundError(f"QC report not found: {self.qc_report_path}")

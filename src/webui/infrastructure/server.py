@@ -13,6 +13,11 @@ from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
 from webui.application.service import ReviewWorkbenchService
+from webui.infrastructure.audio_slice import (
+    InvalidAudioSliceError,
+    UnsupportedAudioFormatError,
+    extract_wav_slice,
+)
 
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -72,6 +77,8 @@ class _ReviewRequestHandler(BaseHTTPRequestHandler):
             ctype = "text/css; charset=utf-8"
         elif safe.endswith(".html"):
             ctype = "text/html; charset=utf-8"
+        elif safe.endswith(".svg"):
+            ctype = "image/svg+xml; charset=utf-8"
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", ctype or "application/octet-stream")
         self.send_header("Content-Length", str(len(content)))
@@ -80,38 +87,76 @@ class _ReviewRequestHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(content)
 
+    def _parse_range(self, size: int) -> tuple[int, int, int] | None:
+        range_header = self.headers.get("Range")
+        if not range_header:
+            return HTTPStatus.OK, 0, size - 1
+        match = _RANGE_RE.fullmatch(range_header.strip())
+        if match is None:
+            return None
+        raw_start, raw_end = match.group(1), match.group(2)
+        if raw_start and raw_end:
+            start, end = int(raw_start), min(int(raw_end), size - 1)
+        elif raw_start:
+            start, end = int(raw_start), size - 1
+        elif raw_end:
+            suffix = int(raw_end)
+            start, end = max(0, size - suffix), size - 1
+        else:
+            return None
+        if start > end or start >= size:
+            return None
+        return HTTPStatus.PARTIAL_CONTENT, start, end
+
+    def _stream_bytes(
+        self,
+        data: bytes,
+        content_type: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        size = len(data)
+        if size <= 0:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "empty media slice"})
+            return
+        parsed = self._parse_range(size)
+        if parsed is None:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status, start, end = parsed
+        chunk = data[start : end + 1]
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(chunk)))
+        if status == HTTPStatus.PARTIAL_CONTENT:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        for key, value in (extra_headers or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            try:
+                self.wfile.write(chunk)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
     def _stream_media(self, file_path: Path) -> None:
         size = file_path.stat().st_size
         ctype, _ = mimetypes.guess_type(str(file_path))
         if not ctype:
             ctype = "video/mp4" if file_path.suffix.lower() == ".mp4" else "audio/wav"
 
-        range_header = self.headers.get("Range")
-        start, end = 0, size - 1
-        status = HTTPStatus.OK
-        if range_header:
-            match = _RANGE_RE.fullmatch(range_header.strip())
-            if match is None:
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            raw_start, raw_end = match.group(1), match.group(2)
-            if raw_start and raw_end:
-                start, end = int(raw_start), min(int(raw_end), size - 1)
-            elif raw_start:
-                start, end = int(raw_start), size - 1
-            elif raw_end:
-                suffix = int(raw_end)
-                start, end = max(0, size - suffix), size - 1
-            if start > end or start >= size:
-                self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
-                self.send_header("Content-Range", f"bytes */{size}")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-                return
-            status = HTTPStatus.PARTIAL_CONTENT
+        parsed = self._parse_range(size)
+        if parsed is None:
+            self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+            self.send_header("Content-Range", f"bytes */{size}")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        status, start, end = parsed
 
         length = end - start + 1
         self.send_response(status)
@@ -163,6 +208,13 @@ class _ReviewRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path in {"/", "/index.html"}:
+                effective_mode = mode if mode in {"final_qc", "pre_chunking"} else service.default_mode
+                self._send_static("pre_chunking.html" if effective_mode == "pre_chunking" else "index.html")
+                return
+            if path == "/pre-chunking":
+                self._send_static("pre_chunking.html")
+                return
+            if path == "/final-qc":
                 self._send_static("index.html")
                 return
             if path.startswith("/static/"):
@@ -173,6 +225,41 @@ class _ReviewRequestHandler(BaseHTTPRequestHandler):
                 return
             if path == "/api/session":
                 self._send_json(HTTPStatus.OK, service.get_session(mode=mode))
+                return
+            if path == "/api/media/audio_slice":
+                raw_start = (query.get("start_ms") or [None])[0]
+                raw_end = (query.get("end_ms") or [None])[0]
+                if raw_start is None or raw_end is None:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "start_ms and end_ms query params are required"})
+                    return
+                try:
+                    start_ms = int(raw_start)
+                    end_ms = int(raw_end)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "start_ms and end_ms must be integers"})
+                    return
+                audio_path = service.resolve_media_path("audio")
+                if not audio_path:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "audio stream not found"})
+                    return
+                try:
+                    wav_bytes, meta = extract_wav_slice(Path(audio_path), start_ms=start_ms, end_ms=end_ms)
+                except InvalidAudioSliceError as error:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(error)})
+                    return
+                except UnsupportedAudioFormatError as error:
+                    self._send_json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(error)})
+                    return
+                self._stream_bytes(
+                    wav_bytes,
+                    "audio/wav",
+                    extra_headers={
+                        "X-Slice-Start-Ms": str(meta["start_ms"]),
+                        "X-Slice-End-Ms": str(meta["end_ms"]),
+                        "X-Audio-Duration-Ms": str(meta["total_ms"]),
+                        "Cache-Control": "no-store",
+                    },
+                )
                 return
             if path.startswith("/api/media/"):
                 rest = unquote(path.removeprefix("/api/media/"))

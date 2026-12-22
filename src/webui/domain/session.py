@@ -333,10 +333,15 @@ def apply_fusion_decision(
     existing = [item for item in current.decisions if item.item_id != decision.item_id]
     existing.append(decision)
     existing.sort(key=lambda item: item.item_id)
-    confirmed = tuple(sorted({
-        *current.confirmed_drop_keys,
-        *(d.span_key for d in existing if d.action == "confirm_drop"),
-    }))
+    confirmed_set = set(current.confirmed_drop_keys)
+    if decision.action == "confirm_drop":
+        confirmed_set.add(decision.span_key)
+    else:
+        confirmed_set.discard(decision.span_key)
+    for item in existing:
+        if item.action == "confirm_drop":
+            confirmed_set.add(item.span_key)
+    confirmed = tuple(sorted(confirmed_set))
     return FusionReviewDecisionsDTO(
         asset_id=current.asset_id,
         audio_sha256=current.audio_sha256,
@@ -377,6 +382,41 @@ def apply_fusion_signoff(
     )
 
 
+def _resolve_fusion_result(
+    item: Any,
+    decision: FusionReviewDecisionDTO,
+) -> dict[str, Any]:
+    """Compute the concrete post-review English span text for one human listening decision."""
+    action = decision.action
+    if action == "adopt_official":
+        resolved_text = item.official_text
+    elif action == "adopt_whisper":
+        resolved_text = item.whisper_text
+    elif action == "adopt_parakeet":
+        resolved_text = item.parakeet_text or ""
+    elif action == "custom_text":
+        resolved_text = decision.custom_text or ""
+    elif action in {"delete_asr", "confirm_drop"}:
+        resolved_text = ""
+    else:
+        resolved_text = item.recommended_text
+
+    is_override = (
+        action != item.recommended_action
+        or (
+            action == "custom_text"
+            and (decision.custom_text or "").strip() != (item.recommended_text or "").strip()
+        )
+    )
+    return {
+        "action": action,
+        "text": resolved_text,
+        "is_override": is_override,
+        "note": decision.note,
+        "updated_at": decision.updated_at,
+    }
+
+
 def build_pre_chunking_session_view(
     *,
     packet: FusionReviewPacketDTO,
@@ -384,12 +424,21 @@ def build_pre_chunking_session_view(
     decisions_dto: FusionReviewDecisionsDTO,
     media_info: Mapping[str, Any],
     can_apply_and_rerun: bool = False,
+    has_qc_report: bool = False,
 ) -> dict[str, Any]:
     """Build standalone pre_chunking WebUI session requiring ONLY fusion_review_packet.json + audio.wav."""
+    decision_obj_map = {item.item_id: item for item in decisions_dto.decisions}
     decision_map = {item.item_id: item.to_dict() for item in decisions_dto.decisions}
     cards = []
     markers = []
+    trigger_counts: dict[str, int] = {}
+    action_counts: dict[str, int] = {}
     for item in packet.items:
+        dec_obj = decision_obj_map.get(item.item_id)
+        for code in item.trigger_codes:
+            trigger_counts[code] = trigger_counts.get(code, 0) + 1
+        if dec_obj is not None:
+            action_counts[dec_obj.action] = action_counts.get(dec_obj.action, 0) + 1
         cards.append({
             "card_id": item.item_id,
             "item_id": item.item_id,
@@ -399,9 +448,12 @@ def build_pre_chunking_session_view(
             "risk_score": 95.0 if item.severity == "s0" else 60.0,
             "title": f"{'/'.join(item.trigger_codes)} · 切块前核听",
             "push_reasons": [item.reason] if item.reason else list(item.trigger_codes),
+            "reason": item.reason,
             "rule_ids": list(item.trigger_codes),
             "start_ms": item.start_ms,
             "end_ms": item.end_ms,
+            "duration_ms": item.end_ms - item.start_ms,
+            "actual_listening_required": item.actual_listening_required,
             "cue_ids": [],
             "asr_word_ids": list(item.asr_word_ids),
             "official_token_ids": list(item.official_token_ids),
@@ -415,6 +467,7 @@ def build_pre_chunking_session_view(
             "arbiter_status": item.arbiter_status,
             "context_before_text": item.context_before,
             "context_after_text": item.context_after,
+            "resolved_result": _resolve_fusion_result(item, dec_obj) if dec_obj is not None else None,
             "target_cues": [],
             "context_before": [],
             "context_after": [],
@@ -440,6 +493,7 @@ def build_pre_chunking_session_view(
             "label": "/".join(item.trigger_codes),
         })
 
+    required_count = sum(1 for item in packet.items if item.actual_listening_required)
     pending_count = sum(
         1 for item in packet.items if item.actual_listening_required and item.item_id not in decision_map
     )
@@ -449,18 +503,31 @@ def build_pre_chunking_session_view(
         if gate_passed and (decisions_dto.signoff is not None and decisions_dto.signoff.decision == "approved" or not packet.items)
         else ("REVIEW_NEEDED" if gate_passed else "BLOCKED")
     )
+    enriched_media = dict(media_info)
+    if enriched_media.get("has_audio"):
+        enriched_media["audio_slice_url_template"] = "/api/media/audio_slice?start_ms={start_ms}&end_ms={end_ms}"
     return {
         "schema_version": "webui.pre-chunking-session.v1",
         "mode": "pre_chunking",
         "supported_modes": [
             {"id": "pre_chunking", "label": "切块前核听 (ADR-0044)", "active": True},
-            {"id": "final_qc", "label": "终审模式 (ADR-0041)", "active": True},
+            {"id": "final_qc", "label": "终审模式 (ADR-0041)", "active": has_qc_report},
         ],
+        "has_qc_report": has_qc_report,
         "asset_id": packet.asset_id,
         "packet_sha256": packet_sha256,
+        "packet_summary": dict(packet.summary),
         "fusion_mode": packet.mode,
         "arbiter_enabled": packet.arbiter_enabled,
         "duration_ms": packet.audio_duration_ms,
+        "stats": {
+            "total_count": len(packet.items),
+            "required_count": required_count,
+            "decided_count": len(decision_map),
+            "pending_count": pending_count,
+            "trigger_counts": trigger_counts,
+            "action_counts": action_counts,
+        },
         "gate": {
             "gate_status": gate_status,
             "hard_redline_passed": gate_passed,
@@ -487,7 +554,7 @@ def build_pre_chunking_session_view(
         "decisions": decision_map,
         "decisions_document": decisions_dto.to_dict(),
         "signoff": decisions_dto.signoff.to_dict() if decisions_dto.signoff else None,
-        "media": dict(media_info),
+        "media": enriched_media,
         "capabilities": {
             "can_apply_and_rerun": can_apply_and_rerun,
             "can_continue_render": False,
