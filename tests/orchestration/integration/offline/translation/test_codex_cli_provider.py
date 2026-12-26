@@ -230,11 +230,11 @@ def test_exact_isolated_invocation_schema_envelope_environment_and_success(
         "read-only",
         "--skip-git-repo-check",
         "--model",
-        "gpt-5.6-sol",
+        "gpt-6.3-astra",
         "--config",
         'forced_login_method="chatgpt"',
         "--config",
-        'model_reasoning_effort="high"',
+        'model_reasoning_effort="medium"',
         "--output-schema",
         str(schema_path),
         "--output-last-message",
@@ -502,9 +502,9 @@ def test_codex_identity_isolates_cache_and_formal_artifacts_from_openai(tmp_path
     openai = FakeProvider()
     openai.identity = ProviderIdentity(
         provider="openai-responses",
-        model="gpt-5.6-sol",
+        model="gpt-6.3-astra",
         generation_parameters={
-            "reasoning_effort": "high",
+            "reasoning_effort": "medium",
             "temperature": None,
             "max_output_tokens": 128000,
             "store": False,

@@ -110,13 +110,13 @@ def test_constructor_verifies_version_and_all_required_exec_capabilities(
     assert preflight.executable == RESOLVED_CODEX
     assert preflight.identity.to_dict() == {
         "provider": "codex-cli-chatgpt",
-        "model": "gpt-5.6-sol",
+        "model": "gpt-6.3-astra",
         "generation_parameters": {
             "adapter_protocol": "translation.codex-cli.v1",
             "auth_method": "chatgpt",
             "codex_cli_version": VERSION,
             "execution_mode": "exec",
-            "reasoning_effort": "high",
+            "reasoning_effort": "medium",
             "sandbox": "read-only",
             "session_persistence": "ephemeral",
             "structured_output": True,

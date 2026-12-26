@@ -21,7 +21,7 @@ from translation.domain import (
 
 
 _API_KEY_ENV = "OPENAI_API_KEY"
-_MODEL = "gpt-5.6-sol"
+_MODEL = "gpt-6.3-astra"
 _TRANSIENT_ERROR_CODES = frozenset(
     {
         "overloaded",
@@ -194,7 +194,7 @@ class OpenAIResponsesTranslationProvider:
         provider="openai-responses",
         model=_MODEL,
         generation_parameters={
-            "reasoning_effort": "high",
+            "reasoning_effort": "medium",
             "temperature": None,
             "max_output_tokens": 128_000,
             "store": False,
@@ -228,7 +228,7 @@ class OpenAIResponsesTranslationProvider:
         try:
             response = self._client.responses.create(
                 model=_MODEL,
-                reasoning={"effort": "high"},
+                reasoning={"effort": "medium"},
                 instructions=call.instructions,
                 input=call.request.canonical_json(),
                 text={

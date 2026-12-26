@@ -9,14 +9,14 @@ def _config(*, provider: str = "codex-cli-chatgpt") -> dict[str, object]:
             "provider": provider,
             "codex_cli": {
                 "executable": "codex",
-                "model": "gpt-5.6-sol",
-                "reasoning_effort": "high",
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": "medium",
                 "timeout_seconds": 1800,
             },
             "openai": {
                 "api_key_env": "OPENAI_API_KEY",
-                "model": "gpt-5.6-sol",
-                "reasoning_effort": "high",
+                "model": "gpt-6.3-astra",
+                "reasoning_effort": "medium",
                 "max_output_tokens": 128000,
                 "timeout_seconds": 1800,
             },

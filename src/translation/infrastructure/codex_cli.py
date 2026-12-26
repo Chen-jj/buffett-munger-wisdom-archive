@@ -28,7 +28,7 @@ ProcessRunner = Callable[..., ProcessResult]
 ExecutableResolver = Callable[[str], str | None]
 TemporaryDirectoryFactory = Callable[[], AbstractContextManager[str]]
 
-_MODEL = "gpt-5.6-sol"
+_MODEL = "gpt-6.3-astra"
 _PREFLIGHT_TIMEOUT_SECONDS = 30.0
 _TRANSLATION_TIMEOUT_SECONDS = 1800.0
 _CHATGPT_LOGIN_STATUS = "Logged in using ChatGPT"
@@ -299,7 +299,7 @@ class CodexCliChatGPTPreflight:
                 "auth_method": "chatgpt",
                 "codex_cli_version": version,
                 "execution_mode": "exec",
-                "reasoning_effort": "high",
+                "reasoning_effort": "medium",
                 "sandbox": "read-only",
                 "session_persistence": "ephemeral",
                 "structured_output": True,
@@ -447,7 +447,7 @@ class CodexCliChatGPTTranslationProvider:
             "--config",
             'forced_login_method="chatgpt"',
             "--config",
-            'model_reasoning_effort="high"',
+            'model_reasoning_effort="medium"',
             "--output-schema",
             str(schema_path),
             "--output-last-message",

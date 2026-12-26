@@ -300,7 +300,7 @@ def test_real_codex_cli_translation_publishes_and_reuses_two_sections(
     assert manifest.identity["glossary_path"] == glossary_path
     assert manifest.identity["glossary_sha256"] == glossary_sha256
     assert manifest.identity["provider"]["provider"] == "codex-cli-chatgpt"
-    assert manifest.identity["provider"]["model"] == "gpt-5.6-sol"
+    assert manifest.identity["provider"]["model"] == "gpt-6.3-astra"
     expected_generation_parameters = {
         "adapter_protocol": "translation.codex-cli.v1",
         "auth_method": "chatgpt",
@@ -308,14 +308,14 @@ def test_real_codex_cli_translation_publishes_and_reuses_two_sections(
             "codex_cli_version"
         ],
         "execution_mode": "exec",
-        "reasoning_effort": "high",
+        "reasoning_effort": "medium",
         "sandbox": "read-only",
         "session_persistence": "ephemeral",
         "structured_output": True,
     }
     assert provider.identity.to_dict() == {
         "provider": "codex-cli-chatgpt",
-        "model": "gpt-5.6-sol",
+        "model": "gpt-6.3-astra",
         "generation_parameters": expected_generation_parameters,
     }
     assert manifest.identity["provider"]["generation_parameters"] == (

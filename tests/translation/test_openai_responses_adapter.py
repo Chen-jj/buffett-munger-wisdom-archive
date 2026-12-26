@@ -78,8 +78,8 @@ def test_sends_exact_fixed_responses_payload_and_disables_sdk_retries(sdk):
         max_retries=0,
     )
     create.assert_called_once_with(
-        model="gpt-5.6-sol",
-        reasoning={"effort": "high"},
+        model="gpt-6.3-astra",
+        reasoning={"effort": "medium"},
         instructions="Translate without logging this full prompt.",
         input=_call().request.canonical_json(),
         text={
