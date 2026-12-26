@@ -35,7 +35,7 @@
 
 ## 待复核
 
-后续评估读速与普通句法等级的权衡、强停顿引发的连词退化，以及 s73 类型前缀。保留独立盲评和人工复核门槛。残余长静音可与 ADR-0041 的 R11 审片衔接。上游清洗见 [ADR-0044](0044-local-asr-fusion-arbiter-and-pre-chunking-gate.md)，待议的 `annotations` 消费见 [ADR-0045](../../decisions/0045-downstream-llm-fusion-dispute-notes.md)。
+后续评估读速与普通句法等级的权衡、强停顿引发的连词退化，以及 s73 类型前缀。保留独立盲评和人工复核门槛。残余长静音可与 [ADR-0041](0041-cursor-style-qc-and-local-review-webui.md) 的 R11 审片衔接。上游清洗见 [ADR-0044](0044-local-asr-fusion-arbiter-and-pre-chunking-gate.md)，待议的 `annotations` 消费见 [ADR-0045](../../decisions/0045-downstream-llm-fusion-dispute-notes.md)。
 
 ## TODO（原方案待讨论事项）
 

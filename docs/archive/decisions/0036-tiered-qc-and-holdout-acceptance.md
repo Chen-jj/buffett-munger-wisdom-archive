@@ -1,6 +1,6 @@
 # ADR-0036 发布前只读质检模块与编排预检门禁
 
-2026-12-12（Asia/Shanghai）。**已实施（离线验收通过，真片实测待另行授权）**，实施提交 `eeecad7`。命令行交接见 [ADR-0037](./0037-thin-cli-for-qc-and-render-handoff.md)。
+2026-12-12（Asia/Shanghai）。**已实施（离线验收通过，真片实测待另行授权；指标口径、确定性内容红线与交互审片台已由 [ADR-0041](./0041-cursor-style-qc-and-local-review-webui.md) 升级替代）**，实施提交 `eeecad7`。命令行交接见 [ADR-0037](./0037-thin-cli-for-qc-and-render-handoff.md)。
 
 ## 已确认决策与工件身份
 
