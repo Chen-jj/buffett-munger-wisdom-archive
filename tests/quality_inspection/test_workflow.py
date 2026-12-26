@@ -270,6 +270,24 @@ def test_grouped_qc_reports_pass_one_and_pass_two_without_duplicating_chinese(tm
 
     result = case.execute()
     report, _ = assert_published(case, result)
+    diagnostics = report["chunking_diagnostics"]
+    assert set(diagnostics) == {"C1", "C2", "C3"}
+    assert set(report["direct_metrics"]) == {"D1", "D2", "D3", "D4", "D5", "D6"}
+    assert set(report["kpis"]) == {
+        "cue_count", "display_group_count", "total_duration_ms", "fusion_divergence_rate", "zh_cps_p95",
+        "zh_flash_rate", "zh_multiline_rate", "pass1_intervention_rate", "pass2_rejection_rate",
+        "display_merge_coverage_pct", "zh_comfort_duration_ratio", "s1_lint_total",
+    }
+    assert diagnostics["C1"]["intra_sentence_cut_count"] == 1
+    assert diagnostics["C3"]["total_cue_count"] == 2
+    [chunking] = [stage for stage in report["health_funnel"] if stage["stage"] == "chunking"]
+    assert chunking["drilldown"] == diagnostics
+    assert all("drilldown" not in stage for stage in report["health_funnel"] if stage["stage"] != "chunking")
+    assert chunking["signals"].items() >= {
+        "c1_tear_rate_pct": 0.0, "c1_violating_cuts": 0,
+        "c2_pause_ge_200ms_rate_pct": 100.0, "c2_median_cut_pause_ms": 300.0,
+        "c3_gt_2000ms_cues": 0, "c3_gt_2500ms_cues": 0,
+    }.items()
     assert report["kpis"]["display_merge_coverage_pct"] == 100.0
     assert report["direct_metrics"]["D6"]["coverage_pct"] == 100.0
     pass_one, pass_two = report["postprocessing_diffs"]
@@ -462,6 +480,19 @@ def test_verify_and_reuse_reject_tampered_artifacts(case, filename):
         categories = {"artifact_conflict", "input_invalid"} if filename == "english.srt" else {"artifact_conflict"}
         assert error.value.category in categories
     assert case.calls == case.store.mutations == []
+
+
+def test_reuse_rejects_qc_identity_predating_chunk_diagnostics_and_mandatory_previews(case):
+    result = case.execute()
+    manifest = case.store.read_json(result.manifest_path)
+    manifest["identity"]["qc_version"] = "v3"
+    case.put("quality_inspection_manifest.json", manifest)
+    case.store.mutations.clear()
+
+    with pytest.raises(QualityInspectionWorkflowError) as error:
+        case.execute()
+    assert error.value.category == "artifact_conflict"
+    assert case.store.mutations == []
 
 
 def test_verify_rejects_report_that_disagrees_with_manifest_even_when_resigned(case):

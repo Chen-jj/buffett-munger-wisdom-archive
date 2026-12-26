@@ -266,6 +266,8 @@ def build_session_view(
         "gate": gate,
         "kpis": report.get("kpis") or {},
         "direct_metrics": report.get("direct_metrics") or {},
+        "chunking_diagnostics": report.get("chunking_diagnostics") or {},
+        "clips": report.get("clips") or [],
         "outcome_metrics": report.get("outcome_metrics") or {},
         "review_metrics": metrics_snapshot,
         "s1_lint": report.get("s1_lint") or {"total": 0, "hit_count": 0, "counts": {}, "hits": []},

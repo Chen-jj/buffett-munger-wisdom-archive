@@ -3,77 +3,168 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Broadcast QC Review Workbench · ADR-0041</title>
+  <title>广电审片台 · Broadcast QC Desk</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 1. 10-Second Decision Summary Bar -->
-    <header class="decision-bar" id="decision-bar">
-      <div class="decision-left">
+    <!-- 1. Top Command Bar: Pure Status + Primary Jump + Workflow Actions (NO duplicated metrics) -->
+    <header class="command-bar" id="decision-bar">
+      <div class="cmd-left">
         <div class="brand-mark">
           <span class="brand-dot"></span>
           <span class="brand-title">QC DESK</span>
-          <span id="asset-id-badge" class="mono-chip">loading...</span>
+          <span id="asset-id-badge" class="mono-chip">加载中…</span>
         </div>
-        <span id="gate-badge" class="gate-pill gate-BLOCKED">BLOCKED</span>
-        <button id="jump-s0-btn" class="s0-anchor-btn" type="button" title="直达第一处未处置 S0 红线">
-          S0 阻断 <strong id="unresolved-s0-count">0</strong>
+        <span id="gate-badge" class="gate-pill gate-BLOCKED" data-tip="gate">阻断发布</span>
+        <button id="jump-s0-btn" class="s0-anchor-btn" type="button" data-tip="s0_anchor">
+          待处理致命红线 <strong id="unresolved-s0-count">0</strong> 处 →
         </button>
         <div class="mode-switch" id="mode-switch" role="tablist" aria-label="审片模式">
-          <button type="button" class="mode-btn active" data-mode="final_qc">终审模式</button>
-          <button type="button" class="mode-btn" data-mode="pre_chunking">切块前核听 (ADR-0044)</button>
+          <button type="button" class="mode-btn active" data-mode="final_qc" data-tip="mode_final">终审模式</button>
+          <button type="button" class="mode-btn" data-mode="pre_chunking" data-tip="mode_pre">切块前核听</button>
         </div>
       </div>
 
-      <div class="decision-metrics" id="live-outcome-metrics">
-        <div class="metric-pill" title="O1 无偏中文留存率（仅 Cat-B）">
-          <span class="metric-k">O1 Keep / 1-HTER</span>
-          <span class="metric-v mono" id="metric-o1">— / —</span>
-        </div>
-        <div class="metric-pill" title="O2 Cat-B 加权重大缺陷密度 & 全片确认 S0 总数">
-          <span class="metric-k">O2 缺陷密度 / S0底数</span>
-          <span class="metric-v mono" id="metric-o2">— / 0</span>
-        </div>
-        <div class="metric-pill" title="O3 全片中文阅读舒适时长占比（物理可读性，不代表语义分）">
-          <span class="metric-k">O3 阅读舒适时长</span>
-          <span class="metric-v mono" id="metric-o3">—</span>
-        </div>
-        <div class="metric-pill" title="M1 风险队列命中率（QC 自评，仅 Cat-A）">
-          <span class="metric-k">M1 Cat-A 命中率</span>
-          <span class="metric-v mono" id="metric-m1">—</span>
-        </div>
-      </div>
-
-      <div class="decision-actions">
-        <button id="toggle-deck-btn" class="btn btn-ghost" type="button" aria-expanded="true">指标与漏斗</button>
-        <button id="baseline-btn" class="btn btn-ghost" type="button">基线对比</button>
-        <button id="apply-rerun-btn" class="btn btn-secondary" type="button">应用修订并重检</button>
-        <button id="signoff-btn" class="btn btn-primary" type="button">签字放行</button>
-        <button id="continue-render-btn" class="btn btn-emerald" type="button" disabled>继续烧录</button>
+      <div class="cmd-right">
+        <span id="save-status" class="save-status mono">就绪 · 自动落盘</span>
+        <button id="toggle-deck-btn" class="btn btn-ghost" type="button" aria-expanded="true">收起质量总览</button>
+        <button id="baseline-btn" class="btn btn-ghost" type="button" data-tip="baseline">基线对比</button>
+        <button id="apply-rerun-btn" class="btn btn-secondary" type="button" data-tip="apply_rerun">应用修订并重检</button>
+        <button id="signoff-btn" class="btn btn-primary" type="button" data-tip="signoff">签字放行</button>
+        <button id="continue-render-btn" class="btn btn-emerald" type="button" disabled data-tip="continue_render">继续烧录</button>
       </div>
     </header>
 
-    <!-- Redline Strip + Save Toast -->
-    <div class="redline-strip" id="redline-strip">
-      <div class="redline-pills" id="redline-pills"></div>
-      <div class="strip-right">
-        <span id="save-status" class="save-status mono">就绪 · review_decisions.json</span>
-      </div>
-    </div>
+    <!-- 2. Unified Single-Zone Quality Overview (Hero Viewer-Facing KPIs + Stage-Integrated Diagnostics) -->
+    <section class="overview-deck" id="overview-deck">
+      <!-- Priority 1: Core Release-Decision Cards (What humans care about FIRST — appears ONCE, zero duplication) -->
+      <div class="hero-grid">
+        <div class="hero-card hero-blockers" data-tip="hero_s0">
+          <div class="hero-head">
+            <span class="hero-label">必须清零的致命红线</span>
+            <span class="hero-sub" id="hero-lint-badge">标点/格式瑕疵 0 处</span>
+          </div>
+          <div class="hero-value-row">
+            <span class="hero-num" id="hero-s0-num">0</span>
+            <span class="hero-unit">处未处理</span>
+          </div>
+          <div class="redline-pills" id="redline-pills"></div>
+        </div>
 
-    <!-- 2. Full-Timeline Risk Scrubber -->
+        <div class="hero-card" data-tip="hero_quality">
+          <div class="hero-head">
+            <span class="hero-label">成片翻译质量（随机连播抽检）</span>
+            <span class="hero-tag">仅统计无偏抽检</span>
+          </div>
+          <div class="hero-split">
+            <div>
+              <div class="hero-num mono" id="metric-o1">— / —</div>
+              <div class="hero-caption">未改字留存率 / 字符保真度</div>
+            </div>
+            <div class="hero-divider"></div>
+            <div>
+              <div class="hero-num mono" id="metric-o2">—</div>
+              <div class="hero-caption">每百屏重大缺陷（排除口味微调）</div>
+            </div>
+          </div>
+          <div class="hero-foot">
+            <span>悬停查看通俗举例 · 审阅「随机连播」实时刷新</span>
+          </div>
+        </div>
+
+        <div class="hero-card" data-tip="hero_comfort">
+          <div class="hero-head">
+            <span class="hero-label">全片阅读舒适度</span>
+            <span class="hero-tag">仅物理可读 · 非语义分</span>
+          </div>
+          <div class="hero-value-row">
+            <span class="hero-num mono" id="metric-o3">—</span>
+            <span class="hero-unit">播放时长舒适</span>
+          </div>
+          <div class="gauge-track">
+            <div class="gauge-ref" style="left:92%;width:8%"></div>
+            <div class="gauge-fill" id="o3-bar" style="width:0%"></div>
+          </div>
+          <div class="hero-foot">
+            <span>单行 · 不闪屏 · 语速≤8.5字/s</span>
+            <span class="mono nowrap" id="metric-m1-wrap" data-tip="sys_m1">推送命中 <strong id="metric-m1">—</strong></span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Priority 2: Four-Stage Pipeline Diagnostics (Funnel + 6 Direct Metrics UNIFIED — zero split panels!) -->
+      <div class="stages-header">
+        <span class="section-eyebrow">各生产环节诊断（悬停任意指标查看通俗举例 · 灰带为参考区间，仅较历史异常偏离时亮橙提示）</span>
+      </div>
+      <div class="stages-grid" id="health-funnel"></div>
+      <section id="chunking-drilldown-drawer" class="chunking-drawer hidden" aria-labelledby="chunking-heading">
+        <div class="drilldown-content">
+          <div class="panel-head">
+            <h2 id="chunking-heading">语义切块与时序 · 切块质量下钻</h2>
+            <button id="close-chunking-drilldown-btn" class="btn btn-ghost btn-xs" type="button">收起</button>
+          </div>
+          <div class="drilldown-grid">
+            <section class="stage-card">
+              <h3 data-tip="diag_C1">C1 八大禁拆违规明细</h3>
+              <div class="diag-row">
+                <strong id="tear-rate"></strong>
+                <span class="muted-text" id="tear-summary"></span>
+              </div>
+              <div id="split-breakdown"></div>
+              <div class="section-eyebrow">代表样例 · 点击定位到前 0.3 秒</div>
+              <div id="split-samples"></div>
+            </section>
+            <section class="stage-card">
+              <h3 data-tip="diag_C2">C2 声学停顿贴合度</h3>
+              <div id="pause-gauges"></div>
+              <div class="diag-row">句内切口停顿中位数 <strong class="mono" id="median-pause"></strong></div>
+              <div class="diag-row">总句内切口数 <strong class="mono" id="cut-count"></strong></div>
+            </section>
+            <section class="stage-card">
+              <h3 data-tip="diag_C3">C3 残余句内异常长静音分布</h3>
+              <div class="pause-stats">
+                <div>&gt;2.0s 残余屏数<strong id="pause-over-2"></strong></div>
+                <div>&gt;2.5s 残余屏数<strong id="pause-over-2-5"></strong></div>
+                <div>最长残余静音<strong id="longest-pause"></strong></div>
+              </div>
+              <button type="button" class="pause-tier mandatory" id="review-r11">
+                <span class="diag-row">R11 必审全量截取 <strong id="mandatory-count"></strong></span>
+                <span>≥3.5s 或句首单起手词后 ≥2.5s · 进入必修红线 →</span>
+              </button>
+              <button type="button" class="pause-tier priority" id="review-high-risk">
+                <span class="diag-row">高危重点择优 <strong id="priority-count"></strong></span>
+                <span>句中 2.5s–3.5s · 进入高危重点 →</span>
+              </button>
+              <div class="pause-tier">
+                <span class="diag-row">仅统计趋势 <strong id="trend-count"></strong></span>
+                <span>2.0s–2.5s，不占人审名额</span>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+    </section>
+
+    <!-- Baseline / Config Diff Drawer (Hidden by default) -->
+    <section class="baseline-drawer hidden" id="baseline-drawer">
+      <div class="panel-head">
+        <h2>历史基线变化与配置版本对照</h2>
+        <button id="close-baseline-btn" class="btn btn-ghost btn-xs" type="button">关闭</button>
+      </div>
+      <div id="baseline-content" class="baseline-content"></div>
+    </section>
+
+    <!-- 3. Full-Timeline Risk Scrubber (Clean 3-color semantic coding) -->
     <section class="timeline-section" aria-label="全片时间轴风险热力带">
       <div class="timeline-head">
-        <span class="section-eyebrow">TIMELINE RISK SCRUBBER · 全片风险热力带</span>
+        <span class="section-eyebrow">全片时间轴分布</span>
         <div class="timeline-legend">
-          <span class="legend-item"><i class="dot dot-s0"></i>S0 红线</span>
-          <span class="legend-item"><i class="dot dot-s1"></i>S1 Lint</span>
-          <span class="legend-item"><i class="dot dot-fusion"></i>融合分歧</span>
-          <span class="legend-item"><i class="dot dot-pause"></i>句内停顿</span>
-          <span class="legend-item"><i class="dot dot-catb"></i>Cat-B 盲抽</span>
+          <span class="legend-item" data-tip="legend_s0"><i class="dot dot-s0"></i>致命红线（必处理）</span>
+          <span class="legend-item" data-tip="legend_s1"><i class="dot dot-s1"></i>高危重点 / 格式瑕疵</span>
+          <span class="legend-item" data-tip="legend_random"><i class="dot dot-random"></i>随机连播抽检段</span>
         </div>
-        <span id="timeline-hover-info" class="mono muted-text">点击时间轴任意位置跳转播放</span>
+        <span id="timeline-hover-info" class="mono muted-text">点击时间轴任意色块跳转播放</span>
       </div>
       <div class="timeline-track" id="timeline-track" role="slider" tabindex="0" aria-label="全片时间轴" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
         <div class="timeline-progress" id="timeline-progress"></div>
@@ -82,38 +173,8 @@
       </div>
     </section>
 
-    <!-- 3. Collapsible Dashboard Deck: Bullet Gauges (D1-D6 & O3) + 4-Stage Health Funnel -->
-    <section class="overview-deck" id="overview-deck">
-      <div class="deck-grid">
-        <div class="deck-panel">
-          <div class="panel-head">
-            <h2>直接指标舒适区刻度条（Bullet Gauges · D1–D6 &amp; O3）</h2>
-            <span class="muted-text">绿色区间为参考舒适带；仅偏离历史基线时黄标提示，不阻断</span>
-          </div>
-          <div class="bullet-grid" id="bullet-gauges"></div>
-        </div>
-
-        <div class="deck-panel">
-          <div class="panel-head">
-            <h2>四阶段健康漏斗</h2>
-            <span class="muted-text">融合 → 切块 → 翻译/合屏 → 渲染</span>
-          </div>
-          <div class="funnel-grid" id="health-funnel"></div>
-        </div>
-      </div>
-    </section>
-
-    <!-- Baseline / Config Diff Drawer (Hidden by default) -->
-    <section class="baseline-drawer hidden" id="baseline-drawer">
-      <div class="panel-head">
-        <h2>历史基线变化与配置指纹 Diff</h2>
-        <button id="close-baseline-btn" class="btn btn-ghost btn-xs" type="button">关闭</button>
-      </div>
-      <div id="baseline-content" class="baseline-content"></div>
-    </section>
-
-    <!-- 4. Broadcast Editing Workspace: Left (Player + Queue) | Right (Evidence Card) -->
-    <main class="workspace-grid">
+    <!-- 4. Broadcast Split Review Workspace -->
+    <main class="workspace-grid" id="workspace">
       <!-- Left Column: Media Player + Queue Navigator -->
       <aside class="left-column">
         <div class="player-card">
@@ -130,35 +191,43 @@
             </div>
             <div class="hud-top">
               <span id="timecode-hud" class="hud-chip mono">00:00:00.000 / 00:00:00.000</span>
-              <span id="step-hud" class="hud-chip mono">步长 ±2s · 精调 ±0.5s</span>
+              <span id="step-hud" class="hud-chip mono">方向键 ±2s · Shift ±0.5s</span>
             </div>
           </div>
 
           <div class="transport-bar">
             <div class="transport-group">
               <button id="btn-prev-cue" class="t-btn" type="button" title="上一句 ([)">[ 上句</button>
-              <button id="btn-step-back-fine" class="t-btn" type="button" title="精调回退 0.5s (Shift+←)">-0.5s</button>
+              <button id="btn-step-back-fine" class="t-btn" type="button" title="精细回退 0.5 秒 (Shift+←)">-0.5s</button>
               <button id="btn-step-back" class="t-btn" type="button" title="回退步长 (←)">← -2s</button>
               <button id="btn-play-pause" class="t-btn t-btn-primary" type="button" title="播放/暂停 (Space)">▶ 播放</button>
               <button id="btn-step-fwd" class="t-btn" type="button" title="前进步长 (→)">+2s →</button>
-              <button id="btn-step-fwd-fine" class="t-btn" type="button" title="精调前进 0.5s (Shift+→)">+0.5s</button>
+              <button id="btn-step-fwd-fine" class="t-btn" type="button" title="精细前进 0.5 秒 (Shift+→)">+0.5s</button>
               <button id="btn-next-cue" class="t-btn" type="button" title="下一句 (])">下句 ]</button>
             </div>
             <div class="transport-group transport-secondary">
-              <button id="btn-frame-back" class="t-btn t-btn-sm" type="button" title="暂停态逐帧后退 (,)">-1f</button>
-              <button id="btn-frame-fwd" class="t-btn t-btn-sm" type="button" title="暂停态逐帧前进 (.)">+1f</button>
-              <div class="segmented" id="step-selector" aria-label="方向键步长">
-                <button type="button" class="seg-btn" data-step="1">1s</button>
-                <button type="button" class="seg-btn active" data-step="2">2s</button>
-                <button type="button" class="seg-btn" data-step="3">3s</button>
+              <div class="transport-left-mini">
+                <button id="btn-frame-back" class="t-btn t-btn-sm" type="button" title="暂停态逐帧后退 (,)">-1帧</button>
+                <button id="btn-frame-fwd" class="t-btn t-btn-sm" type="button" title="暂停态逐帧前进 (.)">+1帧</button>
+                <div class="segmented" id="step-selector" aria-label="方向键步长">
+                  <button type="button" class="seg-btn" data-step="1">1s</button>
+                  <button type="button" class="seg-btn active" data-step="2">2s</button>
+                  <button type="button" class="seg-btn" data-step="3">3s</button>
+                </div>
               </div>
-              <select id="playback-rate" class="mini-select" aria-label="倍速">
-                <option value="0.75">0.75x</option>
-                <option value="1" selected>1.0x</option>
-                <option value="1.25">1.25x</option>
-                <option value="1.5">1.5x</option>
-              </select>
-              <select id="media-source-select" class="mini-select" aria-label="媒体源"></select>
+              <div class="transport-right-mini">
+                <label class="overlay-toggle" title="播放已烧录成片时自动关闭网页悬浮字幕以防重影">
+                  <input type="checkbox" id="toggle-overlay-sub" checked>
+                  <span>悬浮字幕</span>
+                </label>
+                <select id="playback-rate" class="mini-select" aria-label="倍速">
+                  <option value="0.75">0.75x</option>
+                  <option value="1" selected>1.0x</option>
+                  <option value="1.25">1.25x</option>
+                  <option value="1.5">1.5x</option>
+                </select>
+                <select id="media-source-select" class="mini-select" aria-label="媒体源"></select>
+              </div>
             </div>
           </div>
 
@@ -168,31 +237,31 @@
             <span><kbd>Shift+←/→</kbd> ±0.5s</span>
             <span><kbd>[</kbd><kbd>]</kbd> 上/下句(-0.3s)</span>
             <span><kbd>,</kbd><kbd>.</kbd> 逐帧</span>
-            <span><kbd>1</kbd>通过 <kbd>2</kbd>S0 <kbd>3</kbd>S1 <kbd>4</kbd>S2 <kbd>W</kbd>豁免</span>
+            <span><kbd>1</kbd>通过 <kbd>2</kbd>致命 <kbd>3</kbd>中度 <kbd>4</kbd>轻微 <kbd>W</kbd>豁免</span>
           </div>
         </div>
 
-        <!-- Queue List Card -->
+        <!-- Queue Panel (Plain Chinese names only) -->
         <div class="queue-panel">
           <div class="queue-tabs" id="queue-tabs" role="tablist">
-            <button type="button" class="q-tab active" data-queue="must_review">
-              必审阻断 <span class="q-count" id="count-must">0</span>
+            <button type="button" class="q-tab active" data-queue="must_review" data-tip="queue_must">
+              必修红线 <span class="q-count" id="count-must">0</span>
             </button>
-            <button type="button" class="q-tab" data-queue="cat_a">
-              高危 Cat-A <span class="q-count" id="count-cata">0</span>
+            <button type="button" class="q-tab" data-queue="cat_a" data-tip="queue_high">
+              高危重点 <span class="q-count" id="count-cata">0</span>
             </button>
-            <button type="button" class="q-tab" data-queue="cat_b">
-              无偏 Cat-B <span class="q-count" id="count-catb">0</span>
+            <button type="button" class="q-tab" data-queue="cat_b" data-tip="queue_random">
+              随机连播 <span class="q-count" id="count-catb">0</span>
             </button>
           </div>
           <div class="queue-filters" id="queue-filters">
             <button type="button" class="filter-chip active" data-filter="all">全部</button>
-            <button type="button" class="filter-chip" data-filter="unreviewed">未处置</button>
-            <button type="button" class="filter-chip" data-filter="R8">R8</button>
-            <button type="button" class="filter-chip" data-filter="R9">R9</button>
-            <button type="button" class="filter-chip" data-filter="R10">R10</button>
-            <button type="button" class="filter-chip" data-filter="R11">R11</button>
-            <button type="button" class="filter-chip" data-filter="R12">R12</button>
+            <button type="button" class="filter-chip" data-filter="unreviewed">未处理</button>
+            <button type="button" class="filter-chip" data-filter="R8" data-tip="rule_R8">未译英文</button>
+            <button type="button" class="filter-chip" data-filter="R9" data-tip="rule_R9">脏符号</button>
+            <button type="button" class="filter-chip" data-filter="R10" data-tip="rule_R10">大段丢词</button>
+            <button type="button" class="filter-chip" data-filter="R11" data-tip="rule_R11">句内长静音</button>
+            <button type="button" class="filter-chip" data-filter="R12" data-tip="rule_R12">数字失配</button>
           </div>
           <div class="queue-list" id="queue-list"></div>
         </div>
@@ -202,7 +271,6 @@
       <section class="right-column" id="evidence-panel">
         <div id="empty-card-state" class="empty-state">请选择左侧审片卡片开始核查</div>
         <div id="active-card-view" class="card-detail hidden">
-          <!-- Card Header -->
           <div class="card-header">
             <div class="card-header-top">
               <div class="card-badges" id="card-badges"></div>
@@ -216,31 +284,31 @@
             <div class="push-reasons" id="card-push-reasons"></div>
           </div>
 
-          <!-- R11 Pause Disposition Panel (shown when card has pause_detail) -->
+          <!-- R11 Pause Disposition Panel -->
           <div id="r11-panel" class="r11-panel hidden">
             <div class="r11-head">
-              <strong>R11 句内长静音结构化处置</strong>
+              <strong>句内长静音处置（防止字幕提前数秒弹出剧透）</strong>
               <span id="r11-summary-text" class="mono"></span>
             </div>
             <div class="r11-visual" id="r11-visual"></div>
             <div class="r11-actions">
-              <button type="button" class="btn btn-r11" data-r11-action="trim_start">Trim Start · 裁去首词</button>
-              <button type="button" class="btn btn-r11" data-r11-action="split_at_pause">Split at Pause · 静音处拆屏</button>
-              <button type="button" class="btn btn-r11" data-r11-action="omit">Omit · 省略该屏</button>
-              <button type="button" class="btn btn-r11" data-r11-action="waive">Waive · 豁免放行</button>
+              <button type="button" class="btn btn-r11" data-r11-action="trim_start" data-tip="r11_trim">裁去首词（对齐静音后）</button>
+              <button type="button" class="btn btn-r11" data-r11-action="split_at_pause" data-tip="r11_split">静音处拆成两屏</button>
+              <button type="button" class="btn btn-r11" data-r11-action="omit" data-tip="r11_omit">省略该屏</button>
+              <button type="button" class="btn btn-r11" data-r11-action="waive" data-tip="r11_waive">观感正常 · 豁免</button>
             </div>
             <div id="r11-split-inputs" class="r11-split-inputs hidden">
-              <input id="r11-split-left" type="text" placeholder="拆屏前半句中文（留空自动按标点/中点切分）">
+              <input id="r11-split-left" type="text" placeholder="拆屏前半句中文（留空自动按标点切分）">
               <input id="r11-split-right" type="text" placeholder="拆屏后半句中文（留空自动切分）">
-              <button id="r11-split-confirm" type="button" class="btn btn-primary btn-xs">确认拆屏处置</button>
+              <button id="r11-split-confirm" type="button" class="btn btn-primary btn-xs">确认拆屏</button>
             </div>
           </div>
 
-          <!-- Interactive Dialogue Context Flow + Inline Editor -->
+          <!-- Interactive Dialogue Context Flow -->
           <div class="context-section">
             <div class="section-row">
               <h3>上下文对话流（前 2 句 · 目标句 · 后 2 句）</h3>
-              <span class="muted-text">点击任意字幕句自动提前 0.3s 定位播放；可直接在目标句改字并实时落盘</span>
+              <span class="muted-text">点击任意字幕句提前 0.3s 定位播放；可直接在目标句改字并自动落盘</span>
             </div>
             <div id="context-flow" class="context-flow"></div>
           </div>
@@ -248,9 +316,9 @@
           <!-- Upstream Structured Evidence -->
           <div class="upstream-section">
             <div class="evidence-tabs" id="evidence-tabs">
-              <button type="button" class="e-tab active" data-ev="fusion">官网稿 vs ASR &amp; 声学分</button>
-              <button type="button" class="e-tab" data-ev="pass1">Pass 1 改写 Diff &amp; Judge</button>
-              <button type="button" class="e-tab" data-ev="pass2">Pass 2 合屏与拒合原因</button>
+              <button type="button" class="e-tab active" data-ev="fusion">官网稿 vs 语音识别</button>
+              <button type="button" class="e-tab" data-ev="pass1">自动精修前后对比</button>
+              <button type="button" class="e-tab" data-ev="pass2">双屏合单屏记录</button>
             </div>
             <div id="evidence-body" class="evidence-body"></div>
           </div>
@@ -258,11 +326,11 @@
           <!-- Quick Tagging & Note Footer -->
           <div class="decision-footer">
             <div class="tag-buttons" id="tag-buttons">
-              <button type="button" class="tag-btn tag-pass" data-status="pass"><kbd>1</kbd> 通过 Pass</button>
-              <button type="button" class="tag-btn tag-s0" data-status="s0"><kbd>2</kbd> 标 S0</button>
-              <button type="button" class="tag-btn tag-s1" data-status="s1"><kbd>3</kbd> 标 S1</button>
-              <button type="button" class="tag-btn tag-s2" data-status="s2"><kbd>4</kbd> 标 S2</button>
-              <button type="button" class="tag-btn tag-waive" data-status="waive"><kbd>W</kbd> 豁免 Waive</button>
+              <button type="button" class="tag-btn tag-pass" data-status="pass" data-tip="tag_pass"><kbd>1</kbd> 通过</button>
+              <button type="button" class="tag-btn tag-s0" data-status="s0" data-tip="tag_s0"><kbd>2</kbd> 致命错误 (S0)</button>
+              <button type="button" class="tag-btn tag-s1" data-status="s1" data-tip="tag_s1"><kbd>3</kbd> 中度缺陷 (S1)</button>
+              <button type="button" class="tag-btn tag-s2" data-status="s2" data-tip="tag_s2"><kbd>4</kbd> 轻微瑕疵 (S2)</button>
+              <button type="button" class="tag-btn tag-waive" data-status="waive" data-tip="tag_waive"><kbd>W</kbd> 豁免放行</button>
             </div>
             <div class="note-row">
               <input id="decision-note" type="text" placeholder="审片备注（可选，回车或点击保存）">
@@ -272,6 +340,14 @@
         </div>
       </section>
     </main>
+  </div>
+
+  <!-- Rich Hover Tooltip Popover -->
+  <div id="rich-tooltip" class="rich-tooltip hidden" role="tooltip">
+    <div class="tip-title" id="tip-title"></div>
+    <div class="tip-desc" id="tip-desc"></div>
+    <div class="tip-example" id="tip-example"></div>
+    <div class="tip-action" id="tip-action"></div>
   </div>
 
   <!-- Toast Notification -->

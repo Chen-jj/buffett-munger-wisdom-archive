@@ -5,6 +5,7 @@ from dataclasses import replace
 import pytest
 
 from quality_inspection.domain.models import CueRecord, InternalPauseSignal, PreflightCueMetric
+from quality_inspection.domain.redlines import evaluate_r11_severe_internal_pause
 from quality_inspection.domain.sampling import build_review_queue, select_preview_clips
 
 
@@ -103,8 +104,16 @@ def test_cat_a_ranks_by_risk_score_not_chronology_and_caps_at_15():
     assert len(cat_a) == 15
     # Highest-risk cue c25 must rank FIRST despite being chronologically last!
     assert cat_a[0]["cue_ids"] == ["c25"]
+    assert "s1_internal_pause" in cat_a[0]["trigger_codes"]
+    assert cat_a[0]["pause_detail"] == s1_pauses[0].to_dict()
     scores = [card["risk_score"] for card in cat_a]
     assert scores == sorted(scores, reverse=True)
+    clips = select_preview_clips(
+        asset_id="cnbc:2020:ranked", duration_ms=2_000_000, cues=cues, alignment_sentences=(),
+        cue_metrics=metrics, style_hits=[], number_mismatch_hits=[], postprocessing_windows=[], review_queue=queue,
+    )
+    assert clips[0].dimension == "s1_internal_pause"
+    assert sum(clip.end_ms - clip.start_ms for clip in clips) <= 240_000
 
 
 def test_cat_b_unbiased_sampling_draws_4_segments_on_long_video_and_avoids_head_tail():
@@ -149,3 +158,63 @@ def test_cat_b_snaps_outside_display_groups_and_respects_preview_budget():
         assert not group_start < clip.start_ms < group_end
         assert not group_start < clip.end_ms < group_end
     assert sum(clip.end_ms - clip.start_ms for clip in clips) <= 240_000
+
+
+def _pause_queue_and_clips(cues, gap_ms, duration_ms, other_findings=()):
+    words = []
+    for cue in cues:
+        words.extend([
+            {"id": cue.word_ids[0], "start_ms": cue.start_ms, "end_ms": cue.start_ms + 100, "text": "We"},
+            {"id": cue.word_ids[1], "start_ms": cue.start_ms + 100 + gap_ms, "end_ms": cue.final_end_ms,
+             "text": "agree."},
+        ])
+    findings, signals = evaluate_r11_severe_internal_pause({"words": words}, cues)
+    inputs = dict(asset_id="archive:pauses", duration_ms=duration_ms, cues=cues, alignment_sentences=(), cue_metrics=())
+    queue = build_review_queue(
+        **inputs, findings=[*other_findings, *(f.to_dict() for f in findings)],
+        s1_lint_findings=[], s1_pause_signals=signals,
+    )
+    clips = select_preview_clips(
+        **inputs, style_hits=[], number_mismatch_hits=[], postprocessing_windows=[], review_queue=queue,
+    )
+    return findings, signals, queue, clips
+
+
+def test_every_r11_card_gets_a_clip_outside_the_normal_budget_including_mixed_rules():
+    cues = tuple(
+        replace(_cue(i, i * 20_000, 5_000), word_ids=(f"w{i}a", f"w{i}b")) for i in range(1, 102)
+    )
+    other = [{"rule_id": "R8", "cue_id": "c1", "code": "zh_untranslated_ascii"}]
+    _, _, queue, clips = _pause_queue_and_clips(cues, 4_000, 2_500_000, other)
+    must = queue["must_review"]
+    assert len(must) == len(cues)
+    assert all(card["severity"] == "s0" and card["pause_detail"]["gap_ms"] == 4_000 for card in must)
+    mandatory = [clip for clip in clips if clip.dimension == "R11"]
+    assert [clip.cue_ids for clip in mandatory] == [tuple(card["cue_ids"]) for card in must]
+    for clip, card in zip(mandatory, must, strict=True):
+        assert clip.start_ms <= card["start_ms"] < card["end_ms"] <= clip.end_ms
+    assert sum(clip.end_ms - clip.start_ms for clip in mandatory) > 240_000
+    assert any(clip.category == "B" for clip in clips)
+    assert sum(clip.end_ms - clip.start_ms for clip in clips if clip.dimension != "R11") <= 240_000
+    assert [clip.clip_id for clip in clips] == [f"clip_{i:02d}" for i in range(1, len(clips) + 1)]
+    assert len({clip.output_filename for clip in clips}) == len(clips)
+
+
+def test_short_media_keeps_full_preview_and_each_pause_within_a_shared_display_group():
+    cues = tuple(
+        replace(_cue(i, i * 4_000, 4_000), word_ids=(f"w{i}a", f"w{i}b"), chinese_display_group_id="dg1")
+        for i in (1, 2)
+    )
+    _, _, queue, clips = _pause_queue_and_clips(cues, 2_500, 60_000)
+    assert {card["pause_detail"]["cue_id"] for card in queue["must_review"]} == {"c1", "c2"}
+    assert clips[0].dimension == "full_preview"
+    assert [clip.dimension for clip in clips[1:]] == ["R11", "R11"]
+    assert all(clip.start_ms <= 4_000 and clip.end_ms >= 12_000 for clip in clips[1:])
+
+
+def test_2200ms_internal_pause_does_not_trigger_review_or_targeted_preview():
+    cue = replace(_cue(1, 1_000, 3_000), word_ids=("w1", "w2"))
+    findings, signals, queue, clips = _pause_queue_and_clips((cue,), 2_200, 700_000)
+    assert not findings and not signals
+    assert not queue["must_review"] and not queue["cat_a"]
+    assert clips and all(clip.category == "B" and not clip.cue_ids for clip in clips)

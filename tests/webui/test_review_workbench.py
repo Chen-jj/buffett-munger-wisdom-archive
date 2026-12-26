@@ -50,8 +50,43 @@ def _build_workspace(tmp_path):
         "s1_lint": {"total": 0, "hit_count": 0, "counts": {}, "hits": []},
         "kpis": {"cue_count": 4, "total_duration_ms": 60_000, "zh_comfort_duration_ratio": 96.5},
         "direct_metrics": {"D1": {"id": "D1", "key": "fusion_divergence_rate", "value": 4.04, "unit": "%", "comfort_band": [0, 6]}},
+        "chunking_diagnostics": {
+            "C1": {
+                "id": "C1", "intra_sentence_cut_count": 3, "violating_cut_count": 1,
+                "total_violations": 1, "tear_rate_pct": 33.33,
+                "breakdown": {
+                    "dangling_determiner": 0, "dangling_preposition": 0, "pronoun_subject_verb": 1,
+                    "infinitive_to_verb": 0, "phrasal_verb_particle": 0, "proper_name_split": 0,
+                    "reduplication_split": 0, "bare_conjunction_after": 0,
+                },
+                "samples": [
+                    {"category": "pronoun_subject_verb", "chunk_id": "chunk_2", "cue_id": "c2",
+                     "left_text": "And then we", "right_text": "continue", "gap_ms": 35, "start_ms": 5000},
+                ],
+            },
+            "C2": {
+                "id": "C2", "intra_sentence_cut_count": 3, "median_cut_pause_ms": 250.0,
+                "pause_ge_200ms_count": 2, "pause_ge_200ms_rate_pct": 66.67,
+                "pause_ge_400ms_count": 1, "pause_ge_400ms_rate_pct": 33.33,
+                "hard_cut_lt_50ms_count": 1, "hard_cut_lt_50ms_rate_pct": 33.33,
+            },
+            "C3": {
+                "id": "C3", "total_cue_count": 4, "gt_2000ms_cue_count": 3, "gt_2500ms_cue_count": 2,
+                "max_internal_pause_ms": 4500, "band_2000_2500_count": 1,
+                "r11_s0_cue_count": 1, "s1_mid_pause_cue_count": 1,
+            },
+        },
+        "clips": [
+            {"clip_id": "clip_01", "category": "A", "dimension": "R11", "cue_ids": ["c2"],
+             "start_ms": 5000, "end_ms": 11000, "duration_ms": 6000, "output_path": "clips/clip_01_risk_R11.mp4"},
+        ],
         "outcome_metrics": {"O3": {"id": "O3", "value": 96.5, "unit": "%"}},
-        "health_funnel": [{"stage": "fusion", "title": "1. 官网稿融合", "status": "PASS", "s0_blockers": 0}],
+        "health_funnel": [
+            {"stage": "fusion", "title": "1. 官网稿融合", "status": "PASS", "s0_blockers": 0},
+            {"stage": "chunking", "title": "2. 语义切块与时序", "status": "FAIL", "s0_blockers": 1},
+            {"stage": "translation_merge", "title": "3. 翻译与合屏", "status": "FAIL", "s0_blockers": 1},
+            {"stage": "rendering", "title": "4. 排版与渲染", "status": "PASS", "s0_blockers": 0},
+        ],
         "review_queue": {
             "must_review": [
                 {"card_id": "must_001", "queue": "must_review", "severity": "s0", "risk_score": 92.0,
@@ -145,9 +180,20 @@ def test_webui_http_routes_range_streaming_decisions_and_persistence(tmp_path):
 
     status, _, html = _dispatch(service, "GET", "/")
     assert status == 200 and b"QC DESK" in html and b"/static/app.js" in html and b"trim_start" in html
+    assert b'id="rich-tooltip"' in html and b"data-tip=" in html
+    assert b'id="chunking-drilldown-drawer" class="chunking-drawer hidden"' in html
+    assert html.index(b'id="health-funnel"') < html.index(b'id="chunking-drilldown-drawer"') < html.index(b'id="workspace"')
+    assert b'data-mode="pre_chunking"' in html and b'data-tip="mode_pre"' in html
+    for label in ("切块前核听", "必修红线", "高危重点", "随机连播"):
+        assert label.encode("utf-8") in html
+    assert b"Cat-A" not in html and b"Cat-B" not in html
 
     status, _, js = _dispatch(service, "GET", "/static/app.js")
     assert status == 200 and b"ArrowLeft" in js and b"shiftKey" in js and b"split_at_pause" in js
+    for token in (b"TOOLTIPS", b"diag_C1", b"diag_C2", b"diag_C3", b"chunking-drilldown-drawer", b"/?mode=pre_chunking"):
+        assert token in js
+    assert b"toggle-chunking-drilldown-btn" in js
+    assert "已全量截取核听片段".encode("utf-8") in js
 
     # 2. HTTP Range streaming (206 Partial Content) for instant video scrubbing
     status, hdrs, chunk = _dispatch(service, "GET", "/api/media/source_video", headers={"Range": "bytes=0-9"})
@@ -162,6 +208,12 @@ def test_webui_http_routes_range_streaming_decisions_and_persistence(tmp_path):
     assert session["gate"]["gate_status"] == "BLOCKED"
     assert session["gate"]["unresolved_s0_count"] == 2
     assert session["final_bilingual_draft_sha256"] == draft_sha
+    report = json.loads((ws / "qc" / "qc_report.json").read_text(encoding="utf-8"))
+    assert set(session["chunking_diagnostics"]) == {"C1", "C2", "C3"}
+    assert session["chunking_diagnostics"] == report["chunking_diagnostics"]
+    assert session["clips"] == report["clips"]
+    assert session["clips"][0]["cue_ids"] == ["c2"]
+    assert not session["direct_metrics"].keys() & session["chunking_diagnostics"].keys()
 
     # 4. Inline edit on must_001 (R8) + R11 trim_start on must_002 -> unblocks S0 and writes review_decisions.json!
     status, _, body = _dispatch(service, "POST", "/api/decisions", json_body={
@@ -214,6 +266,22 @@ def test_webui_http_routes_range_streaming_decisions_and_persistence(tmp_path):
     # 10. Invalid card returns 400
     status, _, _ = _dispatch(service, "POST", "/api/decisions", json_body={"card_id": "nonexistent", "status": "pass"})
     assert status == 400
+
+
+def test_final_qc_session_defaults_without_chunking_diagnostics_or_clips(tmp_path):
+    ws, _ = _build_workspace(tmp_path)
+    path = ws / "qc" / "qc_report.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    report.pop("chunking_diagnostics")
+    report.pop("clips")
+    path.write_text(json.dumps(report), encoding="utf-8")
+    service = build_review_service(ReviewWorkbenchConfig(workspace=ws))
+
+    status, _, body = _dispatch(service, "GET", "/api/session")
+    assert status == 200
+    session = json.loads(body)
+    assert session["chunking_diagnostics"] == {}
+    assert session["clips"] == []
 
 
 def _write_test_wav(path, duration_ms: int = 3000, sample_rate: int = 16000) -> None:
@@ -340,6 +408,7 @@ def test_pre_chunking_dedicated_ui_audio_slice_and_resolved_results(tmp_path):
     assert status == 200
     session = json.loads(body)
     assert session["has_qc_report"] is False
+    assert "chunking_diagnostics" not in session and "clips" not in session
     assert session["stats"]["total_count"] == 2
     assert session["stats"]["pending_count"] == 2
     assert session["media"]["audio_slice_url_template"] == "/api/media/audio_slice?start_ms={start_ms}&end_ms={end_ms}"

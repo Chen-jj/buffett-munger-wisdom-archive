@@ -10,6 +10,7 @@ import re
 from typing import Literal
 
 from archive_core.interfaces.review import compute_review_metrics_snapshot
+from quality_inspection.domain.chunking_diagnostics import compute_chunking_diagnostics
 from quality_inspection.domain.models import ConfigFingerprint, PreflightCueMetric, RedlineFinding
 from quality_inspection.domain.redlines import (
     ALL_REDLINE_IDS,
@@ -61,7 +62,7 @@ from .ports import (
 
 _MANIFEST_SCHEMA = "quality_inspection.manifest.v1"
 _REPORT_SCHEMA = "quality_inspection.report.v2"
-_QC_VERSION = "v3"
+_QC_VERSION = "v4"
 _REPORT_PATHS = {"qc_report_json": QC_REPORT_JSON, "qc_report_html": QC_REPORT_HTML}
 _SHARED_FIELDS = ("asset_id", "completed_at", "hard_redline_passed", "redlines", "r7_status", "comparison_summary")
 _R7_STATES = {"not_run": "NOT_RUN", "passed": "PASS", "failed": "FAIL"}
@@ -334,6 +335,7 @@ class QualityInspectionWorkflow:
                 r11_findings=r11, r12_findings=r12, r13_findings=r13,
                 s1_lint_count=stats["s1_lint"]["total"],
             )
+            chunking_diagnostics = compute_chunking_diagnostics(inputs.alignment_data, inputs.chunks_data, inputs.cues)
             health_funnel = build_health_funnel(
                 direct_metrics=stats["direct_metrics"],
                 outcome_metrics=stats["outcome_metrics"],
@@ -341,6 +343,7 @@ class QualityInspectionWorkflow:
                 findings=summary["findings"],
                 s1_lint=stats["s1_lint"],
                 s1_pause_signals=s1_pause_signals,
+                chunking_diagnostics=chunking_diagnostics,
             )
             review_queue = build_review_queue(
                 asset_id=asset_id,
@@ -396,6 +399,7 @@ class QualityInspectionWorkflow:
                 "r7_audit": None,
                 "config_fingerprint": fingerprint,
                 **stats,
+                "chunking_diagnostics": chunking_diagnostics,
                 "health_funnel": health_funnel,
                 "review_queue": review_queue,
                 "review_metrics": review_metrics,

@@ -8,6 +8,7 @@ import re
 import pytest
 
 from quality_inspection.application.inputs import QC_REPORT_JSON, input_artifact_paths
+from quality_inspection.domain.chunking_diagnostics import compute_chunking_diagnostics
 from quality_inspection.domain.models import HistorySnapshot
 from quality_inspection.infrastructure.html_report import LocalHtmlReportRenderer
 from quality_inspection.infrastructure.local import LocalHistoryScanner, LocalQualityArtifactStore, SystemClock
@@ -364,6 +365,33 @@ def test_html_report_distributions_clips_and_escaping(report_data):
     assert "A 风险定向 · postprocessing" in page and "B 无偏连播 · continuous_viewing" in page
     assert "full · full_preview" in page and "00:00:01.250–00:00:13.005" in page
     assert "中文 &lt;台词&gt;" in page and "&lt;/script&gt;&lt;img" in page
+
+
+def test_chunking_diagnostics_are_collapsed_inside_the_offline_funnel():
+    diagnostics = compute_chunking_diagnostics({
+        "words": [
+            {"id": "w1", "text": "to", "start_ms": 0, "end_ms": 100},
+            {"id": "w2", "text": "read", "start_ms": 310, "end_ms": 600},
+        ],
+        "sentences": [{"id": "s1", "first_word_id": "w1", "last_word_id": "w2"}],
+    }, {"chunks": [{"id": "k1", "word_ids": ["w1"]}, {"id": "k2", "word_ids": ["w2"]}]}, ())
+    diagnostics["C1"]["samples"][0]["left_text"] = '<img src="https://invalid.example/pixel">'
+    page = LocalHtmlReportRenderer().render({
+        "chunking_diagnostics": diagnostics,
+        "health_funnel": [{"stage": "chunking", "title": "语义切块与时序", "drilldown": diagnostics}],
+    })
+    parsed = _ReportHTML(page)
+    assert parsed.attrs_for("details") == [{}]
+    assert not parsed.attrs_for("img") and not re.search(r"https?://", page)
+    gauges, funnel = page.split("四阶段健康漏斗")
+    assert "<details>" not in gauges and "C1" not in gauges
+    block = funnel.split("<details>")[1].split("</details>")[0]
+    assert "C1 八大禁拆违规明细" in block and "撕裂率 100%" in block
+    assert block.count('<th scope="row">') == 8
+    assert "不定式 to 与动词</th><td>1" in block
+    assert "C2 声学停顿贴合度" in block and "停顿中位数 210 ms" in block
+    assert "C3 残余句内异常长静音分布" in block
+    assert all(label in block for label in ("R11 S0 全量截取必审", "S1 Cat-A 优先抽取", "仅统计"))
 
 
 def test_html_report_formats_display_merge_coverage_in_bullet_gauge(report_data):

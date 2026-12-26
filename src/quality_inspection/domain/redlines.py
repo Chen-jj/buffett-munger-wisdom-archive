@@ -23,6 +23,7 @@ from archive_core.interfaces.transcription import (
     normalize_spoken_text,
 )
 
+from .chunking_diagnostics import longest_pause, timed_words_by_id
 from .models import CueRecord, InternalPauseSignal, PreflightCueMetric, RedlineFinding, SrtCueRecord
 
 
@@ -698,55 +699,33 @@ def evaluate_r11_severe_internal_pause(
     cues: tuple[CueRecord, ...],
 ) -> tuple[tuple[RedlineFinding, ...], tuple[InternalPauseSignal, ...]]:
     """R11: flag internal pause >= 3.5s or lead-word pause >= 2.5s as S0; [2.5s, 3.5s) mid-cue as S1."""
-    if not isinstance(alignment_data, Mapping):
-        return (), ()
-    words_by_id = {
-        str(row["id"]): row
-        for row in _array(alignment_data.get("words"))
-        if isinstance(row, Mapping) and row.get("id")
-        and type(row.get("start_ms")) is int and type(row.get("end_ms")) is int
-    }
-    if not words_by_id:
-        return (), ()
-
+    words_by_id = timed_words_by_id(alignment_data)
     s0_findings: list[RedlineFinding] = []
     s1_signals: list[InternalPauseSignal] = []
 
     for cue in cues:
         words = [words_by_id[wid] for wid in cue.word_ids if wid in words_by_id]
-        if len(words) < 2:
-            continue
-        max_gap = -1
-        max_idx = -1
-        for idx in range(len(words) - 1):
-            gap = words[idx + 1]["start_ms"] - words[idx]["end_ms"]
-            if gap > max_gap:
-                max_gap = gap
-                max_idx = idx
-        if max_idx < 0 or max_gap < 2500:
+        max_gap, max_idx, severity = longest_pause(words)
+        if severity is None:
             continue
 
         is_lead = max_idx == 0
-        pause_start = words[max_idx]["end_ms"]
-        pause_end = words[max_idx + 1]["start_ms"]
-        left_word = str(words[max_idx].get("text") or "")
-        right_word = str(words[max_idx + 1].get("text") or "")
-
-        if max_gap >= 3500 or (is_lead and max_gap >= 2500):
-            signal = InternalPauseSignal(
-                cue_id=cue.cue_id,
-                start_ms=cue.start_ms,
-                end_ms=cue.final_end_ms,
-                pause_word_index=max_idx,
-                left_word=left_word,
-                right_word=right_word,
-                pause_start_ms=pause_start,
-                pause_end_ms=pause_end,
-                gap_ms=max_gap,
-                is_lead_word_trap=is_lead,
-                word_count=len(words),
-                severity="s0",
-            )
+        left, right = words[max_idx], words[max_idx + 1]
+        signal = InternalPauseSignal(
+            cue_id=cue.cue_id,
+            start_ms=cue.start_ms,
+            end_ms=cue.final_end_ms,
+            pause_word_index=max_idx,
+            left_word=str(left.get("text") or ""),
+            right_word=str(right.get("text") or ""),
+            pause_start_ms=left["end_ms"],
+            pause_end_ms=right["start_ms"],
+            gap_ms=max_gap,
+            is_lead_word_trap=is_lead,
+            word_count=len(words),
+            severity=severity,
+        )
+        if severity == "s0":
             trap_desc = "句首单词锚点长静音" if is_lead else "句内极端长静音"
             s0_findings.append(RedlineFinding(
                 "R11",
@@ -755,24 +734,11 @@ def evaluate_r11_severe_internal_pause(
                 cue.cue_id,
                 cue.start_ms,
                 cue.final_end_ms,
-                f"{trap_desc} {max_gap / 1000:.2f}s（{left_word!r} → {right_word!r}）",
+                f"{trap_desc} {max_gap / 1000:.2f}s（{signal.left_word!r} → {signal.right_word!r}）",
                 details=signal.to_dict(),
             ))
         else:
-            s1_signals.append(InternalPauseSignal(
-                cue_id=cue.cue_id,
-                start_ms=cue.start_ms,
-                end_ms=cue.final_end_ms,
-                pause_word_index=max_idx,
-                left_word=left_word,
-                right_word=right_word,
-                pause_start_ms=pause_start,
-                pause_end_ms=pause_end,
-                gap_ms=max_gap,
-                is_lead_word_trap=False,
-                word_count=len(words),
-                severity="s1",
-            ))
+            s1_signals.append(signal)
 
     return tuple(s0_findings), tuple(s1_signals)
 

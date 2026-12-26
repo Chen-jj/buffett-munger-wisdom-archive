@@ -443,6 +443,9 @@ def build_review_queue(
         # Key bucket by primary display group / cue_id (or unique finding index if no cue_id).
         if target_cues:
             bucket_key = target_cues[0].chinese_display_group_id or target_cues[0].cue_id
+            # A card has one actionable pause, even when several cues share the display group.
+            if rule_id == "R11" and must_buckets.get(bucket_key, {}).get("pause_detail") is not None:
+                bucket_key = f"pause:{cue_id}"
         else:
             bucket_key = f"global:{rule_id}:{idx}"
 
@@ -827,11 +830,19 @@ def select_preview_clips(
 ) -> tuple[PreviewClipCandidate, ...]:
     """Select deterministic preview clips from the risk-score ranked queue + Cat-B segments."""
     ordered = tuple(sorted(cues, key=lambda cue: (cue.start_ms, cue.cue_id)))
+    clips: list[PreviewClipCandidate] = []
     if duration_ms < 300_000:
-        return (PreviewClipCandidate(
+        clips.append(PreviewClipCandidate(
             "clip_01", "full", "full_preview", "Full preview for media shorter than five minutes",
             0, duration_ms, "clip_01_full_preview.mp4", tuple(cue.cue_id for cue in ordered), (),
-        ),)
+        ))
+        # The full preview replaces budgeted samples, but each R11 still gets its own clip.
+        mandatory_cards = [
+            card for card in (review_queue or {}).get("must_review", ()) if "R11" in (card.get("rule_ids") or ())
+        ]
+        if not mandatory_cards:
+            return tuple(clips)
+        review_queue = {"must_review": mandatory_cards}
 
     if review_queue is None:
         # Build a ranked queue on the fly when called directly in unit tests.
@@ -874,22 +885,25 @@ def select_preview_clips(
     cat_b_cards = list(review_queue.get("cat_b") or ())
     reserved_b_ms = min(len(cat_b_cards), 3) * _MIN_CONTINUOUS_MS
     remaining_ms = _TOTAL_BUDGET_MS
-    clips: list[PreviewClipCandidate] = []
 
     ranked_risk = [*(review_queue.get("must_review") or ()), *(review_queue.get("cat_a") or ())]
     for card in ranked_risk:
+        mandatory = "R11" in (card.get("rule_ids") or ())
         start = max(0, int(card.get("start_ms") or 0))
         end = min(duration_ms, int(card.get("end_ms") or 0))
         if end <= start:
             continue
         bounds = _risk_bounds(start, end, duration_ms, sentence_starts, sentence_ends, _MAX_RISK_MS, display_spans)
         if bounds is None:
-            continue
-        length = bounds[1] - bounds[0]
-        if length > remaining_ms - reserved_b_ms:
+            if not mandatory:
+                continue
+            # The queue already expanded the target to include its entire display group.
+            bounds = (start, end)
+        budget_cost = 0 if mandatory else bounds[1] - bounds[0]
+        if budget_cost > remaining_ms - reserved_b_ms:
             continue
         clip_id = f"clip_{len(clips) + 1:02d}"
-        dim = (card.get("rule_ids") or card.get("trigger_codes") or ["risk"])[0]
+        dim = "R11" if mandatory else (card.get("rule_ids") or card.get("trigger_codes") or ["risk"])[0]
         clips.append(PreviewClipCandidate(
             clip_id=clip_id,
             category="A",
@@ -902,9 +916,9 @@ def select_preview_clips(
             trigger_codes=tuple(card.get("trigger_codes") or card.get("rule_ids") or ()),
             risk_score=float(card.get("risk_score") or 0.0),
         ))
-        remaining_ms -= length
+        remaining_ms -= budget_cost
 
-    # Add up to 3 budgeted Cat-B continuous preview clips (keeping total <= 240s budget).
+    # Add up to 3 Cat-B previews within the shared non-R11 budget.
     for idx, card in enumerate(cat_b_cards[:3], 1):
         start = max(0, int(card["start_ms"]))
         end = min(duration_ms, int(card["end_ms"]))

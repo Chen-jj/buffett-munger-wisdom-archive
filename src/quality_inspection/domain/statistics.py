@@ -413,6 +413,7 @@ def build_health_funnel(
     findings: list[dict],
     s1_lint: Mapping[str, object],
     s1_pause_signals: tuple[InternalPauseSignal, ...],
+    chunking_diagnostics: Mapping[str, object] | None = None,
 ) -> list[dict]:
     """Construct the four-stage horizontal health funnel for WebUI (Fusion -> Chunking -> Translation/Merge -> Rendering)."""
     def _count(rule_ids: tuple[str, ...]) -> int:
@@ -430,6 +431,23 @@ def build_health_funnel(
     r11_cnt = _count(("R11",))
     r8_r9_r12_r13_cnt = _count(("R8", "R9", "R12", "R13"))
     r5_r6_r7_cnt = _count(("R5", "R6", "R7"))
+
+    chunk_signals = {
+        "initial_chunks": d5["initial_chunk_count"],
+        "r11_severe_pauses": r11_cnt,
+        "s1_mid_pauses": len(s1_pause_signals),
+        "flash_groups": d3["flash_group_count"],
+    }
+    if chunking_diagnostics is not None:
+        c1, c2, c3 = (chunking_diagnostics[key] for key in ("C1", "C2", "C3"))
+        chunk_signals.update({
+            "c1_tear_rate_pct": c1["tear_rate_pct"],
+            "c1_violating_cuts": c1["violating_cut_count"],
+            "c2_pause_ge_200ms_rate_pct": c2["pause_ge_200ms_rate_pct"],
+            "c2_median_cut_pause_ms": c2["median_cut_pause_ms"],
+            "c3_gt_2000ms_cues": c3["gt_2000ms_cue_count"],
+            "c3_gt_2500ms_cues": c3["gt_2500ms_cue_count"],
+        })
 
     return [
         {
@@ -452,12 +470,8 @@ def build_health_funnel(
             "status": "FAIL" if r11_cnt > 0 or redlines.get("R2") == "FAIL" or redlines.get("R3") == "FAIL" else "PASS",
             "primary_metric": {"label": "中文闪屏率 (D3)", "value": d3["value"], "unit": "条/小时"},
             "s0_blockers": r11_cnt + _count(("R2", "R3")),
-            "signals": {
-                "initial_chunks": d5["initial_chunk_count"],
-                "r11_severe_pauses": r11_cnt,
-                "s1_mid_pauses": len(s1_pause_signals),
-                "flash_groups": d3["flash_group_count"],
-            },
+            "signals": chunk_signals,
+            **({"drilldown": chunking_diagnostics} if chunking_diagnostics is not None else {}),
         },
         {
             "stage": "translation_merge",

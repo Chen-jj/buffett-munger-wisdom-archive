@@ -173,6 +173,43 @@ def _clip_html(clip: dict) -> str:
     )
 
 
+def _chunking_drilldown(diagnostics: dict) -> str:
+    if not diagnostics:
+        return ""
+    c1, c2, c3 = (diagnostics[key] for key in ("C1", "C2", "C3"))
+    rows = "".join(
+        f'<tr><th scope="row">{label}</th><td>{_number(c1["breakdown"][key])}</td></tr>'
+        for key, label in (
+            ("dangling_determiner", "悬空限定词"),
+            ("dangling_preposition", "悬空介词"),
+            ("pronoun_subject_verb", "代词主语与动词"),
+            ("infinitive_to_verb", "不定式 to 与动词"),
+            ("phrasal_verb_particle", "短语动词与小词"),
+            ("proper_name_split", "专名拆裂"),
+            ("reduplication_split", "叠词拆裂"),
+            ("bare_conjunction_after", "裸连词后硬切"),
+        )
+    )
+    return (
+        '<details><summary>切块质量下钻诊断（C1–C3）</summary>'
+        '<h4>C1 八大禁拆违规明细</h4>'
+        f'<p>撕裂率 {_number(c1["tear_rate_pct"])}%（{_number(c1["violating_cut_count"])} / '
+        f'{_number(c1["intra_sentence_cut_count"])} 个句内切口），共 {_number(c1["total_violations"])} 项违规</p>'
+        f'<table><thead><tr><th>类别</th><th>次数</th></tr></thead><tbody>{rows}</tbody></table>'
+        '<h4>C2 声学停顿贴合度</h4>'
+        f'<p>≥200 ms 停顿 {_number(c2["pause_ge_200ms_rate_pct"])}%（{_number(c2["pause_ge_200ms_count"])} 处）<br>'
+        f'≥400 ms 停顿 {_number(c2["pause_ge_400ms_rate_pct"])}%（{_number(c2["pause_ge_400ms_count"])} 处）<br>'
+        f'&lt;50 ms 硬切 {_number(c2["hard_cut_lt_50ms_rate_pct"])}%（{_number(c2["hard_cut_lt_50ms_count"])} 处）<br>'
+        f'停顿中位数 {_number(c2["median_cut_pause_ms"])} ms</p>'
+        '<h4>C3 残余句内异常长静音分布</h4>'
+        f'<p>共 {_number(c3["total_cue_count"])} 屏，&gt;2.0 秒 {_number(c3["gt_2000ms_cue_count"])} 屏，'
+        f'&gt;2.5 秒 {_number(c3["gt_2500ms_cue_count"])} 屏，最长 {_number(c3["max_internal_pause_ms"])} ms</p>'
+        f'<p>R11 S0 全量截取必审 · {_number(c3["r11_s0_cue_count"])} 屏（≥3.5 秒或首词后 ≥2.5 秒）<br>'
+        f'S1 Cat-A 优先抽取 · {_number(c3["s1_mid_pause_cue_count"])} 屏（句中 ≥2.5 秒且 &lt;3.5 秒）<br>'
+        f'仅统计 · {_number(c3["band_2000_2500_count"])} 屏（&gt;2.0 秒且 &lt;2.5 秒）</p></details>'
+    )
+
+
 class LocalHtmlReportRenderer:
     """Render an offline ADR-0041 QC report with no external URLs."""
 
@@ -253,7 +290,8 @@ class LocalHtmlReportRenderer:
             f'<p>{escape(str((stage.get("primary_metric") or {}).get("label", "")))}: '
             f'<strong>{escape(_number((stage.get("primary_metric") or {}).get("value")))} '
             f'{escape(str((stage.get("primary_metric") or {}).get("unit", "")))}</strong></p>'
-            f'<p style="font-size:.82rem;color:#94a3b8">S0 阻断: {int(stage.get("s0_blockers") or 0)}</p></div>'
+            f'<p style="font-size:.82rem;color:#94a3b8">S0 阻断: {int(stage.get("s0_blockers") or 0)}</p>'
+            f'{_chunking_drilldown(stage.get("drilldown") or {}) if stage.get("stage") == "chunking" else ""}</div>'
             for stage in funnel
         ]
         funnel_section = f'<section><h2>四阶段健康漏斗</h2><div class="funnel">{"".join(funnel_cards)}</div></section>' if funnel_cards else ""
