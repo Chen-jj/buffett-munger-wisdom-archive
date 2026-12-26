@@ -180,7 +180,9 @@ if typed:
         base_score_fields = historical_fields
     else:
         raise ValueError('unknown score-field identity in the experiment source')
-    if len(base_score_fields) != 13 or set(base_score_fields) != set(historical_fields):
+    fields = set(base_score_fields)
+    if len(base_score_fields) != len(fields) or not (
+            set(historical_fields) <= fields <= set(historical_fields) | {'lca_depth', 'swallowed_clause_pause_count'}):
         raise ValueError('source score fields differ from the supported diagnostic components')
 else:
     base_score_fields = historical_fields  # Never exposed as a legacy numeric score vector.
@@ -191,7 +193,7 @@ if objective_id != 'production' and not typed:
     raise ValueError('objective experiment requires the frozen typed scorer')
 if objective_id != 'production' and policy_version != 'english-typed-cue-dp.v3':
     raise ValueError('objective U/S overrides are restricted to the authorised frozen v3 scorer')
-objective_permutation = (0,1,2,3,6,7,8,4,5,9,10,11,12) if objective_id in {'S', 'US'} else tuple(range(13))
+objective_permutation = (0,1,2,3,6,7,8,4,5,9,10,11,12) if objective_id in {'S', 'US'} else tuple(range(len(base_score_fields)))
 if objective_id in {'U', 'US'}:
     original_grade = chunking._ordinary_grade
     def collapsed_unknown_grade(relations):
@@ -247,6 +249,7 @@ def groups(parts):
 def features(analysis):
     return {'boundaries': [asdict(item) if is_dataclass(item) else list(item) for item in analysis.boundaries],
             'spans': [asdict(item) for item in getattr(analysis, 'spans', ())],
+            'lca_depth': list(getattr(analysis, 'lca_depth', ())),
             'protected_spans': [item.to_dict() for item in analysis.protected_spans]}
 def scored(scorer, parts):
     score = scorer.score(parts)

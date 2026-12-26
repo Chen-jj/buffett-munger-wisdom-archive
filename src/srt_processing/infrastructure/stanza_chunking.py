@@ -22,10 +22,6 @@ _PT_ESCAPE = {"-LRB-": "(", "-RRB-": ")", "-LSB-": "[", "-RSB-": "]",
 _CLAUSES = {"S", "SBAR", "SINV", "SQ"}
 _NOMINALS = {"NP", "NML", "NX", "QP"}
 _NOMINAL_OF_PARENTS = {"NP", "NML", "WHNP", "QP"}
-_PARTITIVE_HEADS = {"all", "most", "some"}
-_LOCAL_COUNT_WORDS = {"few", "several", "many", "some"}
-_DURATION_UNITS = {unit + suffix for unit in ("second", "minute", "hour", "day", "week", "month", "year")
-                   for suffix in ("", "s")}
 _ADVERBIAL_MARKERS = {
     "after", "although", "assuming", "because", "before", "if", "once", "provided",
     "since", "though", "unless", "until", "when", "whenever", "whereas", "while",
@@ -100,15 +96,19 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
     nodes = []
     ranges = {}
     parents = {}
+    leaf_gap_depth = {}
 
-    def visit(node, parent=None):
+    def visit(node, parent=None, depth=0):
         first = len(tree_leaves)
         parents[id(node)] = parent
         if not node.children:
             tree_leaves.append(_PT_ESCAPE.get(node.label, node.label))
         else:
-            for child in node.children:
-                visit(child, node)
+            for position, child in enumerate(node.children):
+                if position:
+                    # This node is the LCA of the leaves on either side of the child boundary.
+                    leaf_gap_depth[len(tree_leaves)] = depth
+                visit(child, node, depth + 1)
             nodes.append((node.label, first, len(tree_leaves), node))
         ranges[id(node)] = (first, len(tree_leaves))
 
@@ -122,6 +122,9 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
     boundaries = {index: set() for index in range(1, len(words))}
     ends = {end: index + 1 for index, (_, end) in enumerate(word_spans[:-1])}
     starts = {start: index for index, (start, _) in enumerate(word_spans[1:], 1)}
+    lca_depth = tuple(leaf_gap_depth[i] for i in range(1, len(leaves)) if leaves[i - 1][2] in ends)
+    if len(lca_depth) != len(words) - 1:
+        raise ValueError("Stanza leaves must resolve every canonical word boundary")
     protected = []
     spans = []
 
@@ -184,22 +187,11 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
         return any(contains_predicate(child) for child in ancestor.children[position + 1:])
 
     def nominal_of_head(node):
-        first, _ = ranges[id(node)]
         if node.label in _NOMINAL_OF_PARENTS:
             return any(nominal_of_head(child) for child in node.children)
         if node.children and not node.children[0].children:
-            return (node.label.startswith("NN") or node.label in {"CD", "WP", "WP$", "WDT"}
-                    or (node.label in {"DT", "PDT", "JJ", "JJS", "RB", "RBS"}
-                        and leaves[first][0].lower() in _PARTITIVE_HEADS))
+            return node.label.startswith("NN") or node.label in {"CD", "WP", "WP$", "WDT"}
         return False  # Do not borrow a head from a PP, relative clause or unrelated S.
-
-    def has_local_quantity(children):
-        if any(item in _CLAUSES | {"SBARQ", "VP", "PP", "WHPP"}
-               for child in children for item in descendants(child)):
-            return False
-        return any(leaf[3] == "CD" or (leaf[3] in {"DT", "PDT", "JJ", "JJR", "JJS"}
-                   and leaf[0].lower() in _LOCAL_COUNT_WORDS)
-                   for child in children for leaf in leaves[slice(*ranges[id(child)])])
 
     def question_intro(node):
         first, _ = ranges[id(node)]
@@ -287,6 +279,9 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
             return first, last
         if node.label not in _NOMINALS:
             return None
+        # Opening punctuation may be mapped to the previous timed word.
+        while first < last and leaves[first][3] in {"``", "-LRB-", "-LSB-", "-LCB-"}:
+            first += 1
         stop = last
         postmodifiers = _CLAUSES | {"PP", "WHPP", "CC", "PRN", "UH", ",", ":", "."}
         for child in node.children:
@@ -401,38 +396,12 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
                     previous -= 1  # Earlier nominal modifiers do not supply a new head.
                 if previous >= 0 and nominal_of_head(parent.children[previous]):
                     before(first, "attachment.nominal-of")
-            if (parent_label in {"NP", "NML", "QP"} and len(node.children) == 2
-                    and child_labels == ("IN", "ADVP") and leaves[first][0].lower() == "from"
-                    and last - first == 2 and leaves[first + 1][0].lower() == "now"
-                    and leaves[first + 1][3] == "RB"):
-                position = next(index for index, child in enumerate(parent.children) if child is node)
-                preceding = parent.children[:position]
-                if (preceding and leaves[first - 1][0].lower() in _DURATION_UNITS
-                        and leaves[first - 1][3] in {"NN", "NNS"} and has_local_quantity(preceding)):
-                    before(first, "attachment.temporal")
-                    before(first + 1, "attachment.temporal")
         if label == "ADVP" and parent_label in {"VP", "ADJP"}:
             before(first, "attachment.adverbial")
         if (label == "ADVP" and len(node.children) == 3 and child_labels[1] == "CC"
                 and child_labels[0] in {"RP", "RB"} and child_labels[2] in {"RP", "RB"}
                 and all(ranges[id(child)][1] - ranges[id(child)][0] == 1 for child in node.children)):
             before(ranges[id(node.children[1])][0], "attachment.coordination")
-        if (label == "NP" and parent_label == "VP" and leaves[last - 1][0].lower() == "times"
-                and leaves[last - 1][3] == "NNS" and has_local_quantity(node.children)):
-            before(first, "attachment.frequency")
-        if (label in {"ADVP", "SBAR"} and len(node.children) >= 3
-                and ranges[id(node.children[0])] == (first, first + 1)
-                and ranges[id(node.children[1])] == (first + 1, first + 2)
-                and leaves[first][0].lower() == "no" and leaves[first + 1][0].lower() == "matter"):
-            marker = node.children[2]
-            if marker.label == "SBAR" and marker.children:
-                marker = marker.children[0]
-            marker_first, marker_last = ranges[id(marker)]
-            if (marker.label.startswith("WH") and marker_first == first + 2
-                    and leaves[marker_first][3] in {"WDT", "WP", "WP$", "WRB"}):
-                protect(first, marker_first + 1, "stanza.concessive-prefix.v1")
-                if marker_last < last and leaves[marker_last][0] not in {",", ";", ":", ".", "?", "!"}:
-                    before(marker_last, "connector.after")
         if label == "SBAR":
             marker_end = 0
             while marker_end < len(node.children) and node.children[marker_end].label == "IN":
@@ -485,28 +454,38 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
                 continue
             previous = [item for item in child_labels[:position] if item not in {",", ":"}]
             following = [item for item in child_labels[position + 1:] if item not in {",", ":"}]
-            if previous and following and previous[-1] in {"S", "SINV", "SQ"} and following[0] in {"S", "SINV", "SQ"}:
+            if previous and following and previous[-1] in _CLAUSES and following[0] in _CLAUSES:
                 child_first, child_last = ranges[id(child)]
                 before(child_first, "clause.coordinate")
                 after(child_last, "connector.after")
         for position, (left, right) in enumerate(zip(child_labels, child_labels[1:]), 1):
             right_first, right_last = ranges[id(node.children[position])]
-            if right == "CC" and left in {"S", "SINV", "SQ", "VP"} and any(
-                    item in {"S", "SINV", "SQ", "VP"} for item in child_labels[position + 1:]):
+            if right == "CC" and left in _CLAUSES | {"VP"} and any(
+                    item in _CLAUSES | {"VP"} for item in child_labels[position + 1:]):
                 before(right_first, "clause.coordinate")
             if left == "CC":
                 before(right_first, "connector.after")
-            if label == "ADVP" and left == "NP" and right in _ADVERB_TAGS and leaves[right_first][0].lower() == "ago":
-                before(right_first, "attachment.adverbial")
-                before(right_first, "evidence.temporal.ago")
-            if (label in {"NP", "QP"} and left in _ADVERB_TAGS
-                    and right in {"DT", "PDT", "JJ", "JJS", "RB", "RBS"}
-                    and leaves[right_first][0].lower() in _PARTITIVE_HEADS):
-                before(right_first, "attachment.scope")
             if label == "S" and left == "NP" and right == "VP":
-                before(right_first, "subject.predicate")
-            if label == "SBAR" and left in {"IN", "WHNP", "WHADVP", "WDT", "WP", "WP$", "WRB"} and right in _CLAUSES:
+                subject_first, _ = ranges[id(node.children[position - 1])]
+                tag = leaves[subject_first][3]
+                if right_first - subject_first == 1 and (
+                        tag in {"PRP", "EX"} or (tag == "DT" and leaves[right_first][3].startswith("VB")
+                        and leaves[right_first][0].lower().replace("\u2019", "'") in _COPULAR_BE)):
+                    protect(subject_first, right_first + 1, "stanza.pronoun-subject-verb.v1")
+                else:
+                    start, end = project(subject_first, right_first)
+                    before(right_first, "subject.predicate.long-np" if end - start >= 3 else "subject.predicate")
+            if label == "SBAR" and (left == "IN" or (
+                    (left.startswith("WH") or left in {"WDT", "WP", "WP$", "WRB"}) and right in _CLAUSES)):
                 before(right_first, "connector.after")
+            if label == "VP" and right in {"PRT", "RP"}:
+                verb = position - 1
+                if left == "NP" and position >= 2:
+                    first_np, last_np = ranges[id(node.children[verb])]
+                    if last_np - first_np == 1 and leaves[first_np][3] == "PRP":
+                        verb -= 1
+                if child_labels[verb].startswith("VB"):
+                    protect(ranges[id(node.children[verb])][0], right_last, "stanza.phrasal-verb-particle.v1")
             if (label == "VP" and left.startswith("VB") and right in {"NP", "ADJP", "S", "SBAR", "SQ", "SINV", "SBARQ", "VP"}
                     and not adverbial(node.children[position]) and not supplement(node.children[position])
                     and not question_intro(node.children[position])):
@@ -526,12 +505,26 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
             tags = tuple(leaf[3] for leaf in leaves[core[0]:core[1]]) if core is not None else ()
             if any(tag and tag.startswith("NN") for tag in tags):
                 protect(core[0], core[1], "stanza.base-noun-phrase.v2")
+            # An internal comma can end the contiguous core inside a modifier.
+            # Its final adjective still attaches to the adjacent noun.
+            for child in node.children[1:]:
+                i, _ = ranges[id(child)]
+                if (leaves[i - 1][3] in {"JJ", "JJR", "JJS", "DT", "PDT", "PRP$"}
+                        and (leaves[i][3] or "").startswith("NN")
+                        and not (core and core[0] < i < core[1])):
+                    protect(i - 1, i + 1, "stanza.base-noun-phrase.v2")
         if label in _NOMINALS and quantity(node):
             protect(first, last, "stanza.quantity-core.v1")
         if label == "PP" and len(child_labels) >= 2 and child_labels[0] in {"IN", "TO"}:
             core = nominal_core(node.children[1])
             if core is not None:
                 protect(first, core[1], "stanza.preposition-object-core.v2")
+            elif (child_labels[1] == "NP" and ranges[id(node.children[1])] == (first + 1, first + 2)
+                  and leaves[first + 1][3] in {"PRP", "DT"}):
+                protect(first, first + 2, "stanza.preposition-pronoun-core.v1")
+            elif (child_labels[1] == "NP" and leaves[first + 1][3] in {"DT", "PDT", "PRP$"}
+                  and nominal_of_head(node.children[1])):
+                protect(first, first + 2, "stanza.preposition-object-core.v2")
         if label == "VP":
             for position, child in enumerate(node.children[:-1]):
                 child_first, _ = ranges[id(child)]
@@ -541,9 +534,11 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
                 following = position + 1
                 while following < len(node.children) and simple_adverb(node.children[following]):
                     following += 1
-                if (child.label.startswith("VB")
-                        and leaves[child_first][0].lower().replace("\u2019", "'") in _COPULAR_BE
-                        and following < len(node.children) and node.children[following].label == "ADJP"):
+                copular = (child.label.startswith("VB") and following < len(node.children)
+                           and leaves[child_first][0].lower().replace("\u2019", "'") in _COPULAR_BE)
+                if copular and node.children[following].label == "PP":
+                    before(ranges[id(node.children[following])][0], "predicate.complement")
+                if copular and node.children[following].label == "ADJP":
                     adjective = node.children[following]
                     head = 0
                     while head < len(adjective.children) and simple_adverb(adjective.children[head]):
@@ -587,9 +582,15 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
                          and leaves[index + 1][0][:1].isdecimal())
         if numeric_comma:
             protect(index - 1, index + 2, "canonical.numeric-comma.v1")
+        elif (value == "," and index > 0 and leaves[index - 1][0].isalpha()
+              and leaves[index + 1][0].isalpha()
+              and leaves[index - 1][0].casefold() == leaves[index + 1][0].casefold()):
+            protect(index - 1, index + 2, "stanza.reduplication.v1")
         elif value in {",", ";", ":", ".", "?", "!"}:
             after(index + 1, "punctuation")
         following = leaves[index + 1]
+        if tag == "CC" or (tag and tag.startswith("W")):
+            after(index + 1, "connector.after")
         if tag in {"MD", "TO"} or value.lower() in {"not", "n't"}:
             next_verb = index + 1
             while next_verb < len(leaves) and leaves[next_verb][3] in _ADVERB_TAGS:
@@ -601,7 +602,7 @@ def analyze_stanza_sentence(words: tuple[TimedWordDTO, ...], document) -> Syntax
     return SyntaxAnalysis(
         tuple(SyntaxBoundary(offset, tuple(sorted(relations or {"ordinary"})))
               for offset, relations in sorted(boundaries.items())),
-        tuple(dict.fromkeys(protected)), tuple(dict.fromkeys(spans)),
+        tuple(dict.fromkeys(protected)), tuple(dict.fromkeys(spans)), lca_depth,
     )
 
 
@@ -631,8 +632,8 @@ class StanzaConstituencyAnalyzer:
             "engine": f"stanza-{STANZA_VERSION}",
             "model_manifest_sha256": _sha256(self._root / "model_identity.json"),
             "processors": lock["processors"],
-            "mapping": "exact-char-spans.v1", "protection": "minimal-np-pp-quantity-aux-marker-inversion-scope-predicate.v6",
-            "ranking": "typed-constituency-relations.v11",
+            "mapping": "exact-char-spans.v1", "protection": "nominal-pp-quantity-aux-subject-particle-reduplication.v9",
+            "ranking": "typed-constituency-lca.v14",
         }
 
     @property

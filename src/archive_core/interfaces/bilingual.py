@@ -219,11 +219,16 @@ class SourceChunkDTO(_Contract):
     base_end_ms: int
     budget: ReadingBudgetDTO
     issues: tuple[str, ...]
+    source_start_ms: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or re.fullmatch(r"k[1-9][0-9]*", self.id) is None:
             raise ValueError("chunk ID must use k1..kN")
         _range_fields(self)
+        if self.source_start_ms is not None:
+            _int(self.source_start_ms, "source_start_ms")
+            if self.source_start_ms >= self.start_ms:
+                raise ValueError("trimmed start must follow the source start")
         if not isinstance(self.budget, ReadingBudgetDTO):
             raise ValueError("budget must be ReadingBudgetDTO")
         object.__setattr__(self, "issues", _strings(self.issues, "issues"))
@@ -235,11 +240,43 @@ class SourceChunkDTO(_Contract):
         return cls(**data)
 
 
+def validate_lead_omissions(
+    ranges: object, sentence_ends: Mapping[str, str], times: Mapping[str, tuple[int, int]],
+) -> tuple[tuple[str, ...], ...]:
+    """Validate the same ordered pre-chunk omissions for the contract and the R1 audit."""
+    if not isinstance(ranges, (tuple, list)):
+        raise ValueError("omitted_word_ranges must be an array")
+    result = []
+    previous = 0
+    for raw in ranges:
+        ids = _word_range(raw)
+        first = int(ids[0][1:])
+        last_id = sentence_ends.get(ids[0])
+        if first <= previous or not isinstance(last_id, str) or not _WORD.fullmatch(last_id):
+            raise ValueError("omissions must start at ordered sentence boundaries")
+        total = int(last_id[1:]) - first + 1
+        if not (len(ids) == total <= 3 or (len(ids) <= 2 and total - len(ids) >= 3)):
+            raise ValueError("invalid sentence or prefix omission length")
+        gaps = []
+        for i in range(first, first + min(total - 1, len(ids))):
+            end = times.get(f"w{i}", (None, None))[1]
+            start = times.get(f"w{i + 1}", (None, None))[0]
+            if type(start) is not int or type(end) is not int:
+                raise ValueError("invalid omission timestamps")
+            gaps.append(start - end)
+        if max(gaps, default=0) < 2500 or (len(ids) < total and gaps[-1] < 1500):
+            raise ValueError("omission requires an opening pause")
+        previous = first + len(ids) - 1
+        result.append(ids)
+    return tuple(result)
+
+
 def _validate_ranges(
     items: tuple[SourceChunkDTO | FinalCueDTO | OmittedCueDTO, ...],
     alignment: SourceAlignmentDTO,
     duration_ms: int,
     *,
+    plan: SourceChunkPlanDTO,
     display_groups: tuple[tuple[FinalCueDTO, ...], ...] = (),
 ) -> None:
     position = 0
@@ -255,10 +292,15 @@ def _validate_ranges(
         first, last = int(section.first_sentence_id[1:]), int(section.last_sentence_id[1:])
         for number in range(first, last + 1):
             section_for_sentence[f"s{number}"] = section.id
+    omitted_ids = {word_id for ids in plan.omitted_word_ranges for word_id in ids}
+    trimmed = {chunk.word_ids[0]: chunk.start_ms for chunk in plan.chunks if chunk.source_start_ms is not None}
     previous_end = 0
     for item in items:
+        while position < len(alignment.words) and alignment.words[position].id in omitted_ids:
+            position += 1
         words = alignment.words[position:position + len(item.word_ids)]
-        if not words or tuple(word.id for word in words) != item.word_ids:
+        if (not words or tuple(word.id for word in words) != item.word_ids
+                or omitted_ids.intersection(item.word_ids)):
             raise ValueError("source words must be covered in order exactly once")
         sentences = tuple(dict.fromkeys(sentence_for_word[word.id].id for word in words))
         if item.sentence_ids != sentences:
@@ -276,15 +318,27 @@ def _validate_ranges(
         if item.english_text != reconstruct_sentence_text(words):
             raise ValueError("English must be reconstructed from the source words")
         base_end_ms = item.end_ms if omitted else item.base_end_ms
-        if item.start_ms != words[0].start_ms or base_end_ms != words[-1].end_ms:
+        expected_start = trimmed.get(words[0].id, words[0].start_ms)
+        if any(word.id in trimmed for word in words[1:]):
+            raise ValueError("a cue must not absorb a trimmed sentence start")
+        if item.start_ms != expected_start or base_end_ms != words[-1].end_ms:
             raise ValueError("source timing anchors must not move")
+        if isinstance(item, SourceChunkDTO) and item.source_start_ms is not None:
+            sentence = sentence_for_word[words[0].id]
+            remaining = word_positions[sentence.last_word_id] - position + 1
+            if (item.source_start_ms != words[0].start_ms or words[0].id != sentence.first_word_id
+                    or not any(remaining - k >= 3 and item.start_ms == words[k].start_ms
+                               and item.start_ms - words[k - 1].end_ms >= 2500
+                               and sum(w.end_ms - w.start_ms for w in words[:k]) < 1000
+                               for k in range(1, min(3, len(words))))):
+                raise ValueError("invalid trimmed sentence start")
         end_ms = getattr(item, "final_end_ms", base_end_ms)
         if end_ms > duration_ms or (not omitted and item.start_ms < previous_end):
             raise ValueError("cues must not overlap or exceed media")
         if not omitted:
             previous_end = end_ms
         position += len(words)
-    if position != len(alignment.words):
+    if any(word.id not in omitted_ids for word in alignment.words[position:]):
         raise ValueError("source word coverage is incomplete")
     for group in display_groups:
         if len(group) == 1:
@@ -321,10 +375,12 @@ class SourceChunkPlanDTO(_Contract):
     chunks: tuple[SourceChunkDTO, ...]
     protected_spans: tuple[ProtectedSpanDTO, ...]
     analyzed_sentence_ids: tuple[str, ...]
-    schema_version: str = "subtitle.source-chunks.v1"
+    schema_version: str = "subtitle.source-chunks.v2"
+    omitted_word_ranges: tuple[tuple[str, ...], ...] = ()
+    pause_lead_records: tuple[Mapping[str, Any], ...] = ()
 
     def __post_init__(self) -> None:
-        if self.schema_version != "subtitle.source-chunks.v1":
+        if self.schema_version != "subtitle.source-chunks.v2":
             raise ValueError("unsupported source chunk schema")
         _text(self.asset_id, "asset_id")
         _hash(self.source_alignment_sha256, "source_alignment_sha256")
@@ -337,11 +393,20 @@ class SourceChunkPlanDTO(_Contract):
         object.__setattr__(self, "chunks", _typed(self.chunks, SourceChunkDTO, "chunks"))
         object.__setattr__(self, "protected_spans", _typed(self.protected_spans, ProtectedSpanDTO, "protected_spans"))
         object.__setattr__(self, "analyzed_sentence_ids", _strings(self.analyzed_sentence_ids, "analyzed_sentence_ids"))
+        if not isinstance(self.omitted_word_ranges, (tuple, list)):
+            raise ValueError("omitted_word_ranges must be an array")
+        object.__setattr__(self, "omitted_word_ranges", tuple(_word_range(ids) for ids in self.omitted_word_ranges))
+        records = _typed(self.pause_lead_records, Mapping, "pause_lead_records")
+        object.__setattr__(self, "pause_lead_records", _json(records))
         if tuple(chunk.id for chunk in self.chunks) != tuple(f"k{n}" for n in range(1, len(self.chunks) + 1)):
             raise ValueError("chunks must use k1..kN in order")
 
     def validate_against_alignment(self, alignment: SourceAlignmentDTO) -> None:
-        _validate_ranges(self.chunks, alignment, self.media.duration_ms)
+        if self.omitted_word_ranges:
+            validate_lead_omissions(self.omitted_word_ranges,
+                                    {s.first_word_id: s.last_word_id for s in alignment.sentences},
+                                    {w.id: (w.start_ms, w.end_ms) for w in alignment.words})
+        _validate_ranges(self.chunks, alignment, self.media.duration_ms, plan=self)
         words = {word.id for word in alignment.words}
         if any(span.first_word_id not in words or span.last_word_id not in words for span in self.protected_spans):
             raise ValueError("protection references unknown words")
@@ -588,7 +653,8 @@ class FinalBilingualDraftDTO(_Contract):
             raise ValueError("final draft must preserve initial section titles")
         # Preserve each sequence's order while merging by the alignment's w1..wN IDs.
         items = tuple(merge(self.cues, self.omitted_cues, key=lambda item: int(item.word_ids[0][1:])))
-        _validate_ranges(items, alignment, self.media.duration_ms, display_groups=chinese_display_groups(self.cues))
+        _validate_ranges(items, alignment, self.media.duration_ms, plan=source_chunks,
+                         display_groups=chinese_display_groups(self.cues))
         for position, cue in enumerate(self.cues):
             next_start = self.cues[position + 1].start_ms if position + 1 < len(self.cues) else None
             if cue.extension_ms > maximum_extension_ms(self.media, cue.start_ms, cue.base_end_ms, next_start):

@@ -35,7 +35,8 @@ class SourceChunkingCommandHandler:
         try:
             status, paths, plan, calls = self.workflow.run(command)
             return SourceChunkingOutcome(status, paths["source_chunks"], paths["manifest"], paths["report"],
-                                         len(plan.chunks), sum(len(chunk.issues) for chunk in plan.chunks),
+                                         len(plan.chunks), sum(len(chunk.issues) for chunk in plan.chunks)
+                                         + sum(bool(row["warning"]) for row in plan.pause_lead_records),
                                          calls, 0 if status == "reused" else 3)
         except Exception as error:
             return SourceChunkingOutcome("failed", error_category="artifact_conflict" if isinstance(error, FileExistsError) else "input_invalid",
@@ -43,9 +44,12 @@ class SourceChunkingCommandHandler:
 
 
 def build_source_chunking_handler(*, output_root="output", model_bundle_path=None,
-                                  artifacts=None, analyzer=None, clock=None):
+                                  artifacts=None, analyzer=None, clock=None, preprocessor=None):
     from srt_processing.application.source_chunking import SourceChunkingWorkflow
     from srt_processing.infrastructure.local import LocalSubtitleArtifactStore, SystemClock
+    if preprocessor is None:
+        from srt_processing.infrastructure.pause_lead import CodexPauseLeadPreprocessor
+        preprocessor = CodexPauseLeadPreprocessor()
     if analyzer is None:
         from srt_processing.infrastructure.stanza_chunking import StanzaConstituencyAnalyzer
         if model_bundle_path is None:
@@ -53,7 +57,7 @@ def build_source_chunking_handler(*, output_root="output", model_bundle_path=Non
         analyzer = StanzaConstituencyAnalyzer(model_bundle_path)
     return SourceChunkingCommandHandler(SourceChunkingWorkflow(
         artifacts=artifacts if artifacts is not None else LocalSubtitleArtifactStore(),
-        analyzer=analyzer, clock=clock if clock is not None else SystemClock(), output_root=output_root))
+        analyzer=analyzer, preprocessor=preprocessor, clock=clock if clock is not None else SystemClock(), output_root=output_root))
 
 
 def verify_source_chunking(command: SourceChunkingCommand, *, output_root="output", model_bundle_path=None):
@@ -67,6 +71,7 @@ def verify_source_chunking(command: SourceChunkingCommand, *, output_root="outpu
     from archive_core.interfaces.transcription import SourceAlignmentDTO
     from srt_processing.application.source_chunking import chunking_report, metadata_bytes
     from srt_processing.domain.chunking_policy import chunking_policy
+    from srt_processing.infrastructure.pause_lead import CodexPauseLeadPreprocessor
     try:
         workspace = build_asset_workspace(AssetId(*command.asset_id.split(":")), output_root).resolve()
         manifest_path = workspace / "source_chunking_manifest.json"
@@ -95,6 +100,8 @@ def verify_source_chunking(command: SourceChunkingCommand, *, output_root="outpu
             raise ValueError("source chunking alignment binding differs")
         plan_payload = plan.to_dict()
         identity = {"policy": chunking_policy(), "analyzer": plan_payload["analyzer"],
+                    "pause_lead": CodexPauseLeadPreprocessor().identity,
+                    "pause_cache_keys": [row["cache_key"] for row in plan.pause_lead_records],
                     "confirmed_protections": [span.to_dict() for span in command.confirmed_protections]}
         if metadata_bytes(plan_payload["policy"]) != metadata_bytes(identity["policy"]):
             raise ValueError("source chunking policy differs")
@@ -105,9 +112,10 @@ def verify_source_chunking(command: SourceChunkingCommand, *, output_root="outpu
             # This object validates files/identity only. analyze() is never called.
             if metadata_bytes(plan_payload["analyzer"]) != metadata_bytes(StanzaConstituencyAnalyzer(model_bundle_path).identity):
                 raise ValueError("source chunking local model identity differs")
-        if json.loads(Path(manifest.outputs["report"].path).read_bytes()) != chunking_report(plan):
+        report = chunking_report(plan, identity["pause_lead"])
+        if json.loads(Path(manifest.outputs["report"].path).read_bytes()) != report:
             raise ValueError("source chunking report differs")
         return SourceChunkingOutcome("reused", manifest.outputs["source_chunks"].path, str(manifest_path), manifest.outputs["report"].path,
-                                     len(plan.chunks), sum(len(chunk.issues) for chunk in plan.chunks))
+                                     len(plan.chunks), report["warning_count"])
     except Exception as error:
         return SourceChunkingOutcome("failed", error_category="input_invalid", error_message=str(error))

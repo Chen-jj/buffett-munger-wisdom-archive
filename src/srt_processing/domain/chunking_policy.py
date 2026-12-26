@@ -9,6 +9,8 @@ SHORT_RESPLIT_GAP_LIMIT_MS = 300
 COMPLETE_SENTENCE_MAX_EMPTY_FRAMES = 1
 SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES = 3
 MIN_CHUNK_GAP_FRAMES = 2
+SWALLOWED_CLAUSE_PAUSE_MIN_GAP_MS = 800
+SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS = 1500
 # ADR-0028 empirical minimum from the previous source word's end to the next word's start.
 FINAL_PAUSE_MIN_GAP_MS = 1500
 # ADR-0028 empirical minimum for each split side's base window, excluding reading extension.
@@ -30,14 +32,14 @@ GAP_RELATIVE_STRONG_Z = 3
 SCORE_FIELDS = (
     "high_impact_events", "ordinary_structure_events", "short_cue_count", "shortfall_ms",
     "ordinary_grade3_count", "ordinary_grade2_count", "ordinary_grade1_count",
-    "cps_exceed_cue_count", "cps_excess_burden", "cue_count", "negative_pause_reward",
-    "adjacent_character_rhythm", "squared_character_load",
+    "cps_exceed_cue_count", "cps_excess_burden", "swallowed_clause_pause_count", "cue_count", "negative_pause_reward",
+    "lca_depth", "adjacent_character_rhythm", "squared_character_load",
 )
 
 
 def chunking_policy() -> dict[str, object]:
     return {
-        "version": "english-typed-cue-dp.v15",
+        "version": "english-typed-cue-dp.v19",
         "english_counting": "unicode-codepoints-with-spaces.v1",
         "chinese_counting": "unicode14-latin-word.v2",
         "english_max_characters": ENGLISH_MAX_CHARACTERS,
@@ -48,7 +50,7 @@ def chunking_policy() -> dict[str, object]:
         "maximum_extension_ms": MAX_EXTENSION_MS,
         "chinese_cps_limit": CHINESE_CPS_LIMIT,
         "chinese_line_target_units": CHINESE_LINE_TARGET_UNITS,
-        "boundary_ranking": "typed-cut-anchor-local-units-adjectival-short-syntax-ordinary3-cps-count-pause-rhythm-headroom-offset.v9",
+        "boundary_ranking": "typed-l0-l4-cps-clause-pause-count-pause-lca-rhythm.v12",
         "score_fields": list(SCORE_FIELDS),
         "ordinary_default_grade": 3,
         "flash_duration_ms": FLASH_DURATION_MS,
@@ -60,6 +62,8 @@ def chunking_policy() -> dict[str, object]:
         "short_merge_overspeed_max_empty_frames": SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES,
         "short_resplit_gap_limit_ms": SHORT_RESPLIT_GAP_LIMIT_MS,
         "complete_sentence_max_empty_frames": COMPLETE_SENTENCE_MAX_EMPTY_FRAMES,
+        "swallowed_clause_pause_min_gap_ms": SWALLOWED_CLAUSE_PAUSE_MIN_GAP_MS,
+        "swallowed_clause_pause_min_side_duration_ms": SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS,
         "final_pause_min_gap_ms": FINAL_PAUSE_MIN_GAP_MS,
         "final_pause_min_side_duration_ms": FINAL_PAUSE_MIN_SIDE_DURATION_MS,
         "final_pause_min_empty_frames": MIN_CHUNK_GAP_FRAMES,

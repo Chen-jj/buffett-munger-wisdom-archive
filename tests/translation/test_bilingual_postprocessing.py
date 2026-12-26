@@ -633,6 +633,29 @@ def test_boundary_refiner_keeps_word_anchors_and_final_initial_chunk_provenance(
     assert omitted == ()
 
 
+def test_recut_inherits_trim_only_at_source_start_and_keeps_acoustic_word_evidence():
+    a, k, g = case(("I", "was", "reading", "the", "report", "last", "night."),
+                   ((0, 200), (250, 400), (3200, 3700), (3700, 4300), (4300, 4700), (4800, 5400), (5400, 6000)),
+                   ("甲" * 33, "乙"), owners=(1,) * 7, chunk_sizes=(5, 2), duration=6500)
+    first, second = k.chunks
+    k = replace(k, chunks=(replace(first, source_start_ms=0, start_ms=3200), second),
+                protected_spans=(ProtectedSpanDTO("w1", "w3", "pause-lead.trim-start.v1"),))
+    k.validate_against_alignment(a)
+    g = tuple(Group.from_source(k, group.word_ids, group.chinese, group.initial_chunk_ids) for group in g)
+    window, = scope(a, k, g).windows
+    payload = build_judge_payload(window, g, a, k)
+    assert payload["cues"][0]["start_ms"] == 3200
+    assert payload["cues"][0]["base_duration_ms"] == 1500
+    assert payload["words"][0]["start_ms"] == 0
+
+    decision = judge(window, g, "adjust_boundary")
+    proposal, _ = refine(boundary_output(("w1", "w4", "我在读"), ("w5", "w7", "昨晚的报告")),
+                         window, decision, (a, k, g))
+    cues = final_cues(proposal, a, k.media, k.policy)
+    assert [(c.start_ms, c.base_end_ms) for c in cues] == [(3200, 4300), (4300, 6000)]
+    assert cues[1].initial_chunk_ids == ("k1", "k2")
+
+
 def test_accepted_same_sentence_recut_keeps_english_cps_and_short_gap_warnings():
     a, k, g = case(("a" * 36, "b" * 31, "Third."), ((0, 1000), (1010, 2010), (2020, 3020)),
                    ("甲" * 33, "乙", "丙"), owners=(1, 1, 2),

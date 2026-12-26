@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .stanza_chunking import MODEL_LOCK_PATH, STANZA_VERSION, _sha256
 
-PROCESSORS = {"tokenize": "combined", "mwt": "combined", "pos": "combined_charlm",
+PROCESSORS = {"tokenize": "combined", "mwt": "combined", "pos": "combined_electra-large",
               "constituency": "ptb3-revised_electra-large"}
 TRANSFORMER = "google/electra-large-discriminator"
 TRANSFORMER_REVISION = "c13c3df7efadc2162f42588bd28eb4e187d602a5"

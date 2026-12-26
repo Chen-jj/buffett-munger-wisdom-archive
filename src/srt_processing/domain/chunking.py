@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import pairwise
 from math import log1p
@@ -25,6 +25,7 @@ from .chunking_policy import (
     ENGLISH_CPS_LIMIT, ENGLISH_MAX_CHARACTERS, MAX_CHUNK_DURATION_MS,
     MAX_EXTENSION_MS, MIN_CHUNK_DURATION_MS, MIN_CHUNK_GAP_FRAMES, FLASH_DURATION_MS,
     FINAL_PAUSE_MIN_GAP_MS, FINAL_PAUSE_MIN_SIDE_DURATION_MS,
+    SWALLOWED_CLAUSE_PAUSE_MIN_GAP_MS, SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS,
     FINAL_RESCUE_GAP_LIMIT_MS, FINAL_RESCUE_MAX_EMPTY_FRAMES, FINAL_RESCUE_VERY_SHORT_LIMIT_MS,
     FINAL_RESCUE_OVERLONG_GAP_LIMIT_MS, FINAL_RESCUE_OVERLONG_MAX_EMPTY_FRAMES,
     GAP_NEUTRAL_MAX_FRAMES, GAP_WEAK_MAX_FRAMES, GAP_RELATIVE_MIN_SAMPLES,
@@ -56,6 +57,7 @@ class SyntaxAnalysis:
     boundaries: tuple[SyntaxBoundary, ...]
     protected_spans: tuple[ProtectedSpanDTO, ...]
     spans: tuple[SyntaxSpan, ...] = ()
+    lca_depth: tuple[int, ...] = ()  # Entry n-1 describes the cut before word n.
 
 
 class ConstituencyAnalyzer(Protocol):
@@ -108,20 +110,12 @@ _PAUSE_SCORE = SCORE_FIELDS.index("negative_pause_reward")
 
 def _structural_level(relations):
     if (_STRONG_RELATIONS.intersection(relations)
-            or ("predicate.complement" in relations and "clause.adverbial" not in relations)
-            or ("clause.relative" in relations and "evidence.relative.no-comma" in relations)):
+            or ("predicate.complement" in relations and "clause.adverbial" not in relations)):
         return 2
-    if {
-        "attachment.quantity", "attachment.nominal-of", "attachment.coordination", "attachment.scope",
-        "attachment.frequency", "attachment.temporal", "attachment.adjectival", "noun.clause",
-    }.intersection(relations):
+    if {"attachment.quantity", "attachment.nominal-of", "attachment.coordination",
+            "attachment.adjectival", "noun.clause", "evidence.relative.subject-embedded"}.intersection(relations):
         return 1
-    punctuated = "punctuation" in relations
-    if ("clause.relative" in relations
-            and not (punctuated and "evidence.relative.comma" in relations
-                     and "evidence.relative.subject-embedded" not in relations)):
-        return 1
-    if "attachment.adverbial" in relations and not punctuated:
+    if "attachment.adverbial" in relations and "punctuation" not in relations:
         return 1
     return 0
 
@@ -131,8 +125,12 @@ def _ordinary_grade(relations):
         return 0  # This event is already charged once at its highest structural level.
     if _GOOD_RELATIONS.intersection(relations):
         return 0
-    if "punctuation" in relations:
-        return 2 if "clause.relative" in relations or "attachment.adverbial" in relations else 1
+    if "clause.relative" in relations:
+        return 0 if "evidence.relative.comma" in relations else 1
+    if "punctuation" in relations or "subject.predicate.long-np" in relations:
+        return 1
+    if "phrase.preposition" in relations:
+        return 2
     return 3
 
 
@@ -145,6 +143,9 @@ def _canonical_punctuation(words):
             protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.split-domain.v1"))
         elif is_adjacent_number_magnitude(left.text, right.text):
             protected.append(ProtectedSpanDTO(left.id, right.id, "canonical.number-magnitude.v1"))
+        elif (left.text.endswith(",") and left.text[:-1].isalpha()
+              and left.text[:-1].casefold() == right.text.rstrip(",;:.?!").casefold()):
+            protected.append(ProtectedSpanDTO(left.id, right.id, "stanza.reduplication.v1"))
         elif left.text.endswith((",", ";", ":", ".", "?", "!")):
             boundaries.append(SyntaxBoundary(offset, ("punctuation",)))
     return SyntaxAnalysis(tuple(boundaries), tuple(protected))
@@ -157,6 +158,7 @@ class _PartitionScorer:
                  use_relative_gap=True, use_reading=True, use_rhythm=True, sentence_ranges=None):
         self.words, self.media = words, media
         self._metrics = {}
+        self._partition_costs = {}
         self.use_gap, self.use_relative_gap = use_gap, use_relative_gap
         self.use_reading, self.use_rhythm = use_reading, use_rhythm
         self.positions = {word.id: n for n, word in enumerate(words)}
@@ -182,6 +184,13 @@ class _PartitionScorer:
                     or not 0 <= span.first < span.last <= len(words)
                     or span.kind not in {"statement", *_DEPENDENT_SPANS}):
                 raise ValueError("syntax span must identify a typed canonical word range")
+        depths = analysis.lca_depth
+        if (not isinstance(depths, tuple) or (depths and len(depths) != len(words) - 1)
+                or any(type(value) is not int or value < 0 for value in depths)):
+            raise ValueError("lca_depth must cover every canonical word boundary with nonnegative integers")
+        self.depths = (0, *depths) if depths else (0,) * len(words)
+        # Depths are additive. A connector must not win by saving depth on other cuts.
+        self.connector_depth = sum(self.depths) + 1
         self.spans = analysis.spans
         statements = tuple(span for span in analysis.spans if span.kind == "statement")
         # Coordinated child statements, rather than their umbrella S, are the units.
@@ -191,8 +200,10 @@ class _PartitionScorer:
         ))
         self.frames = {}
         if media is not None:
-            self.frames = {n: empty_frame_count(media, words[n - 1].end_ms, words[n].start_ms)
-                           for n in range(1, len(words))}
+            # Words sharing a single protected display anchor have no intervening frame gap.
+            self.frames = {n: (0 if n in self.forbidden and left.end_ms > right.start_ms
+                               else empty_frame_count(media, left.end_ms, right.start_ms))
+                           for n, (left, right) in enumerate(pairwise(words), 1)}
         ranges = sentence_ranges if sentence_ranges is not None else ((0, len(words)),)
         self.relative_stats = {}
         self.relative_center, self.relative_mad = None, 0
@@ -236,8 +247,7 @@ class _PartitionScorer:
         if not self.use_gap or not first or level:
             return 0
         relations = self.relations[first]
-        if not (_GOOD_RELATIONS.intersection(relations)
-                or "punctuation" in relations or "phrase.preposition" in relations):
+        if _ordinary_grade(relations) == 3:
             return 0
         frames = self.frames.get(first)
         if frames is None or frames <= GAP_NEUTRAL_MAX_FRAMES:
@@ -250,18 +260,44 @@ class _PartitionScorer:
             relative = 2 if z >= GAP_RELATIVE_STRONG_Z else (1 if z >= GAP_RELATIVE_WEAK_Z else 0)
         return min(2, fixed + relative)
 
+    def _can_split_pause(self, first, cut, last):
+        if (not self.use_gap or cut in self.forbidden
+                or self.words[cut].start_ms - self.words[cut - 1].end_ms < SWALLOWED_CLAUSE_PAUSE_MIN_GAP_MS
+                or (self.media is not None and (self.frames.get(cut) or 0) < MIN_CHUNK_GAP_FRAMES)
+                or _structural_level(self.relations[cut]) or _ordinary_grade(self.relations[cut]) > 1
+                or self.mixes_statements(cut, last, first)):
+            return False
+        for start, end in ((first, cut), (cut, last)):
+            characters, duration = self.metrics(start, end)
+            if (not self.legal(start, end) or duration < SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS
+                    or (self.use_reading and characters * 1000 > ENGLISH_CPS_LIMIT * duration)):
+                return False
+        return True
+
+    def swallowed_clause_pauses(self, first, last):
+        if not self.use_gap:
+            return 0
+        return sum(self._can_split_pause(first, cut, last) for cut in range(first + 1, last))
+
     def cost(self, first, last, previous_first=None, *, ignore_statement_mixing=False):
         characters, duration = self.metrics(first, last)
         level = (_structural_level(self.relations[first]) if ignore_statement_mixing
                  else self.cue_level(first, last, previous_first))
         grade = _ordinary_grade(self.relations[first]) if first and not level else 0
+        # Neutralize the earlier grade-1 fee only against a legal single-cue alternative
+        # that would swallow this pause. Mandatory capacity splits retain their grade.
+        if (grade == 1 and previous_first is not None and self.legal(previous_first, last)
+                and self._can_split_pause(previous_first, first, last)):
+            grade = 0
         cps_excess = max(0, characters * 1000 - ENGLISH_CPS_LIMIT * duration) if self.use_reading else 0
         previous_characters = self.metrics(previous_first, first)[0] if previous_first is not None else None
         rhythm = abs(characters - previous_characters) if self.use_rhythm and previous_characters is not None else 0
+        depth = self.connector_depth if first and "connector.after" in self.relations[first] else self.depths[first]
         return (int(level == 2) + int(duration < FLASH_DURATION_MS), int(level == 1),
                 int(duration < MIN_CHUNK_DURATION_MS), max(0, MIN_CHUNK_DURATION_MS - duration),
                 int(grade == 3), int(grade == 2), int(grade == 1), int(cps_excess > 0), cps_excess,
-                1, -self.pause_reward(first, level), rhythm, characters * characters)
+                self.swallowed_clause_pauses(first, last), 1, -self.pause_reward(first, level),
+                depth, rhythm, characters * characters)
 
     def score(self, parts):
         total, cuts, first, previous_first = [0] * _SCORE_FIELDS, [], 0, None
@@ -269,7 +305,11 @@ class _PartitionScorer:
             last = first + len(part)
             if not part or tuple(word.id for word in part) != tuple(word.id for word in self.words[first:last]):
                 raise ValueError("partition must preserve continuous canonical source coverage")
-            total = [a + b for a, b in zip(total, self.cost(first, last, previous_first))]
+            # Rescue compares many whole-document partitions differing in just a few cues.
+            key = first, last, previous_first
+            if key not in self._partition_costs:
+                self._partition_costs[key] = self.cost(*key)
+            total = [a + b for a, b in zip(total, self._partition_costs[key])]
             previous_first = first
             cuts.append(last)
             first = last
@@ -742,17 +782,87 @@ def _can_rescue_final_short_lead(left, right, scorer, sentences, source_sentence
             or characters * right_ms <= right_characters * duration)
 
 
+def _needs_analysis(part):
+    return (len(reconstruct_sentence_text(part)) > ENGLISH_MAX_CHARACTERS
+            or _duration(part) > MAX_CHUNK_DURATION_MS
+            or any(right.start_ms - left.end_ms >= SWALLOWED_CLAUSE_PAUSE_MIN_GAP_MS
+                   and left.end_ms - part[0].start_ms >= SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS
+                   and part[-1].end_ms - right.start_ms >= SWALLOWED_CLAUSE_PAUSE_MIN_SIDE_DURATION_MS
+                   for left, right in pairwise(part)))
+
+
+def analyze_sentences(alignment, analyzer):
+    analyses = {}
+    for sentence in alignment.sentences:
+        part = alignment.words[int(sentence.first_word_id[1:]) - 1:int(sentence.last_word_id[1:])]
+        if _needs_analysis(part):
+            raw = analyzer.analyze(part)
+            _PartitionScorer(part, raw, None)  # Validate before projecting a sentence view.
+            analyses[sentence.id] = raw
+    return analyses
+
+
+def _drop_prefix(raw, count, part):
+    if raw is None:
+        return None
+    retained = {word.id for word in part}
+    protections = tuple(replace(span, first_word_id=span.first_word_id if span.first_word_id in retained else part[0].id)
+                        for span in raw.protected_spans if span.last_word_id in retained and span.last_word_id != part[0].id)
+    return SyntaxAnalysis(
+        tuple(replace(b, offset=b.offset - count) for b in raw.boundaries if b.offset > count),
+        protections,
+        tuple(replace(span, first=max(0, span.first - count), last=span.last - count)
+              for span in raw.spans if span.last > count),
+        raw.lca_depth[count:],
+    )
+
+
+def _sentence_views(alignment, analyses, records):
+    decisions = {record["id"]: record for record in records}
+    views, omissions, trims = [], [], {}
+    for sentence in alignment.sentences:
+        part = alignment.words[int(sentence.first_word_id[1:]) - 1:int(sentence.last_word_id[1:])]
+        raw = analyses.get(sentence.id)
+        decision = decisions.get(sentence.id, {})
+        action = decision.get("action")
+        if action == "omit_sentence":
+            omissions.append(tuple(word.id for word in part))
+            continue
+        if action == "omit_prefix":
+            count = decision["prefix_word_count"]
+            omissions.append(tuple(word.id for word in part[:count]))
+            part = part[count:]
+            raw = _drop_prefix(raw, count, part)
+        if action == "trim_start":
+            count = decision["prefix_word_count"]
+            trims[part[0].id] = part[0].start_ms
+            # In the DP view only, display the prefix with the first post-pause word as one atom.
+            anchor = part[count]
+            part = tuple(replace(w, start_ms=anchor.start_ms, end_ms=anchor.end_ms)
+                         for w in part[:count]) + part[count:]
+            span = ProtectedSpanDTO(part[0].id, anchor.id, "pause-lead.trim-start.v1")
+            raw = raw or SyntaxAnalysis((), ())
+            raw = replace(raw, protected_spans=(*raw.protected_spans, span))
+        views.append((sentence, part, raw))
+    return views, tuple(omissions), trims
+
+
 def build_source_chunks(
     *, asset_id: str, alignment: SourceAlignmentDTO, source_alignment_sha256: str,
     media: MediaBoundaryDTO, analyzer: ConstituencyAnalyzer,
     confirmed_protections: tuple[ProtectedSpanDTO, ...] = (),
+    analyses: Mapping[str, SyntaxAnalysis] | None = None,
+    pause_lead_records: tuple[Mapping, ...] = (),
 ) -> SourceChunkPlanDTO:
     """Group source words, repair eligible boundaries, and measure the final cues."""
     if not alignment.words:
         raise ValueError("source chunking needs at least one source word")
     if alignment.words[-1].end_ms > media.duration_ms:
         raise ValueError("source word extends beyond usable video")
-    words = alignment.words
+    if analyses is None:
+        analyses = analyze_sentences(alignment, analyzer)
+    views, omissions, trims = _sentence_views(alignment, analyses, pause_lead_records)
+    words = tuple(word for _, part, _ in views for word in part)
     index = {word.id: position for position, word in enumerate(words)}
     source_sentences = {sentence.id: sentence for sentence in alignment.sentences}
     sentence_for_word = {}
@@ -766,33 +876,32 @@ def build_source_chunks(
         if (protection.first_word_id not in index or protection.last_word_id not in index
                 or index[protection.first_word_id] > index[protection.last_word_id]):
             raise ValueError("confirmed protection must identify ordered source words")
-    analyzed = []
     global_boundaries, global_spans = {}, []
+    global_depths = [0] * (len(words) - 1)
+    sentence_ranges = []
     punctuation_offsets = set()
     groups = []
     failed_sentences = {}
-    for sentence in alignment.sentences:
-        part = words[index[sentence.first_word_id]:index[sentence.last_word_id] + 1]
+    for sentence, part, raw in views:
         for word in part:
             sentence_for_word[word.id] = sentence.id
         punctuation = _canonical_punctuation(part)
         spans.extend(punctuation.protected_spans)
         sentence_offset = index[part[0].id]
+        sentence_ranges.append((sentence_offset, sentence_offset + len(part)))
         punctuation_offsets.update(sentence_offset + boundary.offset for boundary in punctuation.boundaries)
         if sentence_offset:
             global_boundaries.setdefault(sentence_offset, set()).add("clause.independent")
-        if (len(reconstruct_sentence_text(part)) > ENGLISH_MAX_CHARACTERS
-                or part[-1].end_ms - part[0].start_ms > MAX_CHUNK_DURATION_MS):
-            raw = analyzer.analyze(part)
-            _PartitionScorer(part, raw, None)  # Validate before combining canonical evidence.
+        if raw is not None:
             combined = {boundary.offset: set(boundary.relations) for boundary in raw.boundaries}
             for boundary in punctuation.boundaries:
                 combined.setdefault(boundary.offset, set()).update(boundary.relations)
             analysis = SyntaxAnalysis(tuple(SyntaxBoundary(n, tuple(sorted(relations)))
                                             for n, relations in sorted(combined.items())),
-                                      raw.protected_spans + punctuation.protected_spans, raw.spans)
+                                      raw.protected_spans + punctuation.protected_spans, raw.spans, raw.lca_depth)
+            if raw.lca_depth:
+                global_depths[sentence_offset:sentence_offset + len(part) - 1] = raw.lca_depth
             spans.extend(raw.protected_spans)
-            analyzed.append(sentence.id)
             split = _split_sentence(part, analysis, confirmed_protections, stanza_media=media)
             if split is None:
                 failed_sentences[part[0].id] = analysis
@@ -809,9 +918,7 @@ def build_source_chunks(
 
     global_analysis = SyntaxAnalysis(tuple(SyntaxBoundary(n, tuple(sorted(relations)))
                                           for n, relations in sorted(global_boundaries.items())),
-                                    tuple(dict.fromkeys(spans)), tuple(global_spans))
-    sentence_ranges = tuple((index[sentence.first_word_id], index[sentence.last_word_id] + 1)
-                            for sentence in alignment.sentences)
+                                    tuple(dict.fromkeys(spans)), tuple(global_spans), tuple(global_depths))
     rescue_scorer = _PartitionScorer(words, global_analysis, media, sentence_ranges=sentence_ranges)
 
     def sentences(group):
@@ -835,13 +942,14 @@ def build_source_chunks(
             id=f"k{position + 1}", word_ids=tuple(word.id for word in part),
             sentence_ids=sentences(part), english_text=text,
             start_ms=part[0].start_ms, base_end_ms=part[-1].end_ms,
-            budget=budget, issues=issues,
+            budget=budget, issues=issues, source_start_ms=trims.get(part[0].id),
         ))
     result = SourceChunkPlanDTO(
         asset_id=asset_id, source_alignment_sha256=source_alignment_sha256,
         media=media, policy=chunking_policy(), analyzer=dict(analyzer.identity),
         chunks=tuple(chunks), protected_spans=tuple(dict.fromkeys(spans)),
-        analyzed_sentence_ids=tuple(analyzed),
+        analyzed_sentence_ids=tuple(analyses), omitted_word_ranges=omissions,
+        pause_lead_records=pause_lead_records,
     )
     result.validate_against_alignment(alignment)
     return result

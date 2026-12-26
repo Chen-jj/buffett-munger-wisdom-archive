@@ -294,6 +294,73 @@ def test_source_chunks_cannot_change_source(changes):
         wrong.validate_against_alignment(alignment)
 
 
+def pause_inputs(action="trim_start", *, spoken=999, gap=2500, second_gap=1500):
+    alignment, chunks, translation, draft = inputs()
+    start = spoken + gap
+    rest = start + 100 + second_gap
+    text = ("Well", "uh", "the", "show", "continues.")
+    starts = (0, start, rest, rest + 300, rest + 600)
+    words = tuple(replace(alignment.words[0], id=f"w{i}", text=value, start_ms=at,
+                          end_ms=spoken if i == 1 else at + 100, asr_word_ids=(f"aw{i}",))
+                  for i, (value, at) in enumerate(zip(text, starts), 1))
+    end = words[-1].end_ms
+    sentence = replace(alignment.sentences[0], last_word_id="w5", end_ms=end, text=" ".join(text))
+    alignment = replace(alignment, audio_duration_ms=end, words=words, sentences=(sentence,))
+    media = replace(chunks.media, duration_ms=end)
+    trim = action == "trim_start"
+    ids = tuple(word.id for word in words)
+    count = 1 if trim else 2
+    chunk = replace(chunks.chunks[0], word_ids=ids if trim else ids[2:],
+                    english_text=" ".join(text if trim else text[2:]), start_ms=starts[count],
+                    source_start_ms=0 if trim else None, base_end_ms=end)
+    chunks = replace(chunks, media=media, chunks=(chunk,), omitted_word_ranges=() if trim else (ids[:2],),
+                     pause_lead_records=({"id": "s1", "action": action, "prefix_word_count": count},))
+    cue = replace(draft.cues[0], word_ids=chunk.word_ids, english_text=chunk.english_text,
+                  start_ms=chunk.start_ms, base_end_ms=end, final_end_ms=end)
+    return alignment, chunks, translation, replace(draft, media=media, cues=(cue,))
+
+
+@pytest.mark.parametrize("action", ["trim_start", "omit_prefix"])
+def test_pause_lead_contract_round_trip_and_draft_provenance(action):
+    alignment, chunks, translation, draft = pause_inputs(action)
+    restored = SourceChunkPlanDTO.from_dict(json.loads(json.dumps(chunks.to_dict())))
+    assert restored == chunks
+    draft.validate_against_inputs(alignment, restored, translation)
+    with pytest.raises(ValueError, match="anchors"):
+        replace(draft, cues=(replace(draft.cues[0], start_ms=0),)).validate_against_inputs(
+            alignment, restored, translation)
+    with pytest.raises(ValueError, match="unsupported"):
+        replace(restored, schema_version="subtitle.source-chunks.v1")
+
+
+@pytest.mark.parametrize("changes", [{"spoken": 1000}, {"gap": 2499}])
+def test_trim_checks_acoustic_evidence_and_speech_budget(changes):
+    alignment, chunks, _, _ = pause_inputs(**changes)
+    with pytest.raises(ValueError, match="trimmed"):
+        chunks.validate_against_alignment(alignment)
+
+
+@pytest.mark.parametrize("change", [{"source_start_ms": 1}, {"source_start_ms": None}, {"start_ms": 3500}])
+def test_trim_cannot_move_or_discard_source_anchor(change):
+    alignment, chunks, _, _ = pause_inputs()
+    with pytest.raises(ValueError):
+        replace(chunks, chunks=(replace(chunks.chunks[0], **change),)).validate_against_alignment(alignment)
+
+
+@pytest.mark.parametrize("ranges", [None, (), (("w1", "w3"),), (("w2",),), (("w1", "w2", "w3"),),
+                                    (("w1", "w2"), ("w1",)), (("w1",), ("w2",))])
+def test_lead_omission_cannot_hide_corrupt_coverage(ranges):
+    alignment, chunks, _, _ = pause_inputs("omit_prefix")
+    with pytest.raises(ValueError):
+        replace(chunks, omitted_word_ranges=ranges).validate_against_alignment(alignment)
+
+
+def test_second_omitted_word_must_be_followed_by_a_marked_pause():
+    alignment, chunks, _, _ = pause_inputs("omit_prefix", second_gap=1499)
+    with pytest.raises(ValueError, match="opening pause"):
+        chunks.validate_against_alignment(alignment)
+
+
 def test_final_chinese_is_not_required_to_be_initial_translation_slice():
     alignment, chunks, translation, draft = inputs()
     revised = replace(draft, cues=(replace(draft.cues[0], chinese_text="大家好。"),))

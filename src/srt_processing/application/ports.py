@@ -78,3 +78,10 @@ class SrtCodec(Protocol):
 
 class Clock(Protocol):
     def now_utc(self) -> str: ...
+
+
+class PauseLeadPreprocessor(Protocol):
+    @property
+    def identity(self) -> Mapping[str, str]: ...
+
+    def decide(self, batch: tuple[dict, ...]) -> str: ...

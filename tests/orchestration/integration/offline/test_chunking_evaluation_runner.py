@@ -139,10 +139,11 @@ def test_isolated_capacity_override_binds_real_policy_and_measured_capacity_issu
     assert trace["sentences"][0]["relative_gap_statistics"]["scoring_applicable"] is False
     assert trace["sentences"][0]["actual_stanza_triggered"] is (capacity == 80)
     assert trace["actual_global_rescue_score_final"]["components"]["cue_count"] == 1
-    expected_order = list(runner._OBJECTIVE_ORDER) if objective in {"S", "US"} else list(range(13))
+    assert trace["sentences"][0]["raw_parse_features_diagnostic_only"]["lca_depth"] == []
+    expected_fields = actual_fields if objective == "production" else runner._OBJECTIVE_FIELDS
+    expected_order = list(runner._OBJECTIVE_ORDER) if objective in {"S", "US"} else list(range(len(expected_fields)))
     assert result["experiment_objective"]["objective_id"] == objective
     assert result["experiment_objective"]["cost_permutation"] == expected_order
-    expected_fields = actual_fields if objective == "production" else runner._OBJECTIVE_FIELDS
     assert result["experiment_objective"]["score_fields"] == [expected_fields[n] for n in expected_order]
     assert trace["actual_global_rescue_score_final"]["score_fields"] == result["experiment_objective"]["score_fields"]
     assert trace["actual_global_rescue_score_final"]["components"]["cps_excess_burden"] == 76000

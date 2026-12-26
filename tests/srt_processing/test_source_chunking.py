@@ -15,6 +15,7 @@ from srt_processing.domain.chunking import (
     evaluate_partition, _split_sentence, _PartitionScorer, _ordinary_grade, _resplit_short_chunks,
     _structural_level,
 )
+from srt_processing.domain.chunking_policy import SCORE_FIELDS, chunking_policy
 from srt_processing.infrastructure.stanza_chunking import analyze_stanza_sentence
 
 
@@ -275,10 +276,11 @@ def test_number_magnitude_protection_does_not_cross_source_sentences():
 def test_number_magnitude_keeps_trailing_punctuation_for_final_pause_split():
     tokens = ["Earned", "$8", "billion,", "then", "reinvested."]
     times = [(0, 1000), (1040, 1360), (1400, 2200), (3800, 4500), (4540, 6100)]
-    analyzer = Analyzer()
-    plan = build(alignment([(tokens, times)]), analyzer)
+    analyzer = Analyzer(scores=((3, "attachment.quantity"),))
+    source = alignment([(tokens, times)])
+    plan = build(source, analyzer)
 
-    assert not analyzer.calls
+    assert analyzer.calls == [source.words]
     assert plan.protected_spans == (ProtectedSpanDTO("w2", "w3", "canonical.number-magnitude.v1"),)
     assert [chunk.english_text for chunk in plan.chunks] == ["Earned $8 billion,", "then reinvested."]
 
@@ -554,6 +556,94 @@ def test_complete_sentence_pairs_are_consumed_left_to_right():
     assert [c.sentence_ids for c in plan.chunks] == [("s1", "s2"), ("s3",)]
 
 
+@pytest.mark.parametrize("relation", ["clause.coordinate", "punctuation", "subject.predicate.long-np"])
+@pytest.mark.parametrize("long_sentence", [False, True])
+def test_dp_splits_a_high_boundary_pause_before_counting_cues(relation, long_sentence):
+    tokens = ["a" * 31 + ",", "b" * 33]
+    times = [(0, 2600), (3500, 6200)]
+    if long_sentence:
+        tokens.append("c" * 52)
+        times.append((6300, 9300))
+    source = alignment([(tokens, times)])
+    analyzer = Analyzer(scores=((1, relation), (2, 0)) if long_sentence else ((1, relation),))
+    plan = build(source, analyzer)
+    assert analyzer.calls == [source.words]
+    assert [chunk.word_ids for chunk in plan.chunks] == [(word.id,) for word in source.words]
+    analysis = typed(source.words[:2], {1: (relation,)})
+    scorer = _PartitionScorer(source.words[:2], analysis, plan.media)
+    assert scorer.metrics(0, 2) == (66, 6200)
+    assert scorer.cost(0, 2)[SCORE_FIELDS.index("swallowed_clause_pause_count")] == 1
+    assert scorer.score((source.words[:1], source.words[1:2])) < scorer.score((source.words[:2],))
+
+
+@pytest.mark.parametrize("relation,forbidden", [
+    ("ordinary", False), ("phrase.preposition", False), ("attachment.quantity", False),
+    ("predicate.complement", False), ("clause.coordinate", True),
+])
+def test_dp_does_not_split_hesitations_or_protected_pauses(relation, forbidden):
+    words = alignment([(["first", "second"], [(0, 2000), (3200, 5200)])]).words
+    protections = (ProtectedSpanDTO("w1", "w2", "confirmed"),) if forbidden else ()
+    analysis = typed(words, {1: (relation,)}, protections=protections)
+    assert _PartitionScorer(words, analysis, None).swallowed_clause_pauses(0, 2) == 0
+    assert _split_sentence(words, analysis, ()) == (words,)
+
+
+def test_pause_does_not_promote_punctuation_when_the_combined_cue_is_illegal():
+    words = alignment([(["first,", "second"], [(0, 3500), (4500, 8000)])]).words
+    scorer = _PartitionScorer(words, typed(words, {1: ("punctuation",)}), None)
+    assert scorer.cost(1, 2, 0)[SCORE_FIELDS.index("ordinary_grade1_count")] == 1
+
+
+def test_swallowed_pauses_count_each_eligible_gap_and_exclude_mixed_statements():
+    words = alignment([(["first", "second", "third"], [(0, 1500), (2300, 3800), (4600, 6100)])]).words
+    assert _PartitionScorer(words, typed(words), None).swallowed_clause_pauses(0, 3) == 2
+    mixed = typed(words, spans=(SyntaxSpan(1, 3, "statement"),))
+    scorer = _PartitionScorer(words, mixed, None)
+    assert scorer.mixes_statements(2, 3, 0)
+    assert scorer.swallowed_clause_pauses(0, 3) == 1
+
+
+@pytest.mark.parametrize("left,right", [(900, 2000), (1499, 2000), (2000, 1499), (1500, 1500)])
+def test_short_sentence_dp_entry_and_swallowed_pause_require_both_sides(left, right):
+    source = alignment([(["first", "second"], [(0, left), (left + 1000, left + 1000 + right)])])
+    analyzer = Analyzer(scores=((1, "clause.coordinate"),))
+    split = min(left, right) >= 1500
+    plan = build(source, analyzer)
+    assert analyzer.calls == ([source.words] if split else [])
+    analysis = typed(source.words, {1: ("clause.coordinate",)})
+    assert _PartitionScorer(source.words, analysis, plan.media).swallowed_clause_pauses(0, 2) == int(split)
+    assert len(plan.chunks) == (2 if split else 1)
+
+
+@pytest.mark.parametrize("gap,use_gap,frames,split", [
+    (300, True, (0, 2000000, 2100000), False),
+    (700, True, (0, 2000000, 2100000), False),
+    (799, True, (0, 2000000, 2100000), False),
+    (800, True, (0, 2000000, 2799999, 2800000), True),
+    (800, False, (0, 2000000, 2100000), False),
+    (800, True, (0, 2000000, 2800000), False),
+    (800, True, None, False),
+])
+def test_swallowed_pause_threshold_ablation_and_actual_empty_frames(gap, use_gap, frames, split):
+    words = alignment([(["first", "second"], [(0, 2000), (2000 + gap, 4000 + gap)])]).words
+    media = MediaBoundaryDTO("b" * 64, 5000, frames)
+    analysis = typed(words, {1: ("clause.coordinate",)})
+    scorer = _PartitionScorer(words, analysis, media, use_gap=use_gap)
+    assert scorer.swallowed_clause_pauses(0, 2) == int(split)
+    assert len(_split_sentence(words, analysis, (), stanza_media=media, use_gap=use_gap)) == (2 if split else 1)
+
+
+@pytest.mark.parametrize("left,right", [(40, 40), (41, 40), (40, 41)])
+def test_swallowed_pause_cannot_introduce_a_cps_excess_on_either_side(left, right):
+    words = alignment([(["a" * left, "b" * right], [(0, 2000), (3000, 5000)])]).words
+    analysis = typed(words, {1: ("clause.coordinate",)})
+    split = max(left, right) <= 40
+    assert _PartitionScorer(words, analysis, None).swallowed_clause_pauses(0, 2) == int(split)
+    assert len(_split_sentence(words, analysis, ())) == (2 if split else 1)
+    assert len(_split_sentence(words, analysis, (), use_reading=False)) == 2
+
+
+# A level-one attachment keeps these ADR-0028 checks independent of the DP pause gate.
 @pytest.mark.parametrize(("gap", "left_ms", "right_ms", "splits"), [
     (1500, 2000, 2000, True),
     (1499, 2000, 2000, False),
@@ -564,9 +654,9 @@ def test_final_punctuation_pause_uses_inclusive_base_window_limits(gap, left_ms,
     right_start = left_ms + gap
     right_end = right_start + right_ms
     source = alignment([(["Opening,", "details."], [(0, left_ms), (right_start, right_end)])])
-    analyzer = Analyzer()
+    analyzer = Analyzer(scores=((1, "attachment.nominal-of"),))
     plan = build(source, analyzer)
-    assert not analyzer.calls
+    assert analyzer.calls == [source.words]
     expected = [("w1",), ("w2",)] if splits else [("w1", "w2")]
     assert [chunk.word_ids for chunk in plan.chunks] == expected
     if splits:
@@ -583,7 +673,8 @@ def test_final_punctuation_pause_uses_inclusive_base_window_limits(gap, left_ms,
 ])
 def test_final_punctuation_pause_requires_two_actual_half_open_empty_frames(frames, splits):
     source = alignment([(["Opening,", "details."], [(0, 2000), (3500, 5500)])])
-    assert len(build(source, frames=frames).chunks) == (2 if splits else 1)
+    analyzer = Analyzer(scores=((1, "attachment.nominal-of"),))
+    assert len(build(source, analyzer, frames=frames).chunks) == (2 if splits else 1)
 
 
 @pytest.mark.parametrize(("opening", "relation", "splits"), [
@@ -593,12 +684,13 @@ def test_final_punctuation_pause_requires_two_actual_half_open_empty_frames(fram
     ("Opening,", "ordinary", True),
 ])
 def test_final_punctuation_pause_reuses_syntax_only_to_remove_candidates(opening, relation, splits):
-    source = alignment([([opening, "details", "x" * 20], [(0, 2000), (3500, 5500), (6000, 9000)])])
-    analyzer = Analyzer(scores=((1, relation), (2, 0)))
-    plan = build(source, analyzer)
-    assert analyzer.calls == [source.words]
-    expected = [("w1",), ("w2",), ("w3",)] if splits else [("w1", "w2"), ("w3",)]
-    assert [chunk.word_ids for chunk in plan.chunks] == expected
+    words = alignment([([opening, "details"], [(0, 2000), (3500, 5500)])]).words
+    scorer = _PartitionScorer(words, typed(words, {1: (relation,)}),
+                              MediaBoundaryDTO("b" * 64, 6000, (0, 2000000, 3000000)))
+    groups = [words]
+    offsets = {boundary.offset for boundary in chunking._canonical_punctuation(words).boundaries}
+    chunking._split_final_punctuation_pauses(groups, scorer, lambda _: ("s1",), offsets)
+    assert groups == ([words[:1], words[1:]] if splits else [words])
 
 
 def test_final_punctuation_pause_cannot_split_a_statement_head_from_its_tail():
@@ -614,12 +706,12 @@ def test_final_punctuation_pause_cannot_split_a_statement_head_from_its_tail():
     assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2", "w3"), ("w4",)]
 
 
-def test_final_punctuation_pause_preserves_hard_protections_without_a_syntax_call():
+def test_final_punctuation_pause_preserves_confirmed_protections_after_syntax_analysis():
     source = alignment([(["Opening,", "details."], [(0, 2000), (3500, 5500)])])
     protection = ProtectedSpanDTO("w1", "w2", "confirmed")
-    analyzer = Analyzer()
+    analyzer = Analyzer(scores=((1, "attachment.nominal-of"),))
     plan = build(source, analyzer, protections=(protection,))
-    assert not analyzer.calls
+    assert analyzer.calls == [source.words]
     assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
     assert plan.protected_spans == (protection,)
 
@@ -633,12 +725,12 @@ def test_final_punctuation_pause_preserves_hard_protections_without_a_syntax_cal
     ("etc.", "net", False),
     ("A.", "org.", False),
 ])
-def test_final_punctuation_pause_uses_split_domain_evidence_without_a_syntax_call(left, right, protected):
+def test_final_punctuation_pause_uses_split_domain_evidence_after_syntax_analysis(left, right, protected):
     source = alignment([([left, right], [(0, 2000), (3500, 5500)])])
-    analyzer = Analyzer()
+    analyzer = Analyzer(scores=((1, "attachment.nominal-of"),))
     plan = build(source, analyzer)
 
-    assert not analyzer.calls
+    assert analyzer.calls == [source.words]
     if protected:
         assert [chunk.word_ids for chunk in plan.chunks] == [("w1", "w2")]
         assert plan.protected_spans == (ProtectedSpanDTO("w1", "w2", "canonical.split-domain.v1"),)
@@ -650,7 +742,8 @@ def test_final_punctuation_pause_uses_split_domain_evidence_without_a_syntax_cal
 @pytest.mark.parametrize(("left_length", "right_length", "splits"), [(40, 40, True), (41, 40, False), (40, 41, False)])
 def test_final_punctuation_pause_respects_base_reading_speed_on_both_sides(left_length, right_length, splits):
     source = alignment([(["a" * (left_length - 1) + ",", "b" * right_length], [(0, 2000), (3500, 5500)])])
-    assert len(build(source).chunks) == (2 if splits else 1)
+    analyzer = Analyzer(scores=((1, "attachment.nominal-of"),))
+    assert len(build(source, analyzer).chunks) == (2 if splits else 1)
 
 
 @pytest.mark.parametrize(("speaker", "explicit_change", "merges"), [
@@ -665,7 +758,7 @@ def test_final_punctuation_pause_runs_after_complete_sentence_merging(speaker, e
     if explicit_change:
         first, second = source.sentences
         source = replace(source, sentences=(replace(first, boundary_source=BoundarySource.SPEAKER_CHANGE), second))
-    plan = build(source)
+    plan = build(source, Analyzer(scores=((1, "attachment.nominal-of"),)))
     assert [chunk.word_ids for chunk in plan.chunks] == (
         [("w1", "w2", "w3")] if merges else [("w1",), ("w2",), ("w3",)]
     )
@@ -947,7 +1040,7 @@ def test_one_boundary_with_multiple_structural_labels_is_charged_once():
     score = evaluate_partition(source.words, (source.words[:1], source.words[1:]), analysis)
     assert score[:2] == (1, 0)
     assert score[4:7] == (0, 0, 0)
-    assert score[10] == 0  # Neither punctuation nor a long gap buys back the dependency.
+    assert score[SCORE_FIELDS.index("negative_pause_reward")] == 0  # Neither punctuation nor a long gap buys back the dependency.
 
 
 def test_cue_mixing_a_dependent_tail_and_new_statement_is_worse_than_three_cues():
@@ -984,7 +1077,7 @@ def test_micro_gap_differences_in_same_actual_frame_band_do_not_decide():
                                  tuple(range(0, source.audio_duration_ms * 1000, 40000)))
         scores.append(evaluate_partition(source.words, (source.words[:1], source.words[1:]), typed(source.words), media))
     assert scores[0] == scores[1]
-    assert scores[0][10] == -1
+    assert scores[0][SCORE_FIELDS.index("negative_pause_reward")] == -1
 
 
 def test_pause_reward_uses_real_frames_not_ms_and_never_rewards_an_unverified_gap():
@@ -992,8 +1085,8 @@ def test_pause_reward_uses_real_frames_not_ms_and_never_rewards_an_unverified_ga
     analysis = typed(source.words)
     irregular = MediaBoundaryDTO("b" * 64, source.audio_duration_ms, (0, 1000000, 1100000, 1200000))
     parts = (source.words[:1], source.words[1:])
-    assert evaluate_partition(source.words, parts, analysis, irregular)[10] == 0
-    assert evaluate_partition(source.words, parts, analysis, MediaBoundaryDTO("b" * 64, source.audio_duration_ms, None))[10] == 0
+    for media in (irregular, MediaBoundaryDTO("b" * 64, source.audio_duration_ms, None)):
+        assert evaluate_partition(source.words, parts, analysis, media)[SCORE_FIELDS.index("negative_pause_reward")] == 0
 
 
 def test_relative_pause_mad_needs_eight_samples_nonzero_spread_and_is_capped():
@@ -1032,7 +1125,37 @@ def test_malformed_or_duplicate_typed_boundary_fails_instead_of_silently_scoring
             _split_sentence(source.words, SyntaxAnalysis(boundaries, ()), ())
 
 
-def exhaustive_oracle(words, *, strong=(), forbidden=(), grades=None, reading=True, rhythm=True):
+@pytest.mark.parametrize("depths", [(1,), (1, 2, 3), (1, -1), (1, True), (1, 1.5)])
+def test_invalid_lca_depth_for_canonical_word_gaps_is_rejected(depths):
+    words = alignment([(["we", "can", "run"], [(0, 1000), (1000, 2000), (2000, 3000)])]).words
+    with pytest.raises(ValueError):
+        _split_sentence(words, replace(typed(words), lca_depth=depths), ())
+
+
+def test_shallower_lca_breaks_same_grade_ties_before_rhythm_but_after_pause_reward():
+    words = alignment([(["x" * n for n in (18, 28, 38)], [(0, 1200), (1200, 3100), (3500, 5800)])]).words
+    media = MediaBoundaryDTO("b" * 64, 6000, tuple(range(0, 6000000, 40000)))
+    pp = typed(words, {1: ("phrase.preposition",), 2: ("phrase.preposition",)})
+    shallow = replace(pp, lca_depth=(1, 5))
+    balanced = (words[:2], words[2:])
+    assert _split_sentence(words, pp, ()) == balanced
+    assert _split_sentence(words, shallow, ()) == (words[:1], words[1:])
+    assert _split_sentence(words, shallow, (), stanza_media=media) == balanced
+    comma = replace(typed(words, {1: ("phrase.preposition",), 2: ("punctuation",)}), lca_depth=(1, 5))
+    assert _split_sentence(words, comma, ()) == balanced
+
+
+def test_shallow_connector_after_cannot_win_a_tie_against_deeper_strong_dependency():
+    words = alignment([(["x" * 30] * 3, [(0, 2000), (2000, 4000), (4000, 6000)])]).words
+    analysis = replace(typed(words, {1: ("connector.after",), 2: ("subject.predicate",)}), lca_depth=(1, 6))
+    scorer = _PartitionScorer(words, analysis, None)
+    depth = SCORE_FIELDS.index("lca_depth")
+    assert scorer.cost(1, 3, 0)[depth] > sum(analysis.lca_depth)
+    assert scorer.cost(2, 3, 0)[depth] == 6
+    assert _split_sentence(words, analysis, ()) == (words[:2], words[2:])
+
+
+def exhaustive_oracle(words, *, strong=(), forbidden=(), grades=None, depths=(), reading=True, rhythm=True):
     """Independent small-input specification: enumerate every partition, not DP costs."""
     from itertools import product
 
@@ -1055,7 +1178,8 @@ def exhaustive_oracle(words, *, strong=(), forbidden=(), grades=None, reading=Tr
                  0, sum(duration < 834 for duration in durations),
                  sum(max(0, 834 - duration) for duration in durations),
                  sum(grade == 3 for grade in ordinary), sum(grade == 2 for grade in ordinary),
-                 sum(grade == 1 for grade in ordinary), sum(value > 0 for value in excess), sum(excess), len(cuts), 0,
+                 sum(grade == 1 for grade in ordinary), sum(value > 0 for value in excess), sum(excess), 0, len(cuts), 0,
+                 sum(depths[cut - 1] for cut in cuts[:-1]) if depths else 0,
                  sum(abs(a - b) for a, b in zip(lengths, lengths[1:])) if rhythm else 0,
                  sum(length * length for length in lengths), cuts)
         choices.append((score, cuts))
@@ -1073,10 +1197,12 @@ def test_second_order_dp_matches_independent_exhaustive_oracle(reading, rhythm):
         analysis = typed(source.words, {1: ("punctuation",), 2: ("predicate.complement",),
                                          4: ("ordinary",), 5: ("clause.interrogative",), 6: ("phrase.preposition",)},
                          protections=(ProtectedSpanDTO("w3", "w4", "confirmed-name"),))
+        depths = (4, 1, 6, 3, 2, 1, 3)
+        analysis = replace(analysis, lca_depth=depths)
         parts = _split_sentence(source.words, analysis, (), use_gap=False,
                                 use_reading=reading, use_rhythm=rhythm)
-        oracle, cuts = exhaustive_oracle(source.words, strong=(2,), forbidden=(3,), grades={1: 1, 4: 3, 6: 3},
-                                        reading=reading, rhythm=rhythm)
+        oracle, cuts = exhaustive_oracle(source.words, strong=(2,), forbidden=(3,), grades={1: 1, 4: 3, 6: 2},
+                                        depths=depths, reading=reading, rhythm=rhythm)
         assert evaluate_partition(source.words, parts, analysis, use_gap=False,
                                   use_reading=reading, use_rhythm=rhythm) == oracle
         assert tuple(sum(len(part) for part in parts[:n]) for n in range(1, len(parts) + 1)) == cuts
@@ -1094,7 +1220,8 @@ def test_rhythm_counterexample_requires_the_previous_cue_in_dp_state():
     # suffix-internal balance favors (2,3,3), but its incoming transition is worse.
     first_order_trap = (source.words[:2], source.words[2:5], source.words[5:])
     wrong = evaluate_partition(source.words, first_order_trap, analysis, use_gap=False, use_reading=False)
-    assert score[11] == 32 < wrong[11] == 35
+    rhythm = SCORE_FIELDS.index("adjacent_character_rhythm")
+    assert score[rhythm] == 32 < wrong[rhythm] == 35
 
 
 def test_three_frame_gap_is_neutral_even_when_relative_mad_z_is_high():
@@ -1138,7 +1265,9 @@ def test_long_soft_dependency_remains_a_legal_candidate_when_capacity_requires_i
                                      2: ("clause.relative", "evidence.relative.no-comma")})
     parts = _split_sentence(source.words, analysis, ())
     assert tuple(len(part) for part in parts) == (1, 1, 1)
-    assert evaluate_partition(source.words, parts, analysis)[0] == 2
+    score = dict(zip(SCORE_FIELDS, evaluate_partition(source.words, parts, analysis)))
+    assert score["high_impact_events"] == 1
+    assert score["ordinary_grade1_count"] == 1
 
 
 def test_new_statement_prefix_and_subject_predicate_at_same_cut_are_one_event():
@@ -1195,7 +1324,7 @@ def cut_interaction_oracle(words, statements, strong=(), general=(), *, grades=N
                  sum(level == 1 for level in levels), sum(duration < 834 for duration in durations),
                  sum(max(0, 834 - duration) for duration in durations),
                  sum(grade == 3 for grade in ordinary), sum(grade == 2 for grade in ordinary),
-                 sum(grade == 1 for grade in ordinary), sum(value > 0 for value in excess), sum(excess), len(lengths), 0,
+                 sum(grade == 1 for grade in ordinary), sum(value > 0 for value in excess), sum(excess), 0, len(lengths), 0, 0,
                  sum(abs(a - b) for a, b in zip(lengths, lengths[1:])) if rhythm else 0,
                  sum(length * length for length in lengths), cuts[1:])
         choices.append((score, cuts))
@@ -1204,8 +1333,7 @@ def cut_interaction_oracle(words, statements, strong=(), general=(), *, grades=N
 
 @pytest.mark.parametrize("reading,rhythm", [(True, True), (True, False), (False, True), (False, False)])
 @pytest.mark.parametrize("general_relation", [
-    "noun.clause", "attachment.nominal-of", "attachment.coordination", "attachment.scope",
-    "attachment.frequency", "attachment.temporal", "attachment.adjectival",
+    "noun.clause", "attachment.nominal-of", "attachment.coordination", "attachment.adjectival",
 ])
 def test_second_order_dp_matches_cut_interaction_oracle_without_global_dedup_sets(reading, rhythm, general_relation):
     import random
@@ -1219,7 +1347,7 @@ def test_second_order_dp_matches_cut_interaction_oracle_without_global_dedup_set
                                          6: (general_relation,), 7: ("phrase.preposition",)},
                          spans=tuple(SyntaxSpan(first, last, "statement") for first, last in statements))
         oracle, cuts = cut_interaction_oracle(source.words, statements, strong=(3,), general=(6,),
-                                               grades={1: 1, 4: 3, 7: 3}, reading=reading, rhythm=rhythm)
+                                               grades={1: 1, 4: 3, 7: 2}, reading=reading, rhythm=rhythm)
         parts = _split_sentence(source.words, analysis, (), use_gap=False,
                                 use_reading=reading, use_rhythm=rhythm)
         assert evaluate_partition(source.words, parts, analysis, use_gap=False,
@@ -1285,10 +1413,18 @@ def test_s16_shape_owned_and_allows_future_assuming_without_a_false_mixing_charg
     assert evaluate_partition(source.words, bad, analysis)[0] == 1
 
 
-def test_unknown_and_unpunctuated_preposition_boundaries_use_ordinary_grade_three():
+@pytest.mark.parametrize("obsolete", ["attachment.scope", "attachment.frequency", "attachment.temporal"])
+def test_retired_lexical_attachments_no_longer_influence_ranking(obsolete):
+    assert _structural_level((obsolete,)) == 0
+    assert _ordinary_grade((obsolete,)) == 3
+
+
+def test_bare_prepositions_rank_between_punctuation_and_ordinary_boundaries():
     assert _ordinary_grade(("ordinary",)) == 3
     assert _ordinary_grade(("unrecognised.evidence",)) == 3
-    assert _ordinary_grade(("phrase.preposition",)) == 3
+    assert _ordinary_grade(("phrase.preposition",)) == 2
+    assert _ordinary_grade(("subject.predicate.long-np",)) == 1
+    assert _ordinary_grade(("phrase.preposition", "punctuation")) == 1
     assert _ordinary_grade(("punctuation",)) == 1
     assert _ordinary_grade(("clause.independent",)) == 0
     # A known dependency remains in its independent structural tier, not this grade.
@@ -1310,7 +1446,7 @@ def test_punctuated_adverbial_attachment_returns_the_cut_to_the_comma(left, righ
                        for n, token in enumerate(tokens[:-1], 1) if token.endswith(","))
     analysis = SyntaxAnalysis(boundaries, ())
     assert _structural_level(relations) == 0
-    assert _ordinary_grade(relations) == 2
+    assert _ordinary_grade(relations) == 1
     assert _split_sentence(words, analysis, ()) == (words[:cut], words[cut:])
 
 
@@ -1333,7 +1469,6 @@ def test_adverbial_clause_conflict_uses_the_good_boundary_rank(left, right, punc
 
 @pytest.mark.parametrize("extra_relations", [
     ("connector.after",), ("subject.predicate",), ("noun.infinitive",),
-    ("clause.relative", "evidence.relative.no-comma"),
 ])
 def test_adverbial_clause_conflict_still_preserves_other_strong_relations(extra_relations):
     words = alignment([(["and", "if", "we", "can"], [(n * 1000, (n + 1) * 1000) for n in range(4)])]).words
@@ -1345,8 +1480,7 @@ def test_adverbial_clause_conflict_still_preserves_other_strong_relations(extra_
 
 
 @pytest.mark.parametrize("relation", [
-    "attachment.quantity", "attachment.nominal-of", "attachment.coordination", "attachment.scope",
-    "attachment.frequency", "attachment.temporal", "attachment.adjectival", "noun.clause",
+    "attachment.quantity", "attachment.nominal-of", "attachment.coordination", "attachment.adjectival", "noun.clause",
 ])
 def test_level_one_relations_survive_a_punctuated_adverbial_downgrade(relation):
     assert _structural_level((relation, "punctuation", "attachment.adverbial",
@@ -1354,9 +1488,8 @@ def test_level_one_relations_survive_a_punctuated_adverbial_downgrade(relation):
 
 
 @pytest.mark.parametrize("tokens,relations,level", [
-    (("people", "who", "invest"), ("clause.relative", "evidence.relative.no-comma"), 2),
-    (("people,", "who", "invest"), ("clause.relative", "punctuation"), 1),
-    (("people,", "who", "invest"), ("clause.relative", "evidence.relative.comma"), 1),
+    (("people", "who", "invest"), ("clause.relative", "evidence.relative.subject-embedded"), 1),
+    (("people,", "who", "invest"), ("clause.relative", "evidence.relative.subject-embedded", "punctuation"), 1),
     (("works", "quite", "well"), ("attachment.adverbial",), 1),
     (("and,", "very", "quickly"), ("attachment.adverbial", "connector.after", "punctuation"), 2),
     (("said,", "that", "works"), ("predicate.complement", "punctuation"), 2),
@@ -1370,25 +1503,30 @@ def test_weak_attachment_rules_require_the_right_evidence_and_preserve_strong_re
     )
 
 
-@pytest.mark.parametrize("soft_relations", [
-    ("attachment.adverbial",), ("clause.relative", "evidence.relative.comma"),
+@pytest.mark.parametrize("relations,grade", [
+    (("clause.relative", "evidence.relative.no-comma"), 1),
+    (("clause.relative", "evidence.relative.comma", "punctuation"), 0),
+    (("attachment.adverbial", "punctuation"), 1),
 ])
-def test_punctuated_soft_attachment_scores_between_punctuation_and_ordinary(soft_relations):
+def test_non_subject_relative_and_punctuated_adverbial_are_high_boundaries(relations, grade):
+    assert _structural_level(relations) == 0
+    assert _ordinary_grade(relations) == grade
+
+
+def test_bare_pp_scores_between_punctuation_and_ordinary():
     tokens = "Look again, even, here for five years.".split()
     times = [(0, 833), *((n * 1000, (n + 1) * 1000) for n in range(1, len(tokens)))]
     words = alignment([(tokens, times)]).words
     analysis = typed(words, {1: ("clause.independent",), 2: ("punctuation",),
-                             3: ("punctuation", *soft_relations), 4: ("ordinary",),
+                             3: ("phrase.preposition",), 4: ("ordinary",),
                              5: ("attachment.quantity",), 6: ("predicate.complement",)})
-    short, punctuation, soft, ordinary, level_one, level_two = (
+    short, punctuation, pp, ordinary, level_one, level_two = (
         evaluate_partition(words, (words[:cut], words[cut:]), analysis) for cut in range(1, len(words))
     )
-    assert punctuation < soft < ordinary < short < level_one < level_two
+    assert punctuation < pp < ordinary < short < level_one < level_two
 
 
 def test_better_ordinary_syntax_can_win_over_lower_cps_burden_without_disabling_cps():
-    from srt_processing.domain.chunking_policy import SCORE_FIELDS
-
     source = alignment([(["x" * 30] * 3, [(0, 2000), (2010, 3010), (3430, 5430)])])
     analysis = typed(source.words, {1: ("phrase.preposition",), 2: ("punctuation",)})
     syntax_good = (source.words[:2], source.words[2:])
@@ -1407,9 +1545,7 @@ def test_cps_is_still_a_tiebreaker_when_the_syntax_tiers_are_equal():
     assert _split_sentence(source.words, analysis, (), use_gap=False) == (source.words[:1], source.words[1:])
 
 
-def test_one_ordinary_unknown_cut_need_not_lose_to_three_prepositional_fragments():
-    from srt_processing.domain.chunking_policy import SCORE_FIELDS
-
+def test_two_bare_pp_cuts_outrank_one_ordinary_cut_but_not_by_fragmenting_every_word():
     source = alignment([(["x" * 30] * 4, [(n * 2000, (n + 1) * 2000) for n in range(4)])])
     analysis = typed(source.words, {1: ("phrase.preposition",), 2: ("ordinary",), 3: ("phrase.preposition",)})
     coherent = (source.words[:2], source.words[2:])
@@ -1418,12 +1554,12 @@ def test_one_ordinary_unknown_cut_need_not_lose_to_three_prepositional_fragments
     assert dict(zip(SCORE_FIELDS, score))["ordinary_grade3_count"] == 1
     assert dict(zip(SCORE_FIELDS, score))["ordinary_grade2_count"] == 0
     assert score < evaluate_partition(source.words, fragments, analysis, use_gap=False)
-    assert _split_sentence(source.words, analysis, (), use_gap=False) == coherent
+    pp_cuts = (source.words[:1], source.words[1:3], source.words[3:])
+    assert evaluate_partition(source.words, pp_cuts, analysis, use_gap=False) < score
+    assert _split_sentence(source.words, analysis, (), use_gap=False) == pp_cuts
 
 
 def test_interrogative_entry_is_low_and_uses_the_unchanged_ordered_fields():
-    from srt_processing.domain.chunking_policy import SCORE_FIELDS, chunking_policy
-
     source = alignment([(["Question,", "would"], [(0, 1000), (1160, 2160)])])
     media = MediaBoundaryDTO("b" * 64, source.audio_duration_ms,
                              tuple(range(0, source.audio_duration_ms * 1000, 40000)))
@@ -1470,7 +1606,7 @@ def test_unannotated_verbal_or_other_preposition_boundary_is_not_a_nominal_attac
     analysis = typed(source.words, {1: ("phrase.preposition",)})
     score = evaluate_partition(source.words, (source.words[:1], source.words[1:]), analysis)
     assert score[:2] == (0, 0)
-    assert score[4:7] == (1, 0, 0)
+    assert score[4:7] == (0, 1, 0)
 
 
 def test_long_nominal_of_attachment_is_still_a_legal_soft_cut_when_capacity_requires_it():
@@ -1483,8 +1619,7 @@ def test_long_nominal_of_attachment_is_still_a_legal_soft_cut_when_capacity_requ
 
 
 @pytest.mark.parametrize("relation", [
-    "attachment.coordination", "attachment.scope", "attachment.frequency", "attachment.temporal",
-    "attachment.adjectival",
+    "attachment.coordination", "attachment.adjectival",
 ])
 def test_local_unit_attachment_is_one_general_event_and_never_overrides_strong_evidence(relation):
     source = alignment([(["left", "right"], [(0, 1000), (1160, 2160)])])
@@ -1498,8 +1633,7 @@ def test_local_unit_attachment_is_one_general_event_and_never_overrides_strong_e
 
 
 @pytest.mark.parametrize("relation", [
-    "attachment.coordination", "attachment.scope", "attachment.frequency", "attachment.temporal",
-    "attachment.adjectival",
+    "attachment.coordination", "attachment.adjectival",
 ])
 def test_local_soft_attachment_does_not_become_a_long_hard_protection(relation):
     source = alignment([(["x" * 50] * 3, [(n * 2000, n * 2000 + 1800) for n in range(3)])])

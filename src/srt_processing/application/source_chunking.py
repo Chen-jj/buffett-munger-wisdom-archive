@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from time import monotonic
 from pathlib import Path
 
 from archive_core.application import build_asset_workspace
@@ -12,9 +13,10 @@ from archive_core.interfaces.bilingual import (
     ArtifactEvidenceDTO, MediaBoundaryDTO, SourceChunkPlanDTO, StageManifestDTO,
 )
 from archive_core.interfaces.transcription import SourceAlignmentDTO
-from srt_processing.domain.chunking import ConstituencyAnalyzer, build_source_chunks, chunk_issues, reading_budget
+from srt_processing.domain.chunking import ConstituencyAnalyzer, analyze_sentences, build_source_chunks, chunk_issues, reading_budget
 from srt_processing.domain.chunking_policy import chunking_policy
-from .ports import Clock, SubtitleArtifactStore
+from .pause_lead import preprocess
+from .ports import Clock, PauseLeadPreprocessor, SubtitleArtifactStore
 
 
 def metadata_bytes(value) -> bytes:
@@ -23,7 +25,8 @@ def metadata_bytes(value) -> bytes:
 
 class SourceChunkingWorkflow:
     def __init__(self, *, artifacts: SubtitleArtifactStore, analyzer: ConstituencyAnalyzer,
-                 clock: Clock, output_root: str):
+                 clock: Clock, output_root: str, preprocessor: PauseLeadPreprocessor):
+        self.preprocessor = preprocessor
         self.artifacts, self.analyzer, self.clock = artifacts, analyzer, clock
         self.output_root = output_root
 
@@ -65,12 +68,14 @@ class SourceChunkingWorkflow:
             raise ValueError("media/transcription source chain mismatch")
         identity = {"policy": chunking_policy(), "analyzer": dict(self.analyzer.identity),
                     "confirmed_protections": [span.to_dict() for span in command.confirmed_protections]}
+        identity["pause_lead"] = dict(self.preprocessor.identity)
         output_names = ("source_chunks", "report", "manifest")
         existing = [self.artifacts.exists(paths[name]) for name in output_names]
         if any(existing) and not command.overwrite:
             if not all(existing):
                 raise FileExistsError("partial source chunking output set")
             manifest = StageManifestDTO.from_dict(json.loads(self.artifacts.read_bytes(paths["manifest"])))
+            identity["pause_cache_keys"] = manifest.to_dict()["identity"].get("pause_cache_keys")
             if (manifest.stage != "source_chunking" or manifest.asset_id != command.asset_id
                     or manifest.inputs != evidence or metadata_bytes(manifest.to_dict()["identity"]) != metadata_bytes(identity)
                     or set(manifest.outputs) != {"source_chunks", "report"}):
@@ -81,19 +86,26 @@ class SourceChunkingWorkflow:
                     raise FileExistsError("source chunking output evidence conflict")
             plan = SourceChunkPlanDTO.from_dict(json.loads(self.artifacts.read_bytes(paths["source_chunks"])))
             plan.validate_against_alignment(alignment)
-            if (plan.asset_id != command.asset_id or plan.source_alignment_sha256 != evidence["source_alignment"].sha256 or plan.media != media
+            if (identity["pause_cache_keys"] != [row["cache_key"] for row in plan.pause_lead_records]
+                    or plan.asset_id != command.asset_id or plan.source_alignment_sha256 != evidence["source_alignment"].sha256 or plan.media != media
                     or metadata_bytes(plan.to_dict()["policy"]) != metadata_bytes(identity["policy"])
                     or metadata_bytes(plan.to_dict()["analyzer"]) != metadata_bytes(identity["analyzer"])):
                 raise FileExistsError("source chunking plan identity conflict")
             report = json.loads(self.artifacts.read_bytes(paths["report"]))
-            if report != chunking_report(plan):
+            if report != chunking_report(plan, identity["pause_lead"]):
                 raise FileExistsError("source chunking report conflict")
             return "reused", paths, plan, 0
+        analyses = analyze_sentences(alignment, self.analyzer)
+        started = monotonic()
+        records, calls, hits = preprocess(alignment, analyses, self.preprocessor, self.artifacts, workspace)
+        elapsed_ms = round((monotonic() - started) * 1000)
+        identity["pause_cache_keys"] = [row["cache_key"] for row in records]
         plan = build_source_chunks(asset_id=command.asset_id, alignment=alignment,
                                    source_alignment_sha256=evidence["source_alignment"].sha256,
                                    media=media, analyzer=self.analyzer,
+                                   analyses=analyses, pause_lead_records=records,
                                    confirmed_protections=command.confirmed_protections)
-        payloads = {"source_chunks": metadata_bytes(plan.to_dict()), "report": metadata_bytes(chunking_report(plan))}
+        payloads = {"source_chunks": metadata_bytes(plan.to_dict()), "report": metadata_bytes(chunking_report(plan, identity["pause_lead"]))}
         staged = {}
         for name, data in payloads.items():
             staged[name] = self.artifacts.stage_bytes(paths[name], data)
@@ -104,7 +116,9 @@ class SourceChunkingWorkflow:
                    for name, data in payloads.items()}
         manifest = StageManifestDTO(stage="source_chunking", asset_id=command.asset_id, inputs=evidence,
                                     outputs=outputs, identity=identity, completed_at=self.clock.now_utc(),
-                                    execution={"analyzer_calls": len(plan.analyzed_sentence_ids), "writes": 3})
+                                    execution={"analyzer_calls": len(plan.analyzed_sentence_ids), "writes": 3,
+                                               "preprocessor_calls": calls, "pause_cache_hits": hits,
+                                               "preprocessor_ms": elapsed_ms})
         for item in evidence.values():
             if self.artifacts.size(item.path) != item.size_bytes or self.artifacts.sha256(item.path) != item.sha256:
                 raise ValueError("source chunking input changed before publication")
@@ -118,7 +132,7 @@ class SourceChunkingWorkflow:
         return "succeeded", paths, plan, len(plan.analyzed_sentence_ids)
 
 
-def chunking_report(plan: SourceChunkPlanDTO) -> dict:
+def chunking_report(plan: SourceChunkPlanDTO, pause_identity: dict) -> dict:
     findings = []
     for position, chunk in enumerate(plan.chunks):
         duration = chunk.base_end_ms - chunk.start_ms
@@ -130,6 +144,11 @@ def chunking_report(plan: SourceChunkPlanDTO) -> dict:
         for issue in chunk.issues:
             findings.append({"severity": "warning", "code": issue, "chunk_id": chunk.id,
                              "characters": len(chunk.english_text), "duration_ms": duration})
-    return {"schema_version": "subtitle.source-chunking-report.v1", "status": "succeeded",
+    for record in plan.pause_lead_records:
+        if record["warning"]:
+            findings.append({"severity": "warning", "code": record["warning"], "sentence_id": record["id"]})
+    return {"schema_version": "subtitle.source-chunking-report.v2", "status": "succeeded",
+            "pause_lead_identity": pause_identity,
+            "pause_lead": [dict(record) for record in plan.pause_lead_records],
             "chunk_count": len(plan.chunks), "analyzed_sentence_ids": list(plan.analyzed_sentence_ids),
             "findings": findings, "warning_count": len(findings), "semantic_review": "not_run"}

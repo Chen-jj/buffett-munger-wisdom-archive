@@ -233,8 +233,9 @@ class BilingualPostprocessingWorkflow:
                     raise ValueError("final draft initial translation fingerprint differs")
                 if dict(draft.policy) != dict(chunks.policy, **draft_policy):
                     raise ValueError("final draft policy differs")
-                saved_groups = tuple(Group(cue.word_ids, cue.chinese_text, cue.initial_chunk_ids,
-                                           cue.chinese_display_group_id) for cue in draft.cues)
+                saved_groups = tuple(Group.from_source(
+                    chunks, cue.word_ids, cue.chinese_text, cue.initial_chunk_ids, cue.chinese_display_group_id,
+                ) for cue in draft.cues)
                 if final_cues(saved_groups, alignment, chunks.media, chunks.policy) != draft.cues:
                     raise ValueError("final timing is not the exact authoritative rule projection")
                 expected_diagnostics = self._diagnostics(saved_groups, alignment, chunks)
@@ -259,7 +260,7 @@ class BilingualPostprocessingWorkflow:
             )
 
         initial_groups = tuple(
-            Group(chunk.word_ids, text.translated_text, (chunk.id,))
+            Group.from_source(chunks, chunk.word_ids, text.translated_text, (chunk.id,))
             for chunk, text in zip(chunks.chunks, translated.chunks, strict=True)
         )
         glossary = resource.glossary if resource else None

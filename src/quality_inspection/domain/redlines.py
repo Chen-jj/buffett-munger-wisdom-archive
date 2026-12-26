@@ -10,7 +10,7 @@ from itertools import pairwise
 import re
 from unicodedata import normalize
 
-from archive_core.interfaces.bilingual import chinese_display_groups
+from archive_core.interfaces.bilingual import chinese_display_groups, validate_lead_omissions
 from archive_core.interfaces.review import ReviewDecisionsDTO
 from archive_core.interfaces.subtitle_text import (
     V6_STYLE_CODES,
@@ -139,9 +139,24 @@ def evaluate_r1_source_integrity(
                                     row, cue=False))
     findings.extend(_r1_sequence(aligned_entries, source_words, "alignment.words", "word"))
 
+    positions = {identifier: index for index, identifier in enumerate(source_words)}
+    leading = ()
+    if "omitted_word_ranges" in chunks_data:
+        try:
+            omissions = validate_lead_omissions(
+                chunks_data["omitted_word_ranges"],
+                {_text(s.get("first_word_id")): s.get("last_word_id")
+                 for s in _array(alignment_data.get("sentences")) if isinstance(s, dict)},
+                {identifier: _time(row) for identifier, row in source_words.items()},
+            )
+            leading = tuple((ids, "source_chunks.omitted_word_ranges", source_words.get(ids[0], {}))
+                            for ids in omissions)
+        except ValueError as error:
+            findings.append(_at_row("R1", "invalid_omission", str(error), {}, cue=False))
     chunks = tuple(_r1_rows("source_chunks", chunks_data, "chunks", findings))
     chunk_ranges = _r1_ranges(chunks, source_words, findings, cue=False)
-    entries = ((word_id, location, row) for ids, location, row in chunk_ranges for word_id in ids)
+    covered = merge(chunk_ranges, leading, key=lambda entry: positions.get(entry[0][0], len(positions)))
+    entries = ((word_id, location, row) for ids, location, row in covered for word_id in ids)
     findings.extend(_r1_sequence(entries, source_words, "source_chunks.chunks", "word"))
 
     source_chunks = {}
@@ -166,8 +181,7 @@ def evaluate_r1_source_integrity(
                           source_words, findings, cue=True)
     omitted = _r1_ranges(_r1_rows("final_bilingual_draft", draft_data, "omitted_cues", findings, optional=True),
                          source_words, findings, cue=False)
-    positions = {identifier: index for index, identifier in enumerate(source_words)}
-    combined = merge(rendered, omitted, key=lambda entry: positions.get(entry[0][0], len(positions)))
+    combined = merge(rendered, omitted, leading, key=lambda entry: positions.get(entry[0][0], len(positions)))
     entries = ((word_id, location, row) for ids, location, row in combined for word_id in ids)
     findings.extend(_r1_sequence(entries, source_words, "final_bilingual_draft", "word", cue=True))
     return tuple(findings)
@@ -213,6 +227,16 @@ def _display_rows(cues: tuple[dict, ...]) -> tuple[dict, ...]:
 def evaluate_r2_timeline(
     draft_data: dict, duration_ms: int | None, srt_tracks: dict[str, tuple[SrtCueRecord, ...]],
 ) -> tuple[RedlineFinding, ...]:
+    if not srt_tracks and "cues" not in draft_data and draft_data.get("schema_version") == "subtitle.source-chunks.v2":
+        rows = draft_data.get("chunks")
+        if not isinstance(rows, (list, tuple)):
+            return (_at_row("R2", "invalid_sequence", "Source chunks must be an array.", {}, cue=False),)
+        return tuple(_check_timeline(
+            ((f"Source chunk {index}", _text(row.get("id")), _integer(row.get("start_ms")),
+              _integer(row.get("base_end_ms"))) if isinstance(row, dict)
+             else (f"Source chunk {index}", None, None, None) for index, row in enumerate(rows, 1)),
+            duration_ms,
+        ))
     rows = draft_data.get("cues")
     if not isinstance(rows, (list, tuple)):
         findings = [_at_row("R2", "invalid_sequence", "Draft cues must be an array.", {}, cue=False)]

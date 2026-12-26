@@ -12,7 +12,7 @@ from translation.domain.display_merge import (
     evaluate_display_merge, plan_display_merge,
 )
 from translation.domain.postprocessing import (
-    PERMISSION_REVISE_TEXT, V6_SUBTITLE_STYLE_RULES, final_cues, refiner_prompt, trial,
+    Group, PERMISSION_REVISE_TEXT, V6_SUBTITLE_STYLE_RULES, final_cues, refiner_prompt, trial,
 )
 
 
@@ -175,6 +175,20 @@ def test_one_line_can_preserve_a_cross_group_quote_without_invalid_edge_punctuat
         merge(("c1", "c2"), text),
     ]}], measurer, None)
     assert report["fallback_reason"] == expected
+
+
+def test_display_merge_reading_budget_excludes_trimmed_opening_silence():
+    a, k, g = case(("We", "kept", "the", "shares."), ((0, 200), (3200, 3700), (3700, 4100), (4200, 5100)),
+                   ("我们保留了", "股份"), owners=(1,) * 4, chunk_sizes=(3, 1),
+                   duration=6000, frames=range(0, 6000000, 40000))
+    first, second = k.chunks
+    k = replace(k, chunks=(replace(first, source_start_ms=0, start_ms=3200), second))
+    k.validate_against_alignment(a)
+    g = tuple(Group.from_source(k, group.word_ids, group.chinese, group.initial_chunk_ids) for group in g)
+    merged = apply_display_merges(g, [{"merges": [{"chunk_ids": ["c1", "c2"], "after_chinese": "译" * 18}]}])
+    left, right = final_cues(merged, a, k.media, k.policy)
+    assert left.start_ms == 3200 and right.start_ms == 4200
+    assert right.final_end_ms == 5200  # 18 characters at 9 CPS starting at 3200 ms.
 
 
 @pytest.mark.parametrize("first_end,last_start,last_end,length,expected_first,expected_last", [

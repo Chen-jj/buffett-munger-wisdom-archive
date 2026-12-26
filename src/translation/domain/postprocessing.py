@@ -49,6 +49,15 @@ class Group:
     chinese: str
     initial_chunk_ids: tuple[str, ...]
     chinese_display_group_id: str | None = None
+    display_start_ms: int | None = None
+
+    @classmethod
+    def from_source(cls, chunks, word_ids, chinese, initial_chunk_ids, chinese_display_group_id=None):
+        # After a recut only the group retaining the trimmed first word inherits its display start.
+        source = chunks.chunks[_position(initial_chunk_ids[0])]
+        trimmed = source.source_start_ms is not None and source.word_ids[0] == word_ids[0]
+        return cls(word_ids, chinese, initial_chunk_ids, chinese_display_group_id,
+                   source.start_ms if trimmed else None)
 
 
 def attach_opening_quotes(groups, alignment):
@@ -198,7 +207,8 @@ def sentence_ids(group, alignment):
 
 def anchored(group, alignment):
     selected = tuple(alignment.words[_position(wid)] for wid in group.word_ids)
-    return selected[0].start_ms, selected[-1].end_ms, reconstruct_sentence_text(selected)
+    start = selected[0].start_ms if group.display_start_ms is None else group.display_start_ms
+    return start, selected[-1].end_ms, reconstruct_sentence_text(selected)
 
 
 def trial(groups, alignment, media, policy):
@@ -919,7 +929,7 @@ def _parse_boundary_revision(output, window, decision, old_groups, alignment, ch
             raise ValueError("boundary change affects a locked or untargeted chunk")
         if old_group is not None and chinese != old_group.chinese and not set(initial_chunk_ids) <= text_ids:
             raise ValueError("text change affects a locked or untargeted chunk")
-        group = Group(words, chinese, initial_chunk_ids)
+        group = Group.from_source(chunks, words, chinese, initial_chunk_ids)
         if not merge_allowed(group, alignment, chunks.policy, chunks=chunks):
             raise ValueError("prohibited merge across sentence, section, speaker or original sentence gap")
         proposed.append(group)

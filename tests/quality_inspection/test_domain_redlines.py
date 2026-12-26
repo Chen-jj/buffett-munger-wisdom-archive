@@ -94,6 +94,36 @@ def test_r1_accepts_current_artifact_chain(artifacts):
     assert evaluate_r1_source_integrity(*artifacts) == ()
 
 
+def test_r1_accounts_for_pre_chunk_omissions_once_across_chunks_and_draft(artifacts):
+    alignment, chunks, translation, draft = artifacts
+    alignment["words"][1].update(start_ms=3000, end_ms=3400)
+    alignment["words"][2].update(start_ms=4000, end_ms=5000)
+    chunks["omitted_word_ranges"] = [["w1", "w2"]]
+    chunks["chunks"].pop(0)
+    translation["chunks"].pop(0)
+    draft["cues"] = draft["cues"][2:]
+    assert not evaluate_r1_source_integrity(*artifacts)
+    draft["omitted_cues"].append({"word_ids": ["w1", "w2"], "english_text": "We agree."})
+    assert any(f.code == "duplicate_word" for f in evaluate_r1_source_integrity(*artifacts))
+
+
+@pytest.mark.parametrize("ranges", [None, "w1", [[]], [["w2"]], [["w1", "w2"]], [["w9"]]])
+def test_r1_rejects_invalid_or_unpaused_omissions(artifacts, ranges):
+    artifacts[1]["omitted_word_ranges"] = ranges
+    assert any(f.code == "invalid_omission" for f in evaluate_r1_source_integrity(*artifacts))
+
+
+def test_r2_uses_trimmed_display_start_and_rejects_overlaps_and_empty_windows():
+    trimmed = {"id": "k2", "source_start_ms": 900, "start_ms": 4000, "base_end_ms": 5000}
+    plan = {"schema_version": "subtitle.source-chunks.v2",
+            "chunks": [{"id": "k1", "start_ms": 100, "base_end_ms": 900}, trimmed]}
+    assert not evaluate_r2_timeline(plan, 5000, {})
+    trimmed["start_ms"] = 5000
+    assert [f.code for f in evaluate_r2_timeline(plan, 5000, {})] == ["nonpositive_duration"]
+    trimmed["start_ms"] = 800
+    assert [f.code for f in evaluate_r2_timeline(plan, 5000, {})] == ["overlap"]
+
+
 @pytest.mark.parametrize("index", [0, 1, 2])
 def test_r1_accepts_omitted_cues_interleaved_by_source_order(artifacts, index):
     _omit(artifacts[3], index)

@@ -1,5 +1,6 @@
 """Conditional review, guardrail retries and authoritative SRT export through local stores."""
 
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -45,9 +46,14 @@ class ReviewProvider:
 
 
 def prepare_review(tmp_path, words, translations, *responses, frame_timestamps_us=None):
+    inputs = postprocessing_source(words, frame_timestamps_us=frame_timestamps_us)
+    return prepare_review_inputs(tmp_path, inputs, translations, *responses)
+
+
+def prepare_review_inputs(tmp_path, inputs, translations, *responses):
     initial, command, _, workspace = prepared(
         tmp_path,
-        inputs=postprocessing_source(words, frame_timestamps_us=frame_timestamps_us),
+        inputs=inputs,
         provider=Provider(translations),
     )
     assert initial.handle(command).status == "succeeded"
@@ -82,6 +88,38 @@ def assert_initial_cues_preserved(workspace, draft):
         for chunk, translation in zip(chunks, translations, strict=True)
     ]
     assert draft["omitted_cues"] == []
+
+
+def test_trimmed_display_start_survives_draft_publication_and_reuse(tmp_path):
+    alignment, plan = postprocessing_source((
+        ("We", 0, 240, 1, 1), ("kept", 3200, 3600, 1, 1),
+        ("the", 3600, 3800, 1, 1), ("shares.", 3800, 4800, 1, 1),
+    ))
+    chunk, = plan.chunks
+    trimmed = replace(chunk, source_start_ms=chunk.start_ms, start_ms=alignment.words[1].start_ms)
+    plan = replace(plan, chunks=(trimmed,))
+    plan.validate_against_alignment(alignment)
+    handler, command, provider, workspace = prepare_review_inputs(
+        tmp_path, (alignment, plan), {"k1": "我们保留了股份"},
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded", outcome
+    draft = read_json(workspace, "final_bilingual_draft.json")
+    assert_initial_cues_preserved(workspace, draft)
+    assert draft["cues"][0]["start_ms"] == 3200
+    assert handler.handle(command).status == "reused"
+    assert handler.verify(command).status == "reused"
+    assert provider.calls == []
+
+    codec = Pysubs2SrtCodec()
+    exporter = build_srt_processing_handler(output_root=handler.workflow.output_root, codec=codec, clock=Clock())
+    export = exporter.handle(SrtProcessingCommand(command.asset_id, outcome.manifest_path))
+    assert export.status == "succeeded"
+    for path in (export.english_srt_path, export.chinese_srt_path, export.bilingual_srt_path):
+        cue, = codec.decode(Path(path).read_bytes())
+        assert (cue.start_ms, cue.end_ms) == (3200, 4800)
 
 
 def test_untriggered_draft_preserves_every_cue_and_reports_reading_warnings(tmp_path):

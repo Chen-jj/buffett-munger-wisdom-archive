@@ -12,7 +12,7 @@ from archive_core.interfaces.transcription import (
     MatchType, TextSource, TimedWordDTO, TimingSource, reconstruct_sentence_text,
 )
 from srt_processing.domain.chunking import SyntaxSpan, _ordinary_grade, _split_sentence, _structural_level
-from srt_processing.infrastructure import stanza_chunking
+from srt_processing.infrastructure import prepare_stanza, stanza_chunking
 
 
 def parse_tree(value):
@@ -100,6 +100,76 @@ def test_coordinated_predicates_keep_pp_internal_protection_but_not_all_vb_pp_ar
     assert 3 not in forbidden(result)
 
 
+def test_lca_depth_uses_canonical_edges_including_joined_clitics_and_punctuation():
+    result = analyze("""(ROOT (S (NP (PRP I)) (VP (VBP 'm) (PP (IN near)
+        (NP (DT the) (NN station)))) (, ,)) (S (NP (PRP you)) (VP (VBP wait))))""",
+        ["I'm", "near", "the", "station,", "you", "wait"])
+    assert result.lca_depth == (2, 3, 4, 0, 1)
+
+
+@pytest.mark.parametrize("obj", ["(PRP them)", "(DT this)"])
+def test_preposition_with_pronominal_object_protects_just_the_core(obj):
+    result = analyze(f"(ROOT (VP (VBD spoke) (PP (TO to) (NP {obj})) (ADVP (RB yesterday))))")
+    assert forbidden(result) == {2}
+    assert result.protected_spans[0].reason == "stanza.preposition-pronoun-core.v1"
+
+
+@pytest.mark.parametrize("particle", ["(PRT (RP up))", "(RP up)"])
+@pytest.mark.parametrize("obj", ["", "(NP (PRP it))"])
+def test_phrasal_verb_accepts_adjacent_particle_or_single_pronoun_object(particle, obj):
+    result = analyze(f"(ROOT (VP (VBD picked) {obj} {particle} (ADVP (RB quickly))))")
+    assert forbidden(result) == ({1, 2} if obj else {1})
+    assert result.protected_spans[0].reason == "stanza.phrasal-verb-particle.v1"
+
+
+@pytest.mark.parametrize("obj", ["(NP (NNS passengers))", "(NP (PRP us) (DT all))", "(ADVP (RB quickly))"])
+def test_particle_protection_does_not_extend_across_an_unrelated_phrase(obj):
+    result = analyze(f"(ROOT (VP (VBD picked) {obj} (PRT (RP up))))")
+    assert not any(span.reason == "stanza.phrasal-verb-particle.v1" for span in result.protected_spans)
+
+
+@pytest.mark.parametrize("subject,verb", [
+    ("(PRP They)", "(VBP agree)"), ("(EX There)", "(VBD were)"), ("(DT That)", "(VBZ is)"),
+])
+def test_short_pronominal_subject_protection(subject, verb):
+    result = analyze(f"(ROOT (S (NP {subject}) (VP {verb} (ADVP (RB here)))))")
+    assert forbidden(result) == {1}
+    assert result.protected_spans[0].reason == "stanza.pronoun-subject-verb.v1"
+
+
+@pytest.mark.parametrize("subject", ["(DT This)", "(NNP Sam)", "(DT The) (NN child)"])
+def test_short_subject_without_pronoun_or_demonstrative_copula_stays_soft(subject):
+    result = analyze(f"(ROOT (S (NP {subject}) (VP (VBZ runs))))")
+    assert result.boundaries[-1].relations == ("subject.predicate",)
+    assert result.boundaries[-1].offset not in forbidden(result)
+
+
+def test_long_subject_is_measured_in_canonical_words():
+    result = analyze("(ROOT (S (NP (DT The) (JJ old) (NN car)) (VP (VBZ runs))))")
+    assert relations(result)[3] == {"subject.predicate.long-np"}
+    assert _ordinary_grade(relations(result)[3]) == 1
+    short = analyze("(ROOT (S (NP (NNP Sam) (POS 's) (NN car)) (VP (VBZ runs))))",
+                    ["Sam's", "car", "runs"])
+    assert relations(short)[2] == {"subject.predicate"}
+
+
+def test_reduplication_suppresses_the_comma_boundary_only_between_like_alphabetic_words():
+    result = analyze("(ROOT (ADVP (RB Quite) (, ,) (RB quite) (, ,) (RB quickly)))")
+    assert forbidden(result) == {1}
+    assert result.protected_spans[0].reason == "stanza.reduplication.v1"
+    assert "punctuation" not in relations(result)[1]
+    assert "punctuation" in relations(result)[2]
+    mixed = analyze("(ROOT (ADVP (RB A1) (, ,) (RB A1)))")
+    assert not mixed.protected_spans
+    assert "punctuation" in relations(mixed)[1]
+
+
+def test_copular_preposition_remains_a_complement():
+    result = analyze("(ROOT (VP (VBD were) (PP (IN inside) (NP (DT the) (NN hall)))))")
+    assert "predicate.complement" in relations(result)[1]
+    assert _structural_level(relations(result)[1]) == 2
+
+
 def test_vb_pp_adjunct_is_not_claimed_to_be_a_required_complement():
     result = analyze("(ROOT (S (NP (PRP I)) (VP (VBP work) (PP (IN during) (NP (DT the) (NN day))))))")
     assert relations(result)[2] == {"phrase.preposition"}
@@ -118,7 +188,7 @@ def test_relative_attachment_is_typed_not_hard_protected_and_comma_is_evidence(c
     assert 2 not in forbidden(result)
     assert SyntaxSpan(2, 4, "relative") in result.spans
     assert [span for span in result.spans if span.kind == "statement"] == [SyntaxSpan(0, 5, "statement")]
-    assert _structural_level(found) == (1 if comma else 2)
+    assert _structural_level(found) == 1
 
 
 # Fixed word intervals are rebased to the start of each excerpt.
@@ -164,7 +234,7 @@ def test_partition_uses_comma_before_non_subject_relative_clause(left, right, tr
     assert {"punctuation", "clause.relative", "evidence.relative.comma"} <= found
     assert "evidence.relative.subject-embedded" not in found
     assert _structural_level(found) == 0
-    assert _ordinary_grade(found) == 2
+    assert _ordinary_grade(found) == 0
     assert offset not in forbidden(result)
     parts = _split_sentence(words, result, ())
     assert parts == (words[:offset], words[offset:])
@@ -215,7 +285,7 @@ def test_comma_relative_outside_subject_np_does_not_gain_subject_evidence(tree):
     assert {"punctuation", "clause.relative", "evidence.relative.comma"} <= found
     assert "evidence.relative.subject-embedded" not in found
     assert _structural_level(found) == 0
-    assert _ordinary_grade(found) == 2
+    assert _ordinary_grade(found) == 0
 
 
 def test_clause_complement_retains_punctuation_without_losing_dependency():
@@ -339,7 +409,7 @@ def test_nominal_core_stops_before_appended_filler_and_coordination():
 def test_auxiliary_negation_and_intervening_adverbs_are_minimal_verb_core(predicate):
     result = analyze(f"(ROOT (S (NP (PRP She)) {predicate}))")
     assert all(offset in forbidden(result) for offset in range(2, len(result.boundaries) + 1))
-    assert 1 not in forbidden(result)  # Subject/predicate stays a soft typed dependency.
+    assert 1 in forbidden(result)  # The pronoun is also protected against separation from its auxiliary.
 
 
 def test_lexical_have_object_and_following_adjunct_are_not_an_auxiliary_chain():
@@ -467,10 +537,11 @@ def test_prepositions_outside_a_subordinate_marker_chain_are_not_marker_protecti
     assert not any(span.reason == "stanza.clause-marker-core.v1" for span in result.protected_spans)
 
 
-def test_time_np_ago_inside_one_adverbial_has_soft_attachment_not_whole_time_protection():
+def test_adverbial_attachment_depends_on_the_phrase_boundary_only():
     result = analyze("""(ROOT (S (NP (PRP I)) (VP (VBD wrote)
         (ADVP (NP (DT a) (JJ few) (NNS years)) (RB ago)))))""")
-    assert {"attachment.adverbial", "evidence.temporal.ago"} <= relations(result)[5]
+    assert "attachment.adverbial" in relations(result)[2]
+    assert relations(result)[5] == {"ordinary"}
     assert 5 not in forbidden(result)
 
 
@@ -658,9 +729,9 @@ def test_nominal_of_attachment_has_a_visible_head_and_remains_soft(nominal):
 
 
 @pytest.mark.parametrize("quantifier", ["all", "most", "some"])
-def test_nonarticle_partitive_heads_are_accepted_without_inventing_a_noun(quantifier):
+def test_standalone_determiner_does_not_supply_a_nominal_head_by_spelling(quantifier):
     result = analyze(f"(ROOT (NP (NP (DT {quantifier})) (PP (IN of) (NP (PRP$ our) (NNS businesses)))))")
-    assert "attachment.nominal-of" in relations(result)[1]
+    assert relations(result)[1] == {"phrase.preposition"}
     assert 1 not in forbidden(result)
 
 
@@ -709,23 +780,18 @@ def test_nominal_of_capacity_can_still_use_the_soft_boundary():
     "(SBAR (WHNP (WDT what)) (S (NP (PRP we)) (VP (VBP choose))))",
     "(WHADVP (WRB how)) (S (NP (PRP we)) (VP (VBP proceed)))",
 ])
-def test_concessive_prefix_protects_only_no_matter_and_the_wh_marker(body):
+def test_no_phrase_specific_concessive_prefix_core(body):
     result = analyze(f"(ROOT (ADVP (DT no) (NN matter) {body}))")
-    cores = [span for span in result.protected_spans if span.reason == "stanza.concessive-prefix.v1"]
-    assert [(span.first_word_id, span.last_word_id) for span in cores] == [("w1", "w3")]
-    assert {1, 2} <= forbidden(result)
-    assert 3 not in forbidden(result)
-    assert "connector.after" in relations(result)[3]
-    assert not any(span.first_word_id == "w1" and span.last_word_id != "w3" for span in result.protected_spans)
+    assert {1, 2, 3}.isdisjoint(forbidden(result))
+    assert 4 in forbidden(result)  # Still protect the clause subject and verb.
 
 
-def test_concessive_prefix_does_not_lock_a_long_wh_phrase_or_put_connector_inside_it():
+def test_long_wh_phrase_has_soft_connector_costs_after_marker_and_phrase():
     result = analyze("""(ROOT (ADVP (DT no) (NN matter) (SBAR
         (WHNP (WDT which) (JJ complicated) (NN proposal))
         (S (NP (PRP we)) (VP (VBP choose) (PP (IN after) (NP (DT the) (NN discussion))))))))""")
-    core = next(span for span in result.protected_spans if span.reason == "stanza.concessive-prefix.v1")
-    assert (core.first_word_id, core.last_word_id) == ("w1", "w3")
-    assert "connector.after" not in relations(result)[3]
+    assert {1, 2}.isdisjoint(forbidden(result))
+    assert "connector.after" in relations(result)[3]
     assert "connector.after" in relations(result)[5]
     assert {3, 5, 7}.isdisjoint(forbidden(result))
 
@@ -781,9 +847,9 @@ def test_three_item_adverb_coordination_capacity_can_use_its_soft_boundary():
 @pytest.mark.parametrize("parent,degree_tag,quantifier", [
     ("NP", "RB", "all"), ("NP", "RBR", "most"), ("QP", "RBS", "some"),
 ])
-def test_degree_scope_before_local_partitive_quantifier_is_soft(parent, degree_tag, quantifier):
+def test_degree_adverb_does_not_introduce_phrase_specific_scope(parent, degree_tag, quantifier):
     result = analyze(f"(ROOT ({parent} ({degree_tag} virtually) (DT {quantifier})))")
-    assert "attachment.scope" in relations(result)[1]
+    assert relations(result)[1] == {"ordinary"}
     assert 1 not in forbidden(result)
 
 
@@ -798,10 +864,10 @@ def test_scope_rule_does_not_cross_punctuation_or_guess_from_a_sentence_initial_
 
 
 @pytest.mark.parametrize("quantity", ["(CD three)", "(DT a) (JJ few)", "(JJ several)", "(JJ many)", "(DT some)"])
-def test_quantified_times_np_directly_attached_to_vp_is_frequency(quantity):
+def test_quantified_noun_under_vp_has_only_the_general_complement_relation(quantity):
     words, document = fixture(f"(ROOT (VP (VBP fluctuate) (NP {quantity} (NNS times))))")
     result = stanza_chunking.analyze_stanza_sentence(words, document)
-    assert "attachment.frequency" in relations(result)[1]
+    assert relations(result)[1] == {"predicate.complement"}
     assert 1 not in forbidden(result)
 
 
@@ -821,12 +887,12 @@ def test_frequency_is_not_inferred_from_demonstrative_times_proper_names_or_unre
     "(NP (CD five) (NNS years))", "(NP (DT a) (JJ few) (NNS months))",
     "(NP (QP (CD five) (, ,) (CD ten) (, ,) (CD fifteen)) (NNS years))",
 ])
-def test_quantified_time_plus_from_now_has_two_soft_local_attachments(head):
+def test_quantified_time_plus_pp_has_only_the_general_preposition_relation(head):
     words, document = fixture(f"(ROOT (NP {head} (PP (IN from) (ADVP (RB now)))))")
     result = stanza_chunking.analyze_stanza_sentence(words, document)
     offset = next(index for index, word in enumerate(words) if word.text == "from")
-    assert "attachment.temporal" in relations(result)[offset]
-    assert "attachment.temporal" in relations(result)[offset + 1]
+    assert relations(result)[offset] == {"phrase.preposition"}
+    assert relations(result)[offset + 1] == {"ordinary"}
     assert {offset, offset + 1}.isdisjoint(forbidden(result))
     assert not any(span.last_word_id == words[-1].id for span in result.protected_spans)
 
@@ -1014,6 +1080,60 @@ def test_identity_versions_features_and_protection_without_changing_the_model(tm
     monkeypatch.setattr(stanza_chunking, "version", lambda _: stanza_chunking.STANZA_VERSION)
     analyzer = stanza_chunking.StanzaConstituencyAnalyzer(str(tmp_path))
     assert analyzer.identity["mapping"] == "exact-char-spans.v1"
-    assert analyzer.identity["protection"] == "minimal-np-pp-quantity-aux-marker-inversion-scope-predicate.v6"
-    assert analyzer.identity["ranking"] == "typed-constituency-relations.v11"
+    assert analyzer.identity["protection"] == "nominal-pp-quantity-aux-subject-particle-reduplication.v9"
+    assert analyzer.identity["ranking"] == "typed-constituency-lca.v14"
     assert analyzer._pipeline is None
+
+
+def test_electra_pos_is_pinned_in_both_provisioning_and_runtime():
+    lock = json.loads(stanza_chunking.MODEL_LOCK_PATH.read_bytes())
+    assert lock["processors"] == prepare_stanza.PROCESSORS
+    assert lock["processors"]["pos"] == "combined_electra-large"
+    assert lock["processors"]["constituency"] == "ptb3-revised_electra-large"
+    assert "stanza/en/pos/combined_charlm.pt" not in lock["files"]
+    assert lock["files"]["stanza/en/pos/combined_electra-large.pt"] == (
+        "bbfee56955dabf3f62f3813ce5f5d7b9d666fbfaf4a25f1b7a1ef41098b2210a"
+    )
+
+
+def test_pos_change_alone_isolates_model_manifest_identity(tmp_path, monkeypatch):
+    lock_path = tmp_path / "model_identity.json"
+    monkeypatch.setattr(stanza_chunking, "MODEL_LOCK_PATH", lock_path)
+    monkeypatch.setattr(stanza_chunking, "version", lambda _: stanza_chunking.STANZA_VERSION)
+    weights = tmp_path / "weights"
+    weights.write_bytes(b"fixed-offline-model")
+    identities = []
+    for pos in ("combined_charlm", "combined_electra-large"):
+        lock = {"stanza_version": stanza_chunking.STANZA_VERSION, "transformer_path": "transformer",
+                "files": {"weights": hashlib.sha256(weights.read_bytes()).hexdigest()},
+                "processors": {**prepare_stanza.PROCESSORS, "pos": pos}}
+        lock_path.write_text(json.dumps(lock))
+        identity = stanza_chunking.StanzaConstituencyAnalyzer(str(tmp_path)).identity
+        assert identity["model_manifest_sha256"] == hashlib.sha256(lock_path.read_bytes()).hexdigest()
+        identities.append(identity["model_manifest_sha256"])
+    assert identities[0] != identities[1]
+
+
+def test_opening_quote_attached_to_previous_word_does_not_extend_a_noun_core():
+    result = analyze('(ROOT (VP (VB read) (NP (`` ") (JJ local) (NNS reports))))',
+                     ['read"', "local", "reports"])
+    assert forbidden(result) == {2}
+
+
+def test_coordinated_subordinates_rank_before_the_connector_and_not_after_wh():
+    result = analyze("""(ROOT (SBAR (SBAR (WHADVP (WRB when)) (S (NP (PRP she)) (VP (VBD arrived))))
+                       (, ,) (CC or) (SBAR (WHADVP (WRB where)) (S (NP (PRP he)) (VP (VBD lived))))))""")
+    assert "clause.coordinate" in relations(result)[3]
+    assert all("connector.after" in relations(result)[i] for i in (1, 4, 5))
+
+
+def test_nominal_edges_survive_interrupted_modifier_without_locking_the_list():
+    result = analyze("""(ROOT (PP (IN near) (NP (DT a)
+        (ADJP (RB exceptionally) (, ,) (RB unusually) (JJ tall)) (NN tower))))""")
+    assert {1, 5} <= forbidden(result)
+    assert 3 not in forbidden(result)
+
+
+def test_subordinator_before_a_fragment_is_still_a_connector():
+    result = analyze("(ROOT (SBAR (IN if) (NP (DT a) (NN delay))))")
+    assert "connector.after" in relations(result)[1]
