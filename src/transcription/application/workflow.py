@@ -464,11 +464,18 @@ class TranscriptionWorkflow:
             provenance={"applied_count": len(applied), "actual_listening_evidence": True},
         )
         if fusion.artifact is not None and fusion.path is not None:
+            excluded_ids = {word.asr_word_id for word in updated_excl_asr}
+            sentence_spans = []
+            for span in fusion.artifact.official_sentence_spans:
+                retained_ids = tuple(word_id for word_id in span.asr_word_ids if word_id not in excluded_ids)
+                if retained_ids:
+                    sentence_spans.append(replace(span, asr_word_ids=retained_ids))
             revised_artifact = replace(
                 fusion.artifact,
                 words=updated_words,
                 excluded_official=updated_excl_off,
                 excluded_asr=updated_excl_asr,
+                official_sentence_spans=tuple(sentence_spans),
             )
             self.artifacts.write_json(fusion.path, revised_artifact.to_dict(), overwrite=True)
             fusion_record = manifest.records.get("transcript_fusion")

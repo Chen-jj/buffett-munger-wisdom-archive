@@ -14,6 +14,7 @@ from archive_core.application import build_asset_workspace
 from archive_core.domain import AssetId
 from archive_core.interfaces import (
     EditorialBreakDTO,
+    FusionReviewDecisionDTO,
     FusionReviewDecisionsDTO,
     FusionReviewItemDTO,
     FusionReviewPacketDTO,
@@ -37,6 +38,7 @@ from transcription.application import (
     TranscriptFusionService,
     TranscriptionWorkflowEventRecorder,
 )
+from transcription.application.fusion_review import apply_fusion_review_decisions
 from transcription.application.sentences import recover_sentences
 from transcription.domain import (
     AlignedAsrArtifact,
@@ -76,7 +78,7 @@ from transcription.domain.editorial import (
     EditorialPunctuationRestoration,
     separate_editorial_breaks,
 )
-from transcription.domain.fusion import ExcludedOfficialTokens, spoken_equivalence_units
+from transcription.domain.fusion import ExcludedOfficialTokens, TranscriptFusionArtifact, spoken_equivalence_units
 from transcription.domain.phonemes import evaluate_proper_noun_phoneme_guardrail
 from transcription.infrastructure.parakeet_arbiter import reconstruct_word_tokens
 from webui.interfaces import ReviewWorkbenchConfig, build_review_service
@@ -521,6 +523,38 @@ def test_no_transcript_structural_anomalies_and_dual_asr_divergences():
         window_end_ms=2000,
     )
     assert [t.text for t in reconstructed] == ["It", "doesn't", "work."]
+
+
+@pytest.mark.parametrize("official_only", [False, True])
+def test_reviewed_expansion_keeps_each_source_anchor_once(official_only):
+    asr_ids, official_ids = ((), ("ot1",)) if official_only else (("aw1",), ())
+    match = MatchType.OFFICIAL_ONLY if official_only else MatchType.ASR_ONLY
+    source = TextSource.OFFICIAL_TRANSCRIPT if official_only else TextSource.ASR
+    word = TimedWordDTO("w1", "earlier", 100, 500, asr_ids, official_ids, match, source,
+                        TimingSource.ACOUSTIC_ALIGNMENT)
+    item = FusionReviewItemDTO("fr001", "source-span", ("F3",), "s1", 100, 500,
+                              asr_word_ids=asr_ids, official_token_ids=official_ids,
+                              parakeet_text="before then")
+    packet = FusionReviewPacketDTO("cnbc:2020:sample", "1" * 64, "2" * 64, "3" * 64,
+                                   "official", True, 600, (item,))
+    decision = FusionReviewDecisionDTO(item.item_id, item.span_key, "adopt_parakeet",
+                                       asr_word_ids=asr_ids, official_token_ids=official_ids)
+    decisions = FusionReviewDecisionsDTO(packet.asset_id, packet.audio_sha256, packet.aligned_asr_sha256,
+                                          packet.transcript_fusion_sha256, "4" * 64, (decision,))
+
+    words, _, _, applied = apply_fusion_review_decisions(
+        (word,), aligned_words=(), official_tokens=(), excluded_official=(), excluded_asr=(),
+        packet=packet, decisions=decisions, audio_path="unused.wav", audio_duration_ms=600,
+    )
+
+    rewritten, = words
+    assert (rewritten.text, rewritten.asr_word_ids, rewritten.official_token_ids) == (
+        "before then", asr_ids, official_ids,
+    )
+    assert rewritten.match_type is match
+    assert rewritten.text_source is TextSource.HUMAN_VERIFIED
+    TranscriptFusionArtifact._validate_mapping_cardinality(rewritten)
+    assert applied == ((item, decision),)
 
 
 # --- 8. Standalone WebUI pre_chunking session without qc_report.json or final_bilingual_draft.json ---

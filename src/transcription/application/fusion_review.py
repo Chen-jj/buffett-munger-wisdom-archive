@@ -209,7 +209,9 @@ def apply_fusion_review_decisions(
 
         # Build replacement TimedWordDTOs preserving ASR/official provenance cleanly
         all_asr_ids = consumed_asr_ids or item.asr_word_ids
-        all_off_ids = tuple(dict.fromkeys((*consumed_off_ids, *item.official_token_ids))) if decision.action == "adopt_official" else consumed_off_ids
+        all_off_ids = consumed_off_ids
+        if decision.action == "adopt_official" or not (all_asr_ids or all_off_ids):
+            all_off_ids = tuple(dict.fromkeys((*consumed_off_ids, *item.official_token_ids)))
         new_words: list[TimedWordDTO] = []
         for k, alloc in enumerate(allocated):
             w_asr = (all_asr_ids[k],) if k < len(all_asr_ids) else ()
@@ -218,11 +220,13 @@ def apply_fusion_review_decisions(
             w_off = (all_off_ids[k],) if k < len(all_off_ids) else ()
             if k == len(allocated) - 1 and len(all_off_ids) > len(allocated):
                 w_off = all_off_ids[k:]
-            if text_source is TextSource.HUMAN_VERIFIED:
-                mtype = MatchType.SUBSTITUTION if (w_asr or w_off) else MatchType.ASR_ONLY
-                if not w_asr and not w_off and all_asr_ids:
-                    w_asr = (all_asr_ids[-1],)
-            elif w_asr and w_off:
+            if not w_asr and not w_off:
+                # Keep words that share the last available anchor in one timed span.
+                previous = new_words[-1]
+                new_words[-1] = replace(previous, text=f"{previous.text} {alloc.text}", end_ms=alloc.end_ms,
+                                        timing_source=TimingSource.INTERPOLATED)
+                continue
+            if w_asr and w_off:
                 mtype = MatchType.SUBSTITUTION
             elif w_off:
                 mtype = MatchType.OFFICIAL_ONLY
@@ -244,11 +248,11 @@ def apply_fusion_review_decisions(
 
         current_words[insert_start:insert_end] = new_words
 
-        # If official tokens were recovered from excluded_official, remove them from excluded_official
-        if decision.action == "adopt_official" and target_off_set:
+        if all_off_ids:
+            published_off_ids = set(all_off_ids)
             updated_excl: list[ExcludedOfficialTokens] = []
             for excl in current_excl_off:
-                remaining_ids = tuple(tid for tid in excl.official_token_ids if tid not in target_off_set)
+                remaining_ids = tuple(tid for tid in excl.official_token_ids if tid not in published_off_ids)
                 if remaining_ids:
                     updated_excl.append(replace(excl, official_token_ids=remaining_ids))
             current_excl_off = updated_excl
