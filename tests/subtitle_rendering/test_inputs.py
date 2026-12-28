@@ -26,6 +26,27 @@ def test_entire_explicit_chain_is_validated_and_snapshotted(chapters, download):
     assert not case.fonts.calls and not case.renderer.calls and not case.pixel_calls
 
 
+@pytest.mark.parametrize("record", ["fusion_review_packet", "fusion_review_decisions"])
+def test_fusion_review_records_are_accepted_and_hash_checked(record):
+    from tests.support.current_bilingual import populate_current_chain
+
+    case = WorkflowCase(chapters=True)
+    name = record + ".json"
+    case.put(name, {"asset_id": case.asset_id})
+    manifest = case.read("transcription_manifest.json")
+    manifest["records"][record] = {
+        **case.evidence(name), "path": case.path(name), "cache_key": "a" * 64,
+        "status": "succeeded", "provenance": {},
+    }
+    case.put("transcription_manifest.json", manifest)
+    populate_current_chain(case)
+
+    assert case.path(name) in load(case).fingerprints
+    case.put(name, {"asset_id": "other:asset:id"})
+    with pytest.raises(RenderingInputError, match="transcription record evidence differs"):
+        load(case)
+
+
 def test_chinese_srt_is_validated_by_group_including_its_last_member_end_time():
     case = WorkflowCase(grouped=True)
     assert [cue.chinese_display_group_id for cue in load(case).source_plan.cues] == ["dg1", "dg1"]

@@ -229,6 +229,10 @@ def load_render_inputs(*, asset_id: str, srt_processing_manifest_path: str,
             if chapters_sha is not None or alignment.sections or alignment.annotations or any(word.official_token_ids for word in alignment.words):
                 raise ValueError("official source evidence lacks required fusion")
             kinds.pop("transcript_fusion")
+        for name, kind in (("fusion_review_packet", ArtifactType.FUSION_REVIEW_PACKET),
+                           ("fusion_review_decisions", ArtifactType.FUSION_REVIEW_DECISIONS)):
+            if name in transcription["records"]:
+                kinds[name] = kind
         records = _keys(transcription["records"], tuple(kinds))
         if (not isinstance(workflow["cache_hits"], list) or len(set(workflow["cache_hits"])) != len(workflow["cache_hits"])
                 or any(name not in kinds for name in workflow["cache_hits"])):
