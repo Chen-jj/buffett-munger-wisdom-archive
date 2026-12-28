@@ -310,6 +310,7 @@ def _build_pre_chunking_workspace(tmp_path, *, with_valid_wav: bool = True):
         mode="official",
         arbiter_enabled=True,
         audio_duration_ms=3000,
+        summary={"trigger_counts": {"F1": 1, "F3": 1}},
         items=(
             FusionReviewItemDTO(
                 item_id="fr001",
@@ -408,6 +409,7 @@ def test_pre_chunking_dedicated_ui_audio_slice_and_resolved_results(tmp_path):
     assert status == 200
     session = json.loads(body)
     assert session["has_qc_report"] is False
+    assert session["packet_summary"]["trigger_counts"] == {"F1": 1, "F3": 1}
     assert "chunking_diagnostics" not in session and "clips" not in session
     assert session["stats"]["total_count"] == 2
     assert session["stats"]["pending_count"] == 2

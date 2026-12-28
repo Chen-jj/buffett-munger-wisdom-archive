@@ -518,7 +518,7 @@ def build_pre_chunking_session_view(
         "has_qc_report": has_qc_report,
         "asset_id": packet.asset_id,
         "packet_sha256": packet_sha256,
-        "packet_summary": dict(packet.summary),
+        "packet_summary": packet.to_dict()["summary"],
         "fusion_mode": packet.mode,
         "arbiter_enabled": packet.arbiter_enabled,
         "duration_ms": packet.audio_duration_ms,
