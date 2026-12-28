@@ -182,7 +182,7 @@ def apply_review_decisions_to_draft(
                 english_text=reconstruct_sentence_text(left_words),
                 initial_chinese_text=chinese_text,
                 initial_chunk_ids=_initial_chunks_for_words(left_wids, chunks),
-                start_ms=left_words[0].start_ms,
+                start_ms=cue.start_ms,
                 end_ms=left_words[-1].end_ms,
                 reason="review_r11_trim_start",
             ))
@@ -206,7 +206,7 @@ def apply_review_decisions_to_draft(
                 "sentence_ids": _sentence_ids_for_words(left_wids, sentence_by_word),
                 "english_text": reconstruct_sentence_text(left_words),
                 "chinese_text": left_zh,
-                "start_ms": left_words[0].start_ms,
+                "start_ms": cue.start_ms,
                 "base_end_ms": left_words[-1].end_ms,
                 "final_end_ms": left_words[-1].end_ms,
                 "initial_chunk_ids": _initial_chunks_for_words(left_wids, chunks),

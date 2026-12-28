@@ -319,3 +319,84 @@ def test_r11_split_at_pause_and_omit_preserve_r1_r4_contracts(tmp_path):
     assert len(omit_res.draft.cues) == 1
     assert len(omit_res.draft.omitted_cues) == 1
     assert omit_res.draft.omitted_cues[0].reason == "review_r11_omit"
+
+
+def test_chunking_trim_start_cue_is_not_flagged_by_r11_and_preserves_anchor_if_split_at_later_pause():
+    words = (
+        TimedWordDTO("w1", "I", 100, 300, ("aw1",), ("ot1",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+        TimedWordDTO("w2", "think", 3100, 3400, ("aw2",), ("ot2",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+        TimedWordDTO("w3", "we", 3450, 3700, ("aw3",), ("ot3",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+        TimedWordDTO("w4", "bought", 7400, 7800, ("aw4",), ("ot4",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+        TimedWordDTO("w5", "it.", 7850, 8200, ("aw5",), ("ot5",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+    )
+    sentences = (
+        SourceSentenceDTO(
+            id="s1", first_word_id="w1", last_word_id="w5", start_ms=100, end_ms=8200,
+            text="I think we bought it.", speaker_label=None, text_source=TextSource.OFFICIAL_TRANSCRIPT,
+            boundary_source=BoundarySource.FUSED_PUNCTUATION, boundary_status=BoundaryStatus.VERIFIED,
+        ),
+    )
+    alignment = SourceAlignmentDTO(language="en", audio_duration_ms=10_000, words=words, sentences=sentences, sections=())
+    media = MediaBoundaryDTO(video_sha256="f" * 64, duration_ms=10_000, frame_timestamps_us=None)
+    budget = ReadingBudgetDTO(base_units=16, maximum_units=20, extension_ms=0)
+
+    # 1. Pure ADR-0043 trim_start(1) without any later pause: R11 must report 0 findings.
+    clean_words = (*words[:3], TimedWordDTO("w4", "bought", 3750, 4100, ("aw4",), ("ot4",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT),
+                   TimedWordDTO("w5", "it.", 4150, 4500, ("aw5",), ("ot5",), MatchType.EXACT, TextSource.OFFICIAL_TRANSCRIPT, TimingSource.ACOUSTIC_ALIGNMENT))
+    clean_alignment = SourceAlignmentDTO(
+        language="en", audio_duration_ms=10_000, words=clean_words,
+        sentences=(SourceSentenceDTO(
+            id="s1", first_word_id="w1", last_word_id="w5", start_ms=100, end_ms=4500,
+            text="I think we bought it.", speaker_label=None, text_source=TextSource.OFFICIAL_TRANSCRIPT,
+            boundary_source=BoundarySource.FUSED_PUNCTUATION, boundary_status=BoundaryStatus.VERIFIED,
+        ),),
+        sections=(),
+    )
+    from quality_inspection.application.inputs import _analytical_cues
+    clean_draft = FinalBilingualDraftDTO(
+        asset_id="cnbc:2020:trim", source_alignment_sha256="a" * 64,
+        source_chunks_sha256="b" * 64, translation_result_sha256="c" * 64,
+        media=media, policy={"version": "pp.v1"},
+        cues=(FinalCueDTO("c1", ("w1", "w2", "w3", "w4", "w5"), ("s1",), "I think we bought it.", "我觉得我们买了。", 3100, 4500, 4500, ("k1",)),),
+        section_titles=(), diagnostics=(),
+    )
+    assert evaluate_r11_severe_internal_pause(clean_alignment.to_dict(), _analytical_cues(clean_draft.to_dict())) == ((), ())
+
+    # 2. ADR-0043 trim_start(1) + later 3.7s mid-cue pause at index 2 (w3 -> w4): R11 flags index 2, and split/trim overlays preserve 3100ms anchor.
+    chunks = SourceChunkPlanDTO(
+        asset_id="cnbc:2020:trim", source_alignment_sha256="a" * 64, media=media,
+        policy={"version": "chunk.v19"}, analyzer={"name": "test"},
+        chunks=(SourceChunkDTO("k1", ("w1", "w2", "w3", "w4", "w5"), ("s1",), "I think we bought it.", 3100, 8200, budget, (), source_start_ms=100),),
+        protected_spans=(), analyzed_sentence_ids=("s1",),
+    )
+    chunks.validate_against_alignment(alignment)
+    translation = ChunkTranslationResultDTO(
+        asset_id="cnbc:2020:trim", source_alignment_sha256="a" * 64, source_chunks_sha256="b" * 64,
+        chunks=(ChunkTranslationDTO("k1", "我觉得，我们买了。"),), section_titles=(),
+    )
+    draft = FinalBilingualDraftDTO(
+        asset_id="cnbc:2020:trim", source_alignment_sha256="a" * 64,
+        source_chunks_sha256="b" * 64, translation_result_sha256="c" * 64,
+        media=media, policy={"version": "pp.v1"},
+        cues=(FinalCueDTO("c1", ("w1", "w2", "w3", "w4", "w5"), ("s1",), "I think we bought it.", "我觉得，我们买了。", 3100, 8200, 8200, ("k1",)),),
+        section_titles=(), diagnostics=(),
+    )
+    draft.validate_against_inputs(alignment, chunks, translation)
+    r11_s0, s1 = evaluate_r11_severe_internal_pause(alignment.to_dict(), _analytical_cues(draft.to_dict()))
+    assert len(r11_s0) == 1 and s1 == ()
+    assert r11_s0[0].details["pause_word_index"] == 2
+
+    for action in ("split_at_pause", "trim_start"):
+        decisions = ReviewDecisionsDTO(
+            asset_id="cnbc:2020:trim", qc_report_sha256="d" * 64, final_bilingual_draft_sha256="e" * 64,
+            decisions=(ReviewCardDecisionDTO(
+                "must_001", "must_review", ("c1",), "pass", rule_ids=("R11",),
+                r11_disposition=R11DispositionDTO(action, "c1", pause_word_index=2),
+            ),),
+        )
+        res = apply_review_decisions_to_draft(
+            draft, alignment, chunks, translation, decisions,
+            base_draft_sha256="e" * 64, review_decisions_sha256="1" * 64,
+        )
+        assert res.modified is True
+        assert evaluate_r11_severe_internal_pause(alignment.to_dict(), _analytical_cues(res.draft.to_dict())) == ((), ())

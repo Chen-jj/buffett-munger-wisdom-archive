@@ -129,9 +129,12 @@ def timed_words_by_id(alignment_data: Mapping | None) -> dict[str, Mapping]:
     }
 
 
-def longest_pause(words: list[Mapping]) -> tuple[int, int, str | None]:
-    """Return gap, left word index and review severity. The first maximum wins ties."""
-    gaps = [max(0, b["start_ms"] - a["end_ms"]) for a, b in pairwise(words)]
+def longest_pause(words: list[Mapping], start_ms: int | None = None) -> tuple[int, int, str | None]:
+    """Return displayed gap, left word index and review severity. The first maximum wins ties."""
+    gaps = [
+        max(0, b["start_ms"] - (a["end_ms"] if start_ms is None else max(a["end_ms"], start_ms)))
+        for a, b in pairwise(words)
+    ]
     if not gaps:
         return 0, -1, None
     gap = max(gaps)
@@ -145,7 +148,10 @@ def _pause_distribution(words_by_id: dict, cues: tuple[CueRecord, ...]) -> dict:
     gaps = []
     s0 = s1 = 0
     for cue in cues:
-        gap, _, severity = longest_pause([words_by_id[wid] for wid in cue.word_ids if wid in words_by_id])
+        gap, _, severity = longest_pause(
+            [words_by_id[wid] for wid in cue.word_ids if wid in words_by_id],
+            cue.start_ms,
+        )
         gaps.append(gap)
         s0 += severity == "s0"
         s1 += severity == "s1"

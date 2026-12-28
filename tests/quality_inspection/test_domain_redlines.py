@@ -564,6 +564,7 @@ def test_r8_r9_r10_r11_r12_r13_deterministic_redlines_and_waiver():
     pause_cues = (
         CueRecord("c1", ("w1", "w2"), ("s1",), "And then", "然后", 0, 3200, 3200, ("k1",)),
         CueRecord("c2", ("w3", "w4", "w5"), ("s2",), "We think carefully", "我们仔细思考", 4000, 7900, 7900, ("k2",)),
+        CueRecord("c3", ("w1", "w2"), ("s1",), "And then", "然后", 2900, 3200, 3200, ("k1",)),
     )
     r11_s0, s1_pauses = evaluate_r11_severe_internal_pause(alignment, pause_cues)
     assert [f.cue_id for f in r11_s0] == ["c1"]

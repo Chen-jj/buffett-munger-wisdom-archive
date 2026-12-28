@@ -705,7 +705,7 @@ def evaluate_r11_severe_internal_pause(
 
     for cue in cues:
         words = [words_by_id[wid] for wid in cue.word_ids if wid in words_by_id]
-        max_gap, max_idx, severity = longest_pause(words)
+        max_gap, max_idx, severity = longest_pause(words, cue.start_ms)
         if severity is None:
             continue
 
@@ -718,7 +718,7 @@ def evaluate_r11_severe_internal_pause(
             pause_word_index=max_idx,
             left_word=str(left.get("text") or ""),
             right_word=str(right.get("text") or ""),
-            pause_start_ms=left["end_ms"],
+            pause_start_ms=max(left["end_ms"], cue.start_ms),
             pause_end_ms=right["start_ms"],
             gap_ms=max_gap,
             is_lead_word_trap=is_lead,

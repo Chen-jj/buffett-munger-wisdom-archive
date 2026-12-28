@@ -181,3 +181,52 @@ def test_residual_cue_pause_tiers_match_r11_and_s1(gap, lead, tier):
         "s1_cat_a_priority_2500_3500": len(s1),
         "stats_only_2000_2500": int(tier == "stats"),
     }
+
+
+@pytest.mark.parametrize("prefix_count", [1, 2])
+def test_trim_start_display_anchor_eliminates_r11_and_c3_false_positives(prefix_count):
+    alignment, chunks, cues = _source(["I really went back home"], [])
+    # Simulate a 3.8s opening silence after the 1- or 2-word prefix, plus a 120ms post-trim gap.
+    for word in alignment["words"][prefix_count:]:
+        word["start_ms"] += 3800
+        word["end_ms"] += 3800
+    for word in alignment["words"][prefix_count + 1:]:
+        word["start_ms"] += 120
+        word["end_ms"] += 120
+
+    tightened_start = alignment["words"][prefix_count]["start_ms"]
+    end_ms = alignment["words"][-1]["end_ms"]
+    trimmed_cues = (
+        CueRecord("c0", cues[0].word_ids, ("s",), cues[0].english_text, "", tightened_start, end_ms, end_ms, ("k0",)),
+    )
+    c3 = compute_chunking_diagnostics(alignment, chunks, trimmed_cues)["C3"]
+    s0, s1 = evaluate_r11_severe_internal_pause(alignment, trimmed_cues)
+    assert s0 == () and s1 == ()
+    assert c3["r11_s0_cue_count"] == c3["s1_mid_pause_cue_count"] == 0
+    assert c3["gt_2000ms_cue_count"] == c3["gt_2500ms_cue_count"] == 0
+    assert c3["max_internal_pause_ms"] == 120
+
+
+def test_trimmed_cue_still_flags_genuine_later_displayed_pause():
+    alignment, chunks, cues = _source(["I went back home later"], [])
+    # Pre-display 3.6s opening silence tightened by trim_start(1), followed by a real 3.7s mid-cue pause.
+    for word in alignment["words"][1:]:
+        word["start_ms"] += 3600
+        word["end_ms"] += 3600
+    for word in alignment["words"][3:]:
+        word["start_ms"] += 3700
+        word["end_ms"] += 3700
+
+    tightened_start = alignment["words"][1]["start_ms"]
+    end_ms = alignment["words"][-1]["end_ms"]
+    trimmed_cues = (
+        CueRecord("c0", cues[0].word_ids, ("s",), cues[0].english_text, "", tightened_start, end_ms, end_ms, ("k0",)),
+    )
+    c3 = compute_chunking_diagnostics(alignment, chunks, trimmed_cues)["C3"]
+    s0, s1 = evaluate_r11_severe_internal_pause(alignment, trimmed_cues)
+    assert len(s0) == 1 and s1 == ()
+    assert s0[0].code == "severe_internal_pause"
+    assert s0[0].details["pause_word_index"] == 2
+    assert s0[0].details["is_lead_word_trap"] is False
+    assert s0[0].details["gap_ms"] == 3700
+    assert c3["r11_s0_cue_count"] == 1 and c3["max_internal_pause_ms"] == 3700
