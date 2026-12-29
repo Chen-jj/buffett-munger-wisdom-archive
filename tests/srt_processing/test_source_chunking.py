@@ -9,6 +9,7 @@ from archive_core.interfaces.transcription import (
     reconstruct_sentence_text,
 )
 from archive_core.interfaces.bilingual import MediaBoundaryDTO, ProtectedSpanDTO
+from srt_processing.application.source_chunking import chunking_report
 from srt_processing.domain import chunking
 from srt_processing.domain.chunking import (
     build_source_chunks, SyntaxAnalysis, SyntaxBoundary, SyntaxSpan,
@@ -954,6 +955,61 @@ def test_budget_is_readonly_caps_extension_and_uses_actual_frames():
     assert plan.chunks[0].base_end_ms == 1000
     assert build(source, frames=None).chunks[0].budget.extension_ms == 0
     assert "timing.frame_gap_unverified" in build(source, frames=None).chunks[0].issues
+
+
+@pytest.mark.parametrize("prefix_times,gap,duration,trim", [
+    ([(4000, 4999)], 2500, 834, True),
+    ([(4000, 4200), (5699, 6498)], 2500, 834, True),
+    ([(4000, 4200), (5700, 6499)], 2500, 834, False),  # 1500 ms inside the prefix
+    ([(4000, 4200), (5699, 6499)], 2500, 834, False),  # 1000 ms of speech
+    ([(4000, 4999)], 2499, 834, False),
+    ([(4000, 4999)], 2500, 833, False),
+])
+def test_non_initial_lead_trim_measures_both_chunks_from_final_starts(prefix_times, gap, duration, trim):
+    prefix = ["to"] if len(prefix_times) == 1 else ["also", "to"]
+    anchor = prefix_times[-1][1] + gap
+    tokens = ["Remember", *prefix, "check", "these", "figures."]
+    times = [(0, 4000), *prefix_times, (anchor, anchor + 200), (anchor + 200, anchor + 400),
+             (anchor + 400, anchor + duration)]
+    source = alignment([(tokens, times)])
+    plan = build(source, Analyzer((ProtectedSpanDTO("w2", source.words[-1].id, "phrase"),)))
+    previous, current = plan.chunks
+    assert current.word_ids == tuple(word.id for word in source.words[1:])
+    assert current.english_text == " ".join(tokens[1:])
+    assert (current.source_start_ms, current.start_ms) == ((4000, anchor) if trim else (None, 4000))
+    assert current.base_end_ms == anchor + duration
+    assert current.budget.base_units == 9 * (current.base_end_ms - current.start_ms) // 1000
+    assert current.issues == (("reading.english_cps",) if trim else ())
+    assert previous.budget.extension_ms == (500 if trim else 0)
+    assert previous.issues == (() if trim else ("timing.short_frame_gap",))
+    finding, = chunking_report(plan, {})["findings"]
+    assert finding["duration_ms"] == (duration if trim else 4000)
+
+
+@pytest.mark.parametrize("prefix,body", [
+    (["once", "again", "to"], ["check", "these", "figures."]),
+    (["to"], ["check", "figures."]),
+])
+def test_non_initial_lead_trim_requires_short_prefix_and_three_remaining_words(prefix, body):
+    tokens = ["Remember", *prefix, *body]
+    times = [(0, 4000)] + [(4000 + 200 * i, 4200 + 200 * i) for i in range(len(prefix))]
+    times += [(7200 + 500 * i, 7700 + 500 * i) for i in range(len(body))]
+    source = alignment([(tokens, times)])
+    plan = build(source, Analyzer((ProtectedSpanDTO("w2", source.words[-1].id, "phrase"),)))
+    _, current = plan.chunks
+    assert current.start_ms == 4000 and current.source_start_ms is None
+
+
+def test_non_initial_lead_trim_respects_sentence_initial_keep():
+    source = alignment([("Please check these figures.".split(),
+                         [(0, 200), (2700, 2900), (2900, 3300), (3300, 4100)])])
+    plan = build_source_chunks(
+        asset_id="synthetic:test:source", alignment=source, source_alignment_sha256="a" * 64,
+        media=MediaBoundaryDTO("b" * 64, source.audio_duration_ms, None), analyzer=Analyzer(),
+        pause_lead_records=({"id": "s1", "action": "keep", "prefix_word_count": 0, "warning": None},),
+    )
+    chunk, = plan.chunks
+    assert chunk.start_ms == 0 and chunk.source_start_ms is None
 
 
 def test_syntax_failures_are_not_converted_to_punctuation_fallback():

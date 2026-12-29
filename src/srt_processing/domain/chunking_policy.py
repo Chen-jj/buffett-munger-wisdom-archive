@@ -1,8 +1,9 @@
 """The single English source chunking policy."""
 
+from archive_core.interfaces.bilingual import MIN_CHUNK_DURATION_MS
+
 ENGLISH_MAX_CHARACTERS = 84
 ENGLISH_CPS_LIMIT = 20
-MIN_CHUNK_DURATION_MS = 834
 MAX_CHUNK_DURATION_MS = 7000
 CROSS_SENTENCE_MERGE_GAP_LIMIT_MS = 500
 SHORT_RESPLIT_GAP_LIMIT_MS = 300
@@ -39,7 +40,8 @@ SCORE_FIELDS = (
 
 def chunking_policy() -> dict[str, object]:
     return {
-        "version": "english-typed-cue-dp.v19",
+        "version": "english-typed-cue-dp.v20",
+        "non_initial_lead_trim": "post-rescue-pause-lead.v1",
         "english_counting": "unicode-codepoints-with-spaces.v1",
         "chinese_counting": "unicode14-latin-word.v2",
         "english_max_characters": ENGLISH_MAX_CHARACTERS,

@@ -6,7 +6,8 @@ from srt_processing.domain.chunking_policy import chunking_policy
 def test_selected_syntax_library_and_counting_policy_are_versioned():
     assert STANZA_VERSION == "1.11.0"
     policy = chunking_policy()
-    assert policy["version"] == "english-typed-cue-dp.v19"
+    assert policy["version"] == "english-typed-cue-dp.v20"
+    assert policy["non_initial_lead_trim"] == "post-rescue-pause-lead.v1"
     assert policy["short_merge_overspeed_max_empty_frames"] == 3
     assert policy["swallowed_clause_pause_min_gap_ms"] == 800
     assert policy["swallowed_clause_pause_min_side_duration_ms"] == 1500

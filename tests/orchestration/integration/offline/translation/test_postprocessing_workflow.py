@@ -12,6 +12,9 @@ from archive_core.interfaces.bilingual import (
     FinalBilingualDraftDTO,
     SourceChunkPlanDTO,
 )
+from quality_inspection.application.inputs import load_qc_inputs
+from quality_inspection.domain.redlines import evaluate_r11_severe_internal_pause
+from quality_inspection.infrastructure.local import LocalQualityArtifactStore
 from srt_processing.infrastructure.codec import Pysubs2SrtCodec
 from srt_processing.interfaces import SrtProcessingCommand, build_srt_processing_handler
 from tests.orchestration.integration.offline.translation.workflow_support import (
@@ -120,6 +123,59 @@ def test_trimmed_display_start_survives_draft_publication_and_reuse(tmp_path):
     for path in (export.english_srt_path, export.chinese_srt_path, export.bilingual_srt_path):
         cue, = codec.decode(Path(path).read_bytes())
         assert (cue.start_ms, cue.end_ms) == (3200, 4800)
+
+
+def test_non_initial_trim_survives_recut_display_merge_export_and_pause_inspection(tmp_path, monkeypatch):
+    alignment, plan = postprocessing_source((
+        ("Sales", 0, 500, 1, 1), ("rose", 600, 1200, 1, 1),
+        ("in", 1300, 1500, 1, 2), ("our", 4700, 5000, 1, 2),
+        ("new", 5100, 5500, 1, 2), ("stores", 5600, 6900, 1, 2),
+        ("last", 7100, 8000, 1, 2), ("year.", 8100, 8700, 1, 3),
+    ))
+    first, middle, last = plan.chunks
+    trimmed = replace(middle, source_start_ms=middle.start_ms, start_ms=alignment.words[3].start_ms)
+    plan = replace(plan, chunks=(first, trimmed, last))
+    plan.validate_against_alignment(alignment)
+    judge = {
+        "decision": "adjust_boundary", "target_chunk_ids": ["k3"],
+        "guidance": "Keep last year together.", "reason": "The final cue is too short.",
+    }
+    recut = boundary_response(("w1", "w2"), ("w3", "w6"), ("w7", "w8"))
+    merge = {"groups": [{
+        "group_id": "g1", "action": "merge",
+        "merges": [{"chunk_ids": ["c2", "c3"], "chinese_text": "去年在我们的新店", "reason": "Same sentence."}],
+    }]}
+    monkeypatch.setattr(OutOfRangeMeasurer, "measure_width", lambda self, text: len(text) * 5)
+    handler, command, provider, _ = prepare_review_inputs(
+        tmp_path, (alignment, plan), {"k1": "销售额上涨", "k2": "在我们的新店", "k3": "去年"}, judge, recut, merge,
+    )
+
+    outcome = handler.handle(command)
+
+    assert outcome.status == "succeeded", outcome
+    review, _, display = [call.request.to_dict() for call in provider.calls]
+    assert review["cues"][1]["start_ms"] == 4700
+    # The untrimmed pair spans 7400 ms and would exceed the 7 s display limit.
+    assert display["groups"][0]["eligible_pairs"] == [["c2", "c3"]]
+    assert handler.verify(command).status == "reused"
+
+    root = handler.workflow.output_root
+    exporter = build_srt_processing_handler(output_root=root, codec=Pysubs2SrtCodec(), clock=Clock())
+    export = exporter.handle(SrtProcessingCommand(command.asset_id, outcome.manifest_path))
+    assert export.status == "succeeded", export
+    qc = load_qc_inputs(command.asset_id, export.manifest_path, LocalQualityArtifactStore(), root)
+    _, left, right = qc.cues
+    assert left.word_ids == ("w3", "w4", "w5", "w6") and right.word_ids == ("w7", "w8")
+    assert (left.start_ms, right.start_ms) == (4700, 7100)
+    assert left.chinese_display_group_id == right.chinese_display_group_id == "dg1"
+    for track in ("english", "bilingual"):
+        assert [(cue.start_ms, cue.end_ms) for cue in qc.srt_tracks[track]] == [(0, 1200), (4700, 6900), (7100, 8700)]
+    _, chinese = qc.srt_tracks["chinese"]
+    assert (chinese.start_ms, chinese.end_ms, chinese.text) == (4700, 8700, "去年在我们的新店")
+    untrimmed = replace(left, start_ms=middle.start_ms)
+    findings, _ = evaluate_r11_severe_internal_pause(qc.alignment_data, (untrimmed,))
+    assert [finding.cue_id for finding in findings] == ["c2"]
+    assert evaluate_r11_severe_internal_pause(qc.alignment_data, qc.cues) == ((), ())
 
 
 def test_untriggered_draft_preserves_every_cue_and_reports_reading_warnings(tmp_path):

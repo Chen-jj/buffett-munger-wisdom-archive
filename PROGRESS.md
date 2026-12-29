@@ -1,8 +1,10 @@
 # 当前交接
 
-最近核对 **2026-12-26（Asia/Shanghai）**。
+最近核对 **2026-12-29（Asia/Shanghai）**。
 
 ## 待复核
+
+- **ADR-0046 非句首缩头后的中文观感。** 待授权按新预算重译并连播核听 15 处命中片段，重点复核 Part 1 `k186` 的中文超速、Part 2 `k627` 的合屏与 `k1768` 的跨屏衔接。Part 2 当前仍有 65 项切块前核听待处理。[ADR-0046](docs/archive/decisions/0046-non-initial-chunk-lead-pause-trim.md)
 
 - **ADR-0043 切块质量。** 已归档实现，翻译后处理 16 处展示起点继承通过离线回放。待复核超速、盲评门槛、强停顿连词撕裂、必要句首前缀长静音，以及人工复核和真实成片。 [ADR-0043](docs/archive/decisions/0043-semantic-chunking-pause-guardrails-and-downstream-hardening.md)
 

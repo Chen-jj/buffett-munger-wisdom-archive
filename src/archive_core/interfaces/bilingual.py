@@ -22,6 +22,8 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _WORD = re.compile(r"w[1-9][0-9]*")
 _DISPLAY_GROUP = re.compile(r"dg[1-9][0-9]*")
 _Cue = TypeVar("_Cue")
+MIN_CHUNK_DURATION_MS = 834
+_MARK_GAP_MS = 1500
 _STAGES = frozenset({
     "acquisition", "media_download", "media_derivation", "transcription",
     "transcription_fusion", "source_alignment", "source_chunking", "translation",
@@ -264,7 +266,7 @@ def validate_lead_omissions(
             if type(start) is not int or type(end) is not int:
                 raise ValueError("invalid omission timestamps")
             gaps.append(start - end)
-        if max(gaps, default=0) < 2500 or (len(ids) < total and gaps[-1] < 1500):
+        if max(gaps, default=0) < 2500 or (len(ids) < total and gaps[-1] < _MARK_GAP_MS):
             raise ValueError("omission requires an opening pause")
         previous = first + len(ids) - 1
         result.append(ids)
@@ -320,18 +322,21 @@ def _validate_ranges(
         base_end_ms = item.end_ms if omitted else item.base_end_ms
         expected_start = trimmed.get(words[0].id, words[0].start_ms)
         if any(word.id in trimmed for word in words[1:]):
-            raise ValueError("a cue must not absorb a trimmed sentence start")
+            raise ValueError("a cue must not absorb a trimmed chunk start")
         if item.start_ms != expected_start or base_end_ms != words[-1].end_ms:
             raise ValueError("source timing anchors must not move")
         if isinstance(item, SourceChunkDTO) and item.source_start_ms is not None:
             sentence = sentence_for_word[words[0].id]
-            remaining = word_positions[sentence.last_word_id] - position + 1
-            if (item.source_start_ms != words[0].start_ms or words[0].id != sentence.first_word_id
-                    or not any(remaining - k >= 3 and item.start_ms == words[k].start_ms
-                               and item.start_ms - words[k - 1].end_ms >= 2500
-                               and sum(w.end_ms - w.start_ms for w in words[:k]) < 1000
-                               for k in range(1, min(3, len(words))))):
-                raise ValueError("invalid trimmed sentence start")
+            initial = words[0].id == sentence.first_word_id
+            remaining = word_positions[sentence.last_word_id] - position + 1 if initial else len(words)
+            k = next((i for i in range(1, min(3, len(words))) if words[i].start_ms == item.start_ms), None)
+            if (item.source_start_ms != words[0].start_ms or k is None or remaining - k < 3
+                    or item.start_ms - words[k - 1].end_ms < 2500
+                    or sum(w.end_ms - w.start_ms for w in words[:k]) >= 1000):
+                raise ValueError("invalid trimmed sentence start" if initial else "invalid trimmed chunk start")
+            if not initial and (base_end_ms - item.start_ms < MIN_CHUNK_DURATION_MS
+                                or (k == 2 and words[1].start_ms - words[0].end_ms >= _MARK_GAP_MS)):
+                raise ValueError("invalid trimmed chunk start")
         end_ms = getattr(item, "final_end_ms", base_end_ms)
         if end_ms > duration_ms or (not omitted and item.start_ms < previous_end):
             raise ValueError("cues must not overlap or exceed media")

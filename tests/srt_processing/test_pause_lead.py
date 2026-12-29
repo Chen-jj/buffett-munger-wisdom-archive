@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from archive_core.interfaces.bilingual import MediaBoundaryDTO, SourceChunkPlanDTO
+from archive_core.interfaces.bilingual import MediaBoundaryDTO, ReadingBudgetDTO, SourceChunkDTO, SourceChunkPlanDTO
 from srt_processing.interfaces.source_chunking import SourceChunkingCommand, build_source_chunking_handler
 from tests.srt_processing.test_source_chunking import Analyzer, alignment
 
@@ -114,6 +114,54 @@ def test_trim_only_moves_display_start_below_one_second(tmp_path, spoken, effect
     assert chunk.start_ms == (3500 if effective else 0)
     if effective:
         assert chunk.source_start_ms == 0
+
+
+def test_sentence_trim_still_allows_a_second_long_pause(tmp_path):
+    source = alignment([("And so we went home.".split(),
+                         [(0, 200), (2700, 2900), (5400, 5600), (5600, 5900), (5900, 6200)])])
+    plan, _ = run(tmp_path, prepare(tmp_path, source), Stub("trim_start", 2))
+    chunk, = plan.chunks
+    assert (chunk.source_start_ms, chunk.start_ms) == (0, 5400)
+
+
+def non_initial_trim(*, prefix=((1000, 1500), (2999, 3498)), body=((6000, 6200), (6200, 6400), (6400, 6834)),
+                     start=6000, original=None):
+    times = [(0, 900), *prefix, *body, (7000, 8000)]
+    source = alignment([(["word"] * len(times), times)])
+
+    def chunk(number, words):
+        return SourceChunkDTO(f"k{number}", tuple(w.id for w in words), ("s1",), " ".join(w.text for w in words),
+                              words[0].start_ms, words[-1].end_ms, ReadingBudgetDTO(7, 7, 0), ())
+
+    # Keep a following chunk in the same sentence to test the chunk-local remainder.
+    middle = replace(chunk(2, source.words[1:-1]), start_ms=start,
+                     source_start_ms=prefix[0][0] if original is None else original)
+    plan = SourceChunkPlanDTO("synthetic:test:source", "a" * 64, MediaBoundaryDTO("b" * 64, 9000, None),
+                              {"version": "test"}, Analyzer.identity,
+                              (chunk(1, source.words[:1]), middle, chunk(3, source.words[-1:])), (), ())
+    return source, plan
+
+
+@pytest.mark.parametrize("prefix", [((2501, 3500),), ((1000, 1500), (2999, 3498))])
+def test_non_initial_trim_contract_accepts_limit_values(prefix):
+    source, plan = non_initial_trim(prefix=prefix)
+    plan.validate_against_alignment(source)
+
+
+@pytest.mark.parametrize("changes", [
+    pytest.param({"prefix": ((1000, 1500), (2999, 3499))}, id="spoken-1000"),
+    pytest.param({"prefix": ((1000, 1500), (3000, 3499))}, id="internal-gap-1500"),
+    pytest.param({"prefix": ((2502, 3501),)}, id="pause-2499"),
+    pytest.param({"prefix": ((1000, 1100), (2100, 2200), (3200, 3500))}, id="three-word-prefix"),
+    pytest.param({"body": ((6000, 6400), (6400, 6834))}, id="two-words-left-in-chunk"),
+    pytest.param({"body": ((6000, 6200), (6200, 6400), (6400, 6833))}, id="remaining-duration-833"),
+    pytest.param({"start": 5999}, id="forged-display-start"),
+    pytest.param({"original": 1001}, id="forged-source-start"),
+])
+def test_non_initial_trim_contract_rejects_invalid_anchors(changes):
+    source, plan = non_initial_trim(**changes)
+    with pytest.raises(ValueError, match="invalid trimmed .*start"):
+        plan.validate_against_alignment(source)
 
 
 @pytest.mark.parametrize("action,count", [("omit_prefix", 1), ("trim_start", 1), ("omit_sentence", 0)])

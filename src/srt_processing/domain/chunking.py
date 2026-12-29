@@ -19,6 +19,7 @@ from archive_core.interfaces.bilingual import (
 
 from archive_core.interfaces.bilingual_timing import empty_frame_count, maximum_extension_ms
 
+from . import pause_lead
 from .chunking_policy import (
     CHINESE_CPS_LIMIT, CHINESE_LINE_TARGET_UNITS, CROSS_SENTENCE_MERGE_GAP_LIMIT_MS,
     COMPLETE_SENTENCE_MAX_EMPTY_FRAMES, SHORT_MERGE_OVERSPEED_MAX_EMPTY_FRAMES, SHORT_RESPLIT_GAP_LIMIT_MS,
@@ -847,6 +848,18 @@ def _sentence_views(alignment, analyses, records):
     return views, tuple(omissions), trims
 
 
+def _non_initial_display_start(part: tuple[TimedWordDTO, ...]) -> int:
+    start = part[0].start_ms
+    for k in range(1, min(pause_lead.MAX_PREFIX, len(part) - pause_lead.MIN_REMAINDER) + 1):
+        if k == 2 and part[1].start_ms - part[0].end_ms >= pause_lead.MARK_GAP_MS:
+            break
+        if (sum(w.end_ms - w.start_ms for w in part[:k]) < pause_lead.MAX_TRIM_SPEECH_MS
+                and part[k].start_ms - part[k - 1].end_ms >= pause_lead.LEAD_GAP_MS
+                and part[-1].end_ms - part[k].start_ms >= MIN_CHUNK_DURATION_MS):
+            start = part[k].start_ms
+    return start
+
+
 def build_source_chunks(
     *, asset_id: str, alignment: SourceAlignmentDTO, source_alignment_sha256: str,
     media: MediaBoundaryDTO, analyzer: ConstituencyAnalyzer,
@@ -931,17 +944,29 @@ def build_source_chunks(
     _split_final_punctuation_pauses(groups, rescue_scorer, sentences, punctuation_offsets)
     _rescue_final_short_chunks(groups, rescue_scorer, sentences, source_sentences, section_for_sentence)
 
+    # A later start also changes the preceding chunk's extension and frame gap.
+    display_starts = []
+    for part in groups:
+        first = part[0]
+        start = first.start_ms
+        if first.id not in trims and first.id != source_sentences[sentence_for_word[first.id]].first_word_id:
+            start = _non_initial_display_start(part)
+            if start != first.start_ms:
+                trims[first.id] = first.start_ms
+        display_starts.append(start)
+
     chunks = []
     for position, part in enumerate(groups):
         text = reconstruct_sentence_text(part)
-        duration = part[-1].end_ms - part[0].start_ms
-        next_start = groups[position + 1][0].start_ms if position + 1 < len(groups) else None
-        budget, gap_issues = reading_budget(media, part[0].start_ms, part[-1].end_ms, next_start)
+        start = display_starts[position]
+        duration = part[-1].end_ms - start
+        next_start = display_starts[position + 1] if position + 1 < len(groups) else None
+        budget, gap_issues = reading_budget(media, start, part[-1].end_ms, next_start)
         issues = chunk_issues(text, duration) + gap_issues
         chunks.append(SourceChunkDTO(
             id=f"k{position + 1}", word_ids=tuple(word.id for word in part),
             sentence_ids=sentences(part), english_text=text,
-            start_ms=part[0].start_ms, base_end_ms=part[-1].end_ms,
+            start_ms=start, base_end_ms=part[-1].end_ms,
             budget=budget, issues=issues, source_start_ms=trims.get(part[0].id),
         ))
     result = SourceChunkPlanDTO(
