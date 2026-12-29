@@ -131,18 +131,30 @@ def test_r12_verified_number_matching_eliminates_false_positives(english, chines
 
 
 def test_r12_verified_number_mismatch_catches_real_discrepancies():
+    from quality_inspection.domain.redlines import evaluate_r12_with_s1_signals
+
     cues = (
         cue(1, "There were five", "有三", start=100),
         cue(2, "The fund", "两只基金"),
         cue(3, "It gained 5%", "涨了五"),
         cue(4, "It gained 3.5%", "上涨"),
         cue(5, "In 1998 we bought $20 billion", "1988年我们买了200亿美元"),
+        cue(6, "The fund", "五只基金"),
+        cue(7, "The fund", "涨了3%"),
     )
     hits = find_number_mismatch_cues(cues)
-    assert [hit["cue_id"] for hit in hits] == ["c1", "c2", "c3", "c4", "c5"]
+    assert [hit["cue_id"] for hit in hits] == ["c1", "c3", "c4", "c5", "c6", "c7"]
+
+    s0, s1 = evaluate_r12_with_s1_signals(cues)
+    assert [f.cue_id for f in s0] == ["c1", "c3", "c4", "c5", "c6", "c7"]
+    assert [sig.cue_id for sig in s1] == ["c2"]
+    assert s1[0].code == "s1_zh_small_number_addition"
+    assert s1[0].added_chinese_numbers == ("2",)
 
 
 def test_o3_comfort_duration_ratio_and_four_stage_funnel():
+    from quality_inspection.domain.models import NumberAdditionSignal
+
     cues = (
         cue(1, "Comfortable line", "舒适单行字幕", start=0, duration=3000),  # comfort (3000ms)
         cue(2, "Flash", "闪屏", start=3500, duration=500),                    # <834ms (500ms, not comfort)
@@ -165,9 +177,13 @@ def test_o3_comfort_duration_ratio_and_four_stage_funnel():
         findings=[],
         s1_lint=stats["s1_lint"],
         s1_pause_signals=(InternalPauseSignal("c1", 0, 3000, 1, "a", "b", 200, 3000, 2800, False, 3, "s1"),),
+        s1_number_signals=(
+            NumberAdditionSignal("c1", ("c1",), 0, 3000, (), ("2",), ("2",), "The fund", "两只基金"),
+        ),
     )
     assert [stage["stage"] for stage in funnel] == ["fusion", "chunking", "translation_merge", "rendering"]
     assert funnel[1]["signals"]["s1_mid_pauses"] == 1
+    assert funnel[2]["signals"]["s1_zh_small_number_additions"] == 1
 
 
 def test_history_comparison_computes_deltas_baseline_alerts_and_fingerprint_diffs():

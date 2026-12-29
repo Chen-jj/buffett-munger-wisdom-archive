@@ -11,7 +11,13 @@ import re
 from archive_core.interfaces.bilingual import chinese_display_groups
 from archive_core.interfaces.bilingual_timing import chinese_half_units
 
-from .models import CueRecord, InternalPauseSignal, PreflightCueMetric, PreviewClipCandidate
+from .models import (
+    CueRecord,
+    InternalPauseSignal,
+    NumberAdditionSignal,
+    PreflightCueMetric,
+    PreviewClipCandidate,
+)
 from .statistics import postprocessing_window_changed
 
 
@@ -385,6 +391,7 @@ def build_review_queue(
     findings: list[dict],
     s1_lint_findings: list[dict],
     s1_pause_signals: tuple[InternalPauseSignal, ...],
+    s1_number_signals: tuple[NumberAdditionSignal, ...] = (),
     fusion_data: Mapping | None = None,
     aligned_asr_data: Mapping | None = None,
     postprocessing_report: Mapping | None = None,
@@ -561,6 +568,7 @@ def build_review_queue(
 
     # 2. Cat-A High-Risk Ranked Queue (Top 12-15 across whole video by risk_score descending)
     s1_pause_by_cue = {sig.cue_id: sig for sig in s1_pause_signals}
+    s1_number_by_cue = {sig.cue_id: sig for sig in s1_number_signals}
     scored_groups: list[dict] = []
 
     for group in groups:
@@ -585,6 +593,18 @@ def build_review_queue(
                 reasons.append(f"句内停顿 {sig.gap_ms / 1000:.2f}s（{sig.left_word!r} → {sig.right_word!r}）")
                 codes.append("s1_internal_pause")
                 pause_detail = sig.to_dict()
+                break
+
+        # Signal A2: S1 ZH-only bare small-integer addition (2..4, non-percent)
+        for c in group:
+            if c.cue_id in s1_number_by_cue:
+                num_sig = s1_number_by_cue[c.cue_id]
+                score += 20.0
+                added_str = ", ".join(num_sig.added_chinese_numbers)
+                reasons.append(
+                    f"中文补充小整数（+{added_str}，EN={list(num_sig.english_numbers)} vs ZH={list(num_sig.chinese_numbers)}）"
+                )
+                codes.append("s1_zh_small_number_addition")
                 break
 
         # Signal B: Fusion substitution / low acoustic alignment score

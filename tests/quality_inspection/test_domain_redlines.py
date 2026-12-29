@@ -606,3 +606,176 @@ def test_redline_summary_preserves_r7_and_combines_findings_in_rule_order():
     assert result["findings"] == [font.to_dict(), video.to_dict()]
     assert build_redline_summary((), (), (), (), (), (), "FAIL")["hard_redline_passed"] is False
     assert build_redline_summary((), (), (), (), (), (), "PASS")["hard_redline_passed"] is True
+
+
+@pytest.mark.parametrize(("english", "chinese"), [
+    # 1. NFKC ellipsis bug fix
+    ("from 1920, 1930.", "从1920年…1930年算起"),
+    ("from 1920...1930", "从1920年到1930年"),
+    # 2. 百分之X percentage parsing
+    ("Revenue grew 20% and 50%", "营收增长百分之二十和百分之五十"),
+    # 3. Symmetric clock time
+    ("Well, it's 3:45 in Omaha", "现在是奥马哈时间3点45分"),
+    ("Meet at 3:30 and 3:05", "3点半和3点05分见面"),
+    ("Starts at 3:00 sharp", "下午3点整开始"),
+    # 4. General non-numeric Chinese expressions
+    ("Don't sell the mineral rights", "千万别把矿产权卖了"),
+    ("Never borrow money", "千万不要借钱"),
+    ("Pick yourself a sandwich", "去拿个三明治吃"),
+    ("Three sandwiches", "三个三明治"),
+    ("Ten million dollars", "一千万美元"),
+    ("Ten million dollars", "千万美元"),
+    # 5. Symmetric ordinals & centuries
+    ("after we adopted the 19th Amendment in 1920", "1920年通过宪法第19修正案后"),
+    ("the 19th Amendment", "第十九修正案"),
+    ("go to part two", "来看第二部分"),
+    ("three criteria, the second of which", "符合3项标准，其中第2项"),
+    ("in the 20th century", "在20世纪"),
+    ("in the twentieth century", "在二十世纪"),
+    ("nobody could have dreamt of in 1790s.", "18世纪90年代的人做梦也想不到"),
+    ("First of all, we agree", "首先，我们同意"),
+    ("First of all, we agree", "第一，我们同意"),
+    ("Secondly, we applaud", "其次，我们赞赏"),
+    ("Fourthly, we clarify", "第四，我们澄清"),
+    ("Do I hear a second?", "有人附议吗？"),
+    ("I second the motion.", "我附议这项动议"),
+    ("Wait a second, let me check", "等一下，我看看"),
+    # 6. Symmetric N-for-1 ratio
+    ("there's been 20-for-1", "物价涨到了原来的20倍"),
+    ("increased at 5000-for-1", "财富增长到了原来的5000倍"),
+    ("make 100-for-1", "让本金变成原来的100倍"),
+    # 7. Symmetric fractions & mixed numbers
+    ("during that 9 1/2 month period", "就在那大约9个半月的时间里"),
+    ("three and a half years", "三年半"),
+    ("the odds are about eight billion to one", "概率约为80亿分之一"),
+    ("entitled to 1/10, 000 of one vote", "每股有万分之一票表决权"),
+    ("one in a million chance", "百万分之一的机会"),
+    ("one in ten people", "十分之一的人"),
+    ("about a quarter of the 48 states", "约48个州的四分之一"),
+    ("After 9/11 closed the market for four days", "9·11事件导致股市休市4天"),
+    # 8. Multi-item shared % and shared scale
+    ("own 6 or 7 or 8% of a company", "持有公司6%、7%或8%的股份"),
+    ("goes down 20 or 30 or 40%", "跌了20%、30%或40%"),
+    ("between 7 and 8 billion for 10% of four companies", "70亿到80亿美元之间，买下4家公司10%的股份"),
+    ("operating earnings of 5, almost 6 billion", "营业利润有50亿，快到60亿美元了"),
+    ("In 2020, 5% of firms earned 5 billion", "2020年有5%的公司赚了50亿"),
+    # 9. Symmetric adjacent approximate pairs
+    ("right around the day or two leading", "就在前面那一两天"),
+    ("in a moment or two", "再过一会儿"),
+    ("in the last six or seven weeks", "过去六七周里"),
+    ("whether two or three years from now", "两三年后"),
+    ("two or three million dollars", "两三百万美元"),
+    ("a million or two", "一两百万"),
+    # 10. Implicit quantity words as optional candidates
+    ("And both", "而这两类人"),
+    ("as of a couple days ago, 1498 views", "截至两天前，达到了1498次"),
+    ("in the last couple of months", "在过去这两个月里"),
+    ("our purchases were a couple of billion more", "买入金额多了大约20亿美元"),
+    ("whether annual, biennial, or triennial", "每年、每两年还是每三年"),
+    ("offered $2,000, and the next day $1,200", "出2000美元，第二天出1200美元"),
+    # 11. Spoken/abbreviated forms
+    ("the margin requirements in' 29", "1929年的保证金要求"),
+    ("back in '08", "早在2008年"),
+    ("the crash in '87", "1987年的崩盘"),
+    ("half of 1% is a million-7", "0.5%就是170万"),
+    ("earned two billion-5", "赚了25亿"),
+])
+def test_r12_plan_a_symmetric_normalization_eliminates_false_positives(english, chinese):
+    from quality_inspection.domain.models import CueRecord
+    from quality_inspection.domain.redlines import evaluate_r12_with_s1_signals
+
+    cues = (CueRecord("c1", ("w1",), ("s1",), english, chinese, 0, 2000, 2000, ("k1",)),)
+    s0, s1 = evaluate_r12_with_s1_signals(cues)
+    assert s0 == ()
+    assert s1 == ()
+
+
+@pytest.mark.parametrize(("english", "chinese"), [
+    # Ellipsis real mismatch
+    ("from 1920, 1930.", "从1920年…1940年算起"),
+    # 百分之X real mismatch (recall fix!)
+    ("Revenue grew 20%", "营收增长百分之五十"),
+    ("200,000 ounces took care of 20", "20万盎司付清了百分之二十"),
+    ("The fund grew", "基金增长百分之三"),
+    # Clock time real mismatch
+    ("It's 3:45 in Omaha", "奥马哈时间3点15分"),
+    ("Meet at 3:30", "3点15分见面"),
+    ("Meet at 3:05", "3点50分见面"),
+    # 千万 real amount mismatch (must not be suppressed!)
+    ("Five million dollars", "一千万美元"),
+    ("Two million dollars", "千万美元"),
+    ("Three sandwiches", "五个三明治"),
+    # Ordinals & centuries real mismatch
+    ("the 19th Amendment", "第18修正案"),
+    ("the 19th Amendment", "第十八修正案"),
+    ("go to part two", "来看第三部分"),
+    ("the second of which", "其中第3项"),
+    ("in the 20th century", "在19世纪"),
+    # N-for-1 real mismatch
+    ("increased at 5000-for-1", "财富增长到了原来的500倍"),
+    ("make 100-for-1", "变成原来的10倍"),
+    # Fractions & mixed numbers real mismatch
+    ("during that 9 1/2 month period", "大约8个半月的时间里"),
+    ("during that 9 1/2 month period", "大约9个月的时间里"),
+    ("about eight billion to one", "概率约为8亿分之一"),
+    ("entitled to 1/10, 000 of one vote", "每股有千分之一票表决权"),
+    ("one in a million chance", "十万分之一的机会"),
+    ("about a quarter of the states", "约三分之一的州"),
+    # Shared % and shared scale real mismatch
+    ("own 6 or 7 or 8%", "持有6%、7%或9%"),
+    ("between 7 and 8 billion", "70亿到90亿美元之间"),
+    ("earnings of 5, almost 6 billion", "利润50亿，快到70亿"),
+    # Adjacent approximate pairs real mismatch
+    ("two or three years from now", "五六年后"),
+    ("six or seven weeks", "两三周"),
+    ("two or three million", "五六百万"),
+    # Implicit quantity words real mismatch
+    ("And both", "这五类人"),
+    ("a couple of billion more", "多了大约50亿美元"),
+    ("a couple days ago, 1498 views", "两天前，达到了1598次"),
+    ("biennial or triennial", "每两年还是每五年"),
+    # Spoken/abbreviated forms real mismatch
+    ("margin requirements in' 29", "1928年的保证金要求"),
+    ("margin requirements in' 29", "当年的保证金要求"),
+    ("back in '08", "2009年"),
+    ("crash in '87", "1988年的崩盘"),
+    ("talking a million-7", "就是180万"),
+    ("earned two billion-5", "赚了23亿"),
+    # ZH-only additions that MUST remain S0 (>= 5, decimal, percent, negative)
+    ("The fund", "五只基金"),
+    ("The fund", "2.5只基金"),
+    ("The fund", "涨了3%"),
+    ("The fund", "零下3度"),
+])
+def test_r12_plan_a_recall_probes_still_caught_as_s0(english, chinese):
+    from quality_inspection.domain.models import CueRecord
+    from quality_inspection.domain.redlines import evaluate_r12_with_s1_signals
+
+    cues = (CueRecord("c1", ("w1",), ("s1",), english, chinese, 0, 2000, 2000, ("k1",)),)
+    s0, s1 = evaluate_r12_with_s1_signals(cues)
+    assert len(s0) == 1 and s0[0].rule_id == "R12"
+    assert s1 == ()
+
+
+@pytest.mark.parametrize(("english", "chinese", "expected_added"), [
+    ("They've produced 21 billion barrels of oil", "这两个州已经产出了210亿桶石油", ("2",)),
+    ("So, it was identical.", "所以两块地完全一样", ("2",)),
+    ("they're in a reasonably decent position.", "这三项业务的状况还算不错", ("3",)),
+    ("in the airline business.", "这4家都是航空公司", ("4",)),
+    ("The fund", "两只基金", ("2",)),
+])
+def test_r12_plan_a_downgrades_zh_small_integer_additions_to_s1(english, chinese, expected_added):
+    from quality_inspection.domain.models import CueRecord
+    from quality_inspection.domain.redlines import (
+        evaluate_r12_verified_number_mismatch,
+        evaluate_r12_with_s1_signals,
+    )
+
+    cues = (CueRecord("c1", ("w1",), ("s1",), english, chinese, 0, 2000, 2000, ("k1",)),)
+    assert evaluate_r12_verified_number_mismatch(cues) == ()
+    s0, s1 = evaluate_r12_with_s1_signals(cues)
+    assert s0 == ()
+    assert len(s1) == 1
+    assert s1[0].code == "s1_zh_small_number_addition"
+    assert s1[0].added_chinese_numbers == expected_added
+    assert s1[0].to_dict()["rule_id"] == "S1_NUMBER"

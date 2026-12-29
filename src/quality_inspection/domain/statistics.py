@@ -10,7 +10,15 @@ from datetime import datetime, timezone
 from archive_core.interfaces.bilingual import chinese_display_groups
 from archive_core.interfaces.bilingual_timing import chinese_half_units
 
-from .models import ConfigFingerprint, CueRecord, HistorySnapshot, InternalPauseSignal, PreflightCueMetric, RedlineFinding
+from .models import (
+    ConfigFingerprint,
+    CueRecord,
+    HistorySnapshot,
+    InternalPauseSignal,
+    NumberAdditionSignal,
+    PreflightCueMetric,
+    RedlineFinding,
+)
 from .redlines import evaluate_r12_verified_number_mismatch, evaluate_s1_style_lint
 
 
@@ -413,6 +421,7 @@ def build_health_funnel(
     findings: list[dict],
     s1_lint: Mapping[str, object],
     s1_pause_signals: tuple[InternalPauseSignal, ...],
+    s1_number_signals: tuple[NumberAdditionSignal, ...] = (),
     chunking_diagnostics: Mapping[str, object] | None = None,
 ) -> list[dict]:
     """Construct the four-stage horizontal health funnel for WebUI (Fusion -> Chunking -> Translation/Merge -> Rendering)."""
@@ -483,6 +492,7 @@ def build_health_funnel(
                 "r8_untranslated": _count(("R8",)),
                 "r9_dirty_artifact": _count(("R9",)),
                 "r12_number_mismatch": _count(("R12",)),
+                "s1_zh_small_number_additions": len(s1_number_signals),
                 "r13_fallback": _count(("R13",)),
                 "s1_lint_total": int(s1_lint.get("total", 0)),
                 "pass2_rejection_rate": d6["value"],

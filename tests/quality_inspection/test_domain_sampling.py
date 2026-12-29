@@ -218,3 +218,35 @@ def test_2200ms_internal_pause_does_not_trigger_review_or_targeted_preview():
     assert not findings and not signals
     assert not queue["must_review"] and not queue["cat_a"]
     assert clips and all(clip.category == "B" and not clip.cue_ids for clip in clips)
+
+
+def test_s1_number_addition_signal_surfaces_in_cat_a_without_blocking_must_review():
+    from quality_inspection.domain.models import NumberAdditionSignal
+
+    cue = _cue(1, 10_000, 2_500, chinese="这两个州产出了210亿桶石油", english="They produced 21 billion barrels")
+    sig = NumberAdditionSignal(
+        cue_id="c1",
+        cue_ids=("c1",),
+        start_ms=10_000,
+        end_ms=12_500,
+        english_numbers=("21000000000",),
+        chinese_numbers=("2", "21000000000"),
+        added_chinese_numbers=("2",),
+        english_text=cue.english_text,
+        chinese_text=cue.chinese_text,
+    )
+    queue = build_review_queue(
+        asset_id="cnbc:2020:s1num",
+        duration_ms=700_000,
+        cues=(cue,),
+        alignment_sentences=(),
+        cue_metrics=(_metric(cue),),
+        findings=[],
+        s1_lint_findings=[],
+        s1_pause_signals=(),
+        s1_number_signals=(sig,),
+    )
+    assert queue["must_review"] == []
+    assert len(queue["cat_a"]) == 1
+    assert queue["cat_a"][0]["severity"] == "s1"
+    assert "s1_zh_small_number_addition" in queue["cat_a"][0]["trigger_codes"]

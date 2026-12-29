@@ -230,10 +230,13 @@ def _chinese_value(expression: str) -> Decimal:
     return total + (pending or 0)
 
 
+_ELLIPSIS_RE = re.compile(r"\.{2,}")
+
+
 def normalized_chinese_numbers(text: str) -> set[tuple[Decimal, bool]]:
     """Return definite signed values and percentage markers from Chinese text."""
     values = set()
-    for match in _NUMBER_ZH.finditer(normalize("NFKC", text)):
+    for match in _NUMBER_ZH.finditer(_ELLIPSIS_RE.sub(" ", normalize("NFKC", text))):
         expression = match["value"]
         if "几" in expression:
             continue
@@ -245,20 +248,55 @@ def normalized_chinese_numbers(text: str) -> set[tuple[Decimal, bool]]:
     return values
 
 
+_ZH_CLOCK_TIME_COLON_RE = re.compile(
+    r"(?<![0-9:])(?P<h>2[0-4]|1[0-9]|0?[0-9]):(?P<m>[0-5][0-9])(?![0-9:])"
+)
+_ZH_CLOCK_TIME_RE = re.compile(
+    r"(?<![0-9.零〇一二两三四五六七八九十百千万亿])"
+    r"(?P<h>2[0-4]|1[0-9]|[0-9]|二十[一二三四]?|十[一二三四五六七八九]?|[零〇一二两三四五六七八九])点"
+    r"(?:(?P<half>半)|(?:零|〇)?(?P<m>[0-5]?[0-9]|[一二三四五]十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二三四五六七八九])分|(?P<exact>整|钟))"
+)
 _ZH_FRACTION_RE = re.compile(
     r"(?P<denom>[0-9零〇一二两三四五六七八九十百千万亿]+)分之(?P<num>[0-9零〇一二两三四五六七八九十百千万亿半]+)"
 )
-_ZH_APPROX_PAIR_RE = re.compile(
+_ZH_MIXED_HALF_RE = re.compile(
+    r"(?<![0-9.零〇一二两三四五六七八九十百千万亿])"
+    r"(?:"
+    r"(?P<num_mw>[0-9]+|[一二两三四五六七八九十]+)(?:个|年|天|周|月|小时|分钟|秒|倍|块|斤|公斤|公里|英里|米|英尺|英寸|吨|桶|盎司|打|次|遍|回|代|轮|家|只|条|张|本|辆|架|艘|座|层|组|对|双)半"
+    r"|(?P<num_bare>[1-9][0-9]*)半"
+    r")"
+    r"(?P<scale>(?:十万|百万|千万|十亿|百亿|千亿|[十百千万亿]))?"
+)
+_ZH_ADJ_PAIR_VALUES = {
+    "一两": (1, 2),
+    "两三": (2, 3),
+    "二三": (2, 3),
+    "三四": (3, 4),
+    "四五": (4, 5),
+    "五六": (5, 6),
+    "六七": (6, 7),
+    "七八": (7, 8),
+    "八九": (8, 9),
+}
+_ZH_ADJ_PAIR_RE = re.compile(
+    r"(?<![0-9.零〇一二两三四五六七八九十百千万亿])"
+    r"(?P<pair>一两|两三|二三|三四|四五|五六|六七|七八|八九)"
+    r"(?P<scale>(?:十万|百万|千万|十亿|百亿|千亿|[十百千万亿]))?"
+    r"(?![0-9零〇一二两三四五六七八九])"
+)
+_ZH_VAGUE_APPROX_RE = re.compile(
     r"(?<![0-9零〇一二两三四五六七八九十百千万亿])"
-    r"(?:一两|两三|三四|四五|五六|六七|七八|八九|三两|十有八九|数十[万亿千百]?|数百|数千|数万|数亿)"
+    r"(?:三两|十有八九|数十[万亿千百]?|数百|数千|数万|数亿)"
 )
 _ZH_LEXICAL_NUM_RE = re.compile(
-    r"百货|十分|一般|一切|一起|一直|一定|一样|一下|一如既往|一度|一再|一律|一致|一方面|唯一|统一|"
+    r"百货|十分(?!之)|一般|一切|一起|一直|一定|一样|一下|一如既往|一度|一再|一律|一致|一方面|唯一|统一|"
     r"独一无二|一塌糊涂|一帆风顺|一视同仁|一模一样|一目了然|一清二楚|一干二净|一举两得|一石二鸟|"
     r"一败涂地|一蹶不振|一意孤行|一筹莫展|一知半解|一窍不通|一针见血|一概而论|一成不变|一劳永逸|"
     r"一厢情愿|一气呵成|一脉相承|一往无前|一马当先|一枝独秀|一触即发|一蹴而就|一跃而起|一落千丈|"
-    r"两方面|两边|两手|两难|两者|二战|百姓|千方百计|千真万确|千差万别|万一|万分|万不得已|万无一失|"
-    r"(?:星期|周)[一二三四五六]|疯狂三月"
+    r"两方面|两边|两手|两难|两者|二战|百姓|千方百计|千真万确|千差万别|万一|万分(?!之)|万不得已|万无一失|"
+    r"(?<![0-9零〇一二两三四五六七八九十百])千万(?:别|不要|不能|不可|要|记住|小心|注意|莫|得|记得)|"
+    r"三明治|二氧化碳|一氧化碳|红十字(?:会)?|十字路口|五角大楼|"
+    r"(?:星期|周)[一二三四五六日天]+|疯狂三月"
 )
 _ZH_APPROX_SCALE_JOIN_RE = re.compile(r"(?<=[0-9零〇一二两三四五六七八九十百千万亿])[多余来几](?=[十百千万亿])")
 _ZH_VERIFIED_NUMBER_RE = re.compile(
@@ -280,20 +318,105 @@ def verified_chinese_numbers(text: str) -> tuple[set[tuple[Decimal, bool]], bool
     - Eliminates false positives from Chinese idioms / measure words / weak '一'
       (e.g. 一如既往, 这一趟, 一段时间, 一切顺利).
     - Fixes decimal '点' parsing so '起点1789' and '381.17点' are parsed accurately.
+    - Normalizes clock times (H:MM / H点MM分 / H点半), non-percent fractions (N分之一),
+      mixed half fractions (N个半 / N年半), and adjacent approximate pairs (一两/两三/六七).
+    - Preserves `百分之X` percentages instead of stripping them as fractions.
     - Returns `has_explicit_numeric = True` only when Chinese text contains Arabic digits,
-      a cardinal >= 2, or an explicit scale/percentage marker (十/百/千/万/亿/%).
+      a cardinal >= 2, or an explicit scale/percentage/fraction/clock marker.
     """
-    norm = normalize("NFKC", text)
+    norm = _ELLIPSIS_RE.sub(" ", normalize("NFKC", text))
     # Remove disease identifier hyphenated number and lexicalized non-numeric compounds.
     cleaned = _ZH_COVID_RE.sub(" ", norm)
     cleaned = _ZH_LEXICAL_NUM_RE.sub(" ", cleaned)
-    cleaned = _ZH_APPROX_PAIR_RE.sub(" ", cleaned)
-    cleaned = _ZH_APPROX_SCALE_JOIN_RE.sub("", cleaned)
+    cleaned = _ZH_VAGUE_APPROX_RE.sub(" ", cleaned)
 
     values: set[tuple[Decimal, bool]] = set()
     has_explicit = False
 
-    cleaned = _ZH_FRACTION_RE.sub(" ", cleaned)
+    def _extract_colon_clock(match: re.Match) -> str:
+        nonlocal has_explicit
+        hour = int(match["h"])
+        minute = int(match["m"])
+        values.add((Decimal(hour) + Decimal(minute) / Decimal(100), False))
+        has_explicit = True
+        return " "
+
+    def _extract_zh_clock(match: re.Match) -> str:
+        nonlocal has_explicit
+        try:
+            hour = _chinese_value(match["h"])
+            if match["half"]:
+                minute = Decimal(30)
+            elif match["m"]:
+                minute = _chinese_value(match["m"])
+            else:
+                minute = Decimal(0)
+        except ValueError:
+            return match.group(0)
+        if not (0 <= hour <= 24 and 0 <= minute <= 59):
+            return match.group(0)
+        values.add((hour + minute / Decimal(100), False))
+        has_explicit = True
+        return " "
+
+    cleaned = _ZH_CLOCK_TIME_COLON_RE.sub(_extract_colon_clock, cleaned)
+    cleaned = _ZH_CLOCK_TIME_RE.sub(_extract_zh_clock, cleaned)
+
+    def _extract_fraction(match: re.Match) -> str:
+        nonlocal has_explicit
+        denom_raw = match["denom"]
+        num_raw = match["num"]
+        if denom_raw == "百":
+            # Keep `百分之X` intact for percentage parsing below.
+            return match.group(0)
+        if "几" in denom_raw or "几" in num_raw:
+            return " "
+        try:
+            denom_val = _chinese_value(denom_raw)
+            num_val = _chinese_value(num_raw)
+        except ValueError:
+            return " "
+        if denom_val > 0:
+            values.add((num_val / denom_val, False))
+            has_explicit = True
+        return " "
+
+    cleaned = _ZH_FRACTION_RE.sub(_extract_fraction, cleaned)
+
+    def _extract_mixed_half(match: re.Match) -> str:
+        nonlocal has_explicit
+        num_raw = match["num_mw"] or match["num_bare"]
+        try:
+            base = _chinese_value(num_raw) + Decimal("0.5")
+            scale_raw = match["scale"]
+            scale_mult = _chinese_value(scale_raw) if scale_raw else Decimal(1)
+        except ValueError:
+            return match.group(0)
+        values.add((base * scale_mult, False))
+        has_explicit = True
+        return " "
+
+    cleaned = _ZH_MIXED_HALF_RE.sub(_extract_mixed_half, cleaned)
+
+    def _extract_adj_pair(match: re.Match) -> str:
+        nonlocal has_explicit
+        lo, hi = _ZH_ADJ_PAIR_VALUES[match["pair"]]
+        scale_raw = match["scale"]
+        try:
+            scale_mult = _chinese_value(scale_raw) if scale_raw else Decimal(1)
+        except ValueError:
+            return match.group(0)
+        if scale_raw is None and lo == 1:
+            # Mirror English "a/the/one <unit> or two" where bare "one" is weak.
+            values.add((Decimal(hi), False))
+        else:
+            values.add((Decimal(lo) * scale_mult, False))
+            values.add((Decimal(hi) * scale_mult, False))
+        has_explicit = True
+        return " "
+
+    cleaned = _ZH_ADJ_PAIR_RE.sub(_extract_adj_pair, cleaned)
+    cleaned = _ZH_APPROX_SCALE_JOIN_RE.sub("", cleaned)
 
     for match in _ZH_VERIFIED_NUMBER_RE.finditer(cleaned):
         expression = match["value"]

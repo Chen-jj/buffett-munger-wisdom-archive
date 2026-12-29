@@ -53,6 +53,39 @@ class InternalPauseSignal:
 
 
 @dataclass(frozen=True)
+class NumberAdditionSignal:
+    """Non-blocking S1 diagnostic signal for ZH-only bare small-integer additions (2..4)."""
+
+    cue_id: str
+    cue_ids: tuple[str, ...]
+    start_ms: int
+    end_ms: int
+    english_numbers: tuple[str, ...]
+    chinese_numbers: tuple[str, ...]
+    added_chinese_numbers: tuple[str, ...]
+    english_text: str
+    chinese_text: str
+    code: str = "s1_zh_small_number_addition"
+    severity: str = "s1"
+
+    def to_dict(self) -> dict:
+        return {
+            "rule_id": "S1_NUMBER",
+            "code": self.code,
+            "severity": self.severity,
+            "cue_id": self.cue_id,
+            "cue_ids": list(self.cue_ids),
+            "start_ms": self.start_ms,
+            "end_ms": self.end_ms,
+            "english_numbers": list(self.english_numbers),
+            "chinese_numbers": list(self.chinese_numbers),
+            "added_chinese_numbers": list(self.added_chinese_numbers),
+            "english_text": self.english_text,
+            "chinese_text": self.chinese_text,
+        }
+
+
+@dataclass(frozen=True)
 class CueRecord:
     cue_id: str
     word_ids: tuple[str, ...]

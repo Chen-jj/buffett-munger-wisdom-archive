@@ -120,9 +120,51 @@ def test_wilson_interval_and_verified_chinese_numbers():
     lo, hi = wilson_interval_95(95, 100)
     assert 0.88 < lo < 0.95 < hi < 0.99
 
-    for idiom in ("一如既往地敏锐", "让他跑这一趟", "花一段时间", "希望一切顺利", "一家百货公司", "独一无二"):
+    for idiom in (
+        "一如既往地敏锐", "让他跑这一趟", "花一段时间", "希望一切顺利", "一家百货公司", "独一无二",
+        "千万别把矿产权卖了", "千万不要借钱", "千万记住这一点", "拿个三明治吃",
+    ):
         vals, explicit = verified_chinese_numbers(idiom)
         assert vals == set() and explicit is False
+
+    # Real 千万 amounts must NOT be suppressed by adverbial 千万别 filter.
+    assert verified_chinese_numbers("一千万美元") == ({(Decimal("10000000"), False)}, True)
+    assert verified_chinese_numbers("千万美元") == ({(Decimal("10000000"), False)}, True)
+    assert verified_chinese_numbers("三个三明治") == ({(Decimal("3"), False)}, True)
+
+    # NFKC ellipsis must not turn …1930 into 0.193.
+    assert verified_chinese_numbers("从1920年…1930年算起") == (
+        {(Decimal("1920"), False), (Decimal("1930"), False)}, True,
+    )
+
+    # 百分之X must be parsed as percentages, not stripped as fractions.
+    assert verified_chinese_numbers("付清了百分之二十，剩下百分之五十") == (
+        {(Decimal("20"), True), (Decimal("50"), True)}, True,
+    )
+
+    # Clock times, non-percent fractions, mixed halves, and adjacent pairs.
+    assert verified_chinese_numbers("奥马哈时间3点45分和三点半") == (
+        {(Decimal("3.45"), False), (Decimal("3.3"), False)}, True,
+    )
+    assert verified_chinese_numbers("概率约为80亿分之一，每股万分之一票，十分之一人") == (
+        {
+            (Decimal(1) / Decimal("8000000000"), False),
+            (Decimal("0.0001"), False),
+            (Decimal("0.1"), False),
+        },
+        True,
+    )
+    assert verified_chinese_numbers("大约9个半月，也就是三年半和9半") == (
+        {(Decimal("9.5"), False), (Decimal("3.5"), False)}, True,
+    )
+    assert verified_chinese_numbers("那一两天和两三年还有六七周以及两三百万") == (
+        {
+            (Decimal("2"), False), (Decimal("3"), False),
+            (Decimal("6"), False), (Decimal("7"), False),
+            (Decimal("2000000"), False), (Decimal("3000000"), False),
+        },
+        True,
+    )
 
     vals, explicit = verified_chinese_numbers("在起点1789年收于381.17点并涨了5%")
     assert explicit is True

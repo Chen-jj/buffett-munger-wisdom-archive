@@ -24,7 +24,14 @@ from archive_core.interfaces.transcription import (
 )
 
 from .chunking_diagnostics import longest_pause, timed_words_by_id
-from .models import CueRecord, InternalPauseSignal, PreflightCueMetric, RedlineFinding, SrtCueRecord
+from .models import (
+    CueRecord,
+    InternalPauseSignal,
+    NumberAdditionSignal,
+    PreflightCueMetric,
+    RedlineFinding,
+    SrtCueRecord,
+)
 
 
 ENGINEERING_REDLINE_IDS = ("R1", "R2", "R3", "R4", "R5", "R6")
@@ -768,11 +775,10 @@ _NUMBER_EN = re.compile(
 )
 _NUMBER_EN_TOKEN = re.compile(rf"{_ARABIC_MAGNITUDE}|[a-z]+")
 
-_R12_ZH_MONTH_DATE = re.compile(r"(?:1[0-2]|[1-9])月(?:3[01]|[12][0-9]|[1-9])?[日号]?")
-_R12_ZH_DECADE = re.compile(r"(?:[12][0-9]{2}0|[2-9]0)年代")
-_R12_ZH_CENTURY = re.compile(r"[0-9一二三四五六七八九十]+世纪")
+_R12_ELLIPSIS = re.compile(r"\.{2,}")
+_R12_ZH_MONTH_DATE = re.compile(r"(?<![0-9.])(?:1[0-2]|[1-9])月(?:3[01]|[12][0-9]|[1-9])?[日号]?")
+_R12_ZH_DECADE = re.compile(r"(?:[0-9一二三四五六七八九十]+世纪)?(?:[12][0-9]{2}0|[2-9]0)年代")
 _R12_ZH_ORDINAL_PREFIX = re.compile(r"第(?=[0-9一二两三四五六七八九十])")
-_R12_ZH_ORDINAL_WORD = re.compile(r"第[一二三四五六七八九十]+(?:个|次|步|大|季|季度|部分|名|项|位|天|年|章|回)?")
 
 _R12_EN_COVID = re.compile(r"(?i)\bCOVID-19\b")
 _R12_EN_MONTH_DATE = re.compile(
@@ -780,36 +786,123 @@ _R12_EN_MONTH_DATE = re.compile(
     r"|jan\.?|feb\.?|mar\.?|apr\.?|jun\.?|jul\.?|aug\.?|sep\.?|sept\.?|oct\.?|nov\.?|dec\.?)"
     r"(?:\s+(?:3[01]|[12][0-9]|[1-9])(?:st|nd|rd|th)?)?\b"
 )
-_R12_EN_ORDINAL = re.compile(
-    r"(?i)\b(?:[0-9]+(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b"
-)
 _R12_EN_DECADE = re.compile(r"(?i)(?:['’][0-9]0s|\b(?:19|20)?[0-9]0s)\b")
+_R12_EN_CLOCK_TIME = re.compile(r"(?<![0-9:])(?P<h>2[0-4]|1[0-9]|0?[0-9]):(?P<m>[0-5][0-9])(?![0-9:])")
 _R12_EN_ABBREV_YEAR = re.compile(r"\b(19|20)([0-9]{2})\s*(?:and|or|to|-|–)\s*['’]\s*([0-9]{2})\b")
-_R12_EN_SHARED_PCT = re.compile(r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*(?:or|to)\s+([0-9]+(?:\.[0-9]+)?)\s*(%|percent\b|per\s+cent\b)")
-_R12_EN_SHARED_SCALE_3 = re.compile(
-    r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*(?:,\s*|or\s+)\$?([0-9]+(?:\.[0-9]+)?)\s*(?:,\s*)?(?:or|to)\s+\$?([0-9]+(?:\.[0-9]+)?)\s*-?\s*(thousand|million|billion|trillion)\b"
+_R12_EN_PREP_ABBREV_YEAR = re.compile(
+    r"(?i)\b(?:in|since|by|from|after|before|during)\s*['’]\s*([0-9]{2})\b"
 )
-_R12_EN_SHARED_SCALE = re.compile(
-    r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*-?\s*(?:or|to)\s+\$?([0-9]+(?:\.[0-9]+)?)\s*-?\s*(thousand|million|billion|trillion)\b"
+_R12_EN_COUPLE_SCALE = re.compile(
+    r"(?i)\b(?:(?:a|the|last|next|past|these|those)\s+)?couple\s+(?:of\s+)?(hundred|thousand|million|billion|trillion)\b"
 )
+_R12_EN_COUPLE_BARE = re.compile(r"(?i)\bcouple\b")
+_R12_EN_OPT_TWO = re.compile(
+    r"(?i)\b(?:both|twice|double|pair|biennial(?:ly)?|secondly|"
+    r"(?:the\s+)?(?:next|following)\s+(?:day|week|month|year|morning|night|time|quarter))\b"
+)
+_R12_EN_OPT_THREE = re.compile(r"(?i)\b(?:triennial(?:ly)?|triple|thirdly)\b")
+_R12_EN_OPT_FOUR = re.compile(r"(?i)\bfourthly\b")
+_R12_EN_OPT_FIVE = re.compile(r"(?i)\bfifthly\b")
+_R12_EN_OPT_QUARTER = re.compile(r"(?i)\b(?:a|one)[-\s]+quarter\b|\bquarter\s+of\b")
+_R12_EN_OPT_HALF = re.compile(r"(?i)\b(?:a|one)[-\s]+half\b|\bhalf\s+of\b")
+_R12_EN_SCALE_OR_TWO = re.compile(
+    r"(?i)\b(?:a|one)\s+(hundred|thousand|million|billion|trillion)\s+or\s+two\b"
+)
+_R12_EN_APPROX_ONE_TWO = re.compile(
+    r"(?i)\b(?:one|(?:a|the)\s+(?!(?:hundred|thousand|million|billion|trillion)\b)\w+)\s+or\s+two\b"
+)
+_R12_EN_SPOKEN_SCALE_TENTH = re.compile(
+    r"(?i)\b(a|one|two|three|four|five|six|seven|eight|nine|[1-9][0-9]*)"
+    r"\s+(thousand|million|billion|trillion)\s*-\s*([1-9]|one|two|three|four|five|six|seven|eight|nine)\b"
+    r"(?!\s*(?:hundred|thousand|million|billion|trillion)\b)"
+)
+_R12_EN_FOR_ONE = re.compile(rf"(?i)\b(?P<num>{_CARDINAL_EN})[-\s]+for[-\s]+(?:1|one)\b")
+_R12_EN_MIXED_FRAC = re.compile(
+    r"(?<![0-9./])\b([0-9]+)\s+([0-9]+)\s*/\s*([0-9]+)\b(?![./])(?P<percent>\s*(?:%|percent\b|per\s+cent\b))?"
+)
+_R12_EN_SLASH_FRAC = re.compile(
+    r"(?<![0-9./])([0-9]+)\s*/\s*([0-9]{1,3}(?:,\s*[0-9]{3})+|[0-9]+)(?![0-9./])"
+    r"(?P<percent>\s*(?:%|percent\b|per\s+cent\b))?"
+)
+_R12_EN_N_TO_ONE = re.compile(
+    rf"(?i)\b(?P<n>{_MAJOR_EN}(?:{_JOIN_EN}{_MAJOR_EN})*(?:{_JOIN_EN}{_GROUP_EN})?|{_GROUP_EN})"
+    r"\s+to\s+(?:one|1)\b(?!\s*(?:hundred|thousand|million|billion|trillion)\b)"
+)
+_R12_EN_ONE_IN_N = re.compile(
+    rf"(?i)\b(?:one|1)\s+in\s+(?:a\s+|an\s+)?"
+    rf"(?P<n>{_MAJOR_EN}(?:{_JOIN_EN}{_MAJOR_EN})*(?:{_JOIN_EN}{_GROUP_EN})?|{_GROUP_EN})\b"
+)
+_R12_EN_RANGE_PREFIX = re.compile(r"(?i)\b(?:from|between)\s+(?:about\s+|roughly\s+|around\s+)?$")
+
+_R12_EN_SIMPLE_ITEM = rf"(?:\$?[0-9]+(?:\.[0-9]+)?|{_INTEGER_WORDS_EN})"
+_R12_EN_BETWEEN_SCALE = re.compile(
+    rf"(?i)\bbetween\s+({_R12_EN_SIMPLE_ITEM})\s+and\s+({_R12_EN_SIMPLE_ITEM})"
+    r"\s*-?\s*(thousand|million|billion|trillion)\b"
+)
+_R12_EN_SHARED_SCALE_CHAIN = re.compile(
+    rf"(?i)\b((?:{_R12_EN_SIMPLE_ITEM}(?:\s*,\s*|\s*-?\s*(?:or|to)\s+|\s*[-–]\s*))*{_R12_EN_SIMPLE_ITEM})"
+    r"(?:\s*,\s*(?:or|almost|nearly|about|roughly|around)\s+|\s*-?\s*(?:or|to)\s+|\s*[-–]\s*)"
+    rf"({_R12_EN_SIMPLE_ITEM})\s*-?\s*(thousand|million|billion|trillion)\b"
+)
+_R12_EN_BETWEEN_PCT = re.compile(
+    r"(?i)\bbetween\s+([0-9]+(?:\.[0-9]+)?)\s+and\s+([0-9]+(?:\.[0-9]+)?)\s*(%|percent\b|per\s+cent\b)"
+)
+_R12_EN_SHARED_PCT_CHAIN = re.compile(
+    r"(?i)\b((?:[0-9]+(?:\.[0-9]+)?(?:\s*,\s*|\s+(?:or|to)\s+|\s*[-–]\s*))*[0-9]+(?:\.[0-9]+)?)"
+    r"(?:\s*,\s*(?:or|almost|nearly|about|roughly|around)\s+|\s+(?:or|to)\s+|\s*[-–]\s*)"
+    r"([0-9]+(?:\.[0-9]+)?)\s*(%|percent\b|per\s+cent\b)"
+)
+_R12_EN_ITEM_EXTRACT = re.compile(rf"(?i){_R12_EN_SIMPLE_ITEM}")
+_R12_EN_ARABIC_ITEM_EXTRACT = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 _R12_EN_SHARED_COMMA_THOUSAND = re.compile(
     r"(?i)\b([0-9]{1,3})\s*(?:or|to)\s+([0-9]{1,3})\s*(?:or|to)\s+([0-9]{1,3}),000\b"
 )
-_R12_EN_APPROX_SCALE_FILLER = re.compile(r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*-?\s*(?:some|odd|plus)\s+(thousand|million|billion|trillion)\b")
+_R12_EN_APPROX_SCALE_FILLER = re.compile(
+    r"(?i)\b([0-9]+(?:\.[0-9]+)?)\s*-?\s*(?:some|odd|plus)\s+(thousand|million|billion|trillion)\b"
+)
 _R12_EN_HALF_PCT = re.compile(r"(?i)\b(?:a\s+|one\s+)?half\s+(?:of\s+)?(?:a\s+|1\s*)?(?:%|percent\b|per\s+cent\b)")
 _R12_EN_POINT_WORD = re.compile(r"(?i)\bpoint[\s-]+(zero|one|two|three|four|five|six|seven|eight|nine)\b")
 _R12_EN_WORD_DIGITS = {
     "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
 }
-_R12_EN_APPROX_ONE_TWO = re.compile(r"(?i)\b(?:one|a\s+\w+)\s+or\s+two\b")
+_R12_EN_NON_ORDINAL_SECOND = re.compile(
+    r"(?i)\b(?:"
+    r"(?:wait|just|for|in|give\s+me)\s+a\s+second(?=\s*(?:[,.;!?]|$|\b(?:and|but|or|to|that|here|now|before|while|when|if|so)\b))"
+    r"|(?:per|every|split|half\s+a)\s+second\b"
+    r"|(?:i|we|they|he|she|you|will|would|to|can|could)\s+second\b"
+    r"|second\s+(?:the|that|this|your|his|her|their)\s+(?:motion|proposal|resolution|nomination|idea|sentiment|suggestion)\b"
+    r"|(?:hear|have|is\s+there|need|got)\s+a\s+second\b"
+    r"|second\s+thoughts?\b|second[-\s]guess(?:ing|ed)?\b|second\s+to\s+none\b"
+    r")"
+)
+_R12_EN_FRAC_THIRD = re.compile(r"(?i)\b(?:a|one)[-\s]+third\b(?=\s+of\b|\s*(?:[,.;!?]|$))")
+_R12_EN_WEAK_FIRST = re.compile(r"(?i)\b(?:1st|first|firstly|secondly|thirdly|fourthly|fifthly)\b")
+_R12_EN_ARABIC_ORDINAL = re.compile(r"(?i)\b([0-9]+)(?:st|nd|rd|th)\b")
+_R12_EN_ORDINAL_UNITS = {
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9,
+}
+_R12_EN_ORDINAL_WORDS = {
+    "second": "2", "third": "3",
+    "fourth": "4", "fifth": "5", "sixth": "6", "seventh": "7",
+    "eighth": "8", "ninth": "9", "tenth": "10", "eleventh": "11",
+    "twelfth": "12", "thirteenth": "13", "fourteenth": "14", "fifteenth": "15",
+    "sixteenth": "16", "seventeenth": "17", "eighteenth": "18", "nineteenth": "19",
+    "twentieth": "20", "thirtieth": "30", "fortieth": "40", "fiftieth": "50",
+    "sixtieth": "60", "seventieth": "70", "eightieth": "80", "ninetieth": "90",
+}
+_R12_EN_COMPOUND_ORDINAL = re.compile(
+    rf"(?i)\b({'|'.join(_TENS_EN)})[-\s]+({'|'.join(_R12_EN_ORDINAL_UNITS)})\b"
+)
+_R12_EN_WORD_ORDINAL = re.compile(rf"(?i)\b({'|'.join(_R12_EN_ORDINAL_WORDS)})\b")
 _R12_EN_NINETEEN_YEAR = re.compile(
     r"(?i)\b(nineteen|twenty)[-\s]+(twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)(?:[-\s]+(one|two|three|four|five|six|seven|eight|nine))?\b"
 )
 _R12_EN_VAGUE_WORDS = re.compile(
-    r"(?i)\b(?:once|twice|decade|dozen|dozens|hundreds|thousands|millions|billions|trillions|quarter|third|world\s+war\s+ii|couple|buck|single)\b"
+    r"(?i)\b(?:once|decade|dozen|dozens|hundreds|thousands|millions|billions|trillions|world\s+war\s+ii|buck)\b"
 )
-_R12_EN_UNIT_ONE = re.compile(r"(?i)\b(?:one|a|an|every|per|single)\b")
+_R12_EN_UNIT_ONE = re.compile(r"(?i)\b(?:one|a|an|every|per|single|annual|annually|first|firstly|1st)\b")
 
 
 def _english_value(expression: str) -> Decimal:
@@ -851,33 +944,32 @@ def _expand_spoken_year(match: re.Match) -> str:
     return str(century + tens + unit)
 
 
-def _preprocess_r12_english(text: str) -> str:
-    s = normalize("NFKC", text)
-    s = _R12_EN_COVID.sub(" ", s)
-    s = _R12_EN_NINETEEN_YEAR.sub(_expand_spoken_year, s)
-    s = _R12_EN_ABBREV_YEAR.sub(lambda m: f"{m.group(1)}{m.group(2)} and {m.group(1)}{m.group(3)}", s)
-    s = _R12_EN_SHARED_COMMA_THOUSAND.sub(lambda m: f"{m.group(1)},000 or {m.group(2)},000 or {m.group(3)},000", s)
-    s = _R12_EN_APPROX_SCALE_FILLER.sub(lambda m: f"{m.group(1)} {m.group(2)}", s)
-    s = _R12_EN_SHARED_SCALE_3.sub(
-        lambda m: f"{m.group(1)} {m.group(4)} or {m.group(2)} {m.group(4)} or {m.group(3)} {m.group(4)}", s,
-    )
-    s = _R12_EN_SHARED_SCALE.sub(lambda m: f"{m.group(1)} {m.group(3)} or {m.group(2)} {m.group(3)}", s)
-    s = _R12_EN_SHARED_PCT.sub(lambda m: f"{m.group(1)}{m.group(3)} or {m.group(2)}{m.group(3)}", s)
-    s = _R12_EN_HALF_PCT.sub("0.5%", s)
-    s = _R12_EN_POINT_WORD.sub(lambda m: f"0.{_R12_EN_WORD_DIGITS[m.group(1).lower()]}", s)
-    s = _R12_EN_APPROX_ONE_TWO.sub(" ", s)
-    s = _R12_EN_MONTH_DATE.sub(" ", s)
-    s = _R12_EN_ORDINAL.sub(" ", s)
-    s = _R12_EN_DECADE.sub(" ", s)
-    return s
+def _expand_spoken_scale_tenth(match: re.Match) -> str:
+    lead_raw = match.group(1).lower()
+    lead = "1" if lead_raw == "a" else _R12_EN_WORD_DIGITS.get(lead_raw, lead_raw)
+    tenth_raw = match.group(3).lower()
+    tenth = _R12_EN_WORD_DIGITS.get(tenth_raw, tenth_raw)
+    return f"{lead}.{tenth} {match.group(2)}"
+
+
+def _expand_shared_scale_chain(match: re.Match) -> str:
+    scale = match.group(3)
+    items = [tok.lstrip("$") for tok in _R12_EN_ITEM_EXTRACT.findall(match.group(1))]
+    items.append(match.group(2).lstrip("$"))
+    return " or ".join(f"{item} {scale}" for item in items)
+
+
+def _expand_shared_pct_chain(match: re.Match) -> str:
+    pct = match.group(3)
+    items = _R12_EN_ARABIC_ITEM_EXTRACT.findall(match.group(1))
+    items.append(match.group(2))
+    return " or ".join(f"{item}{pct}" for item in items)
 
 
 def _preprocess_r12_chinese(text: str) -> str:
-    s = normalize("NFKC", text)
+    s = _R12_ELLIPSIS.sub(" ", normalize("NFKC", text))
     s = _R12_ZH_MONTH_DATE.sub(" ", s)
     s = _R12_ZH_DECADE.sub(" ", s)
-    s = _R12_ZH_CENTURY.sub(" ", s)
-    s = _R12_ZH_ORDINAL_WORD.sub(" ", s)
     s = _R12_ZH_ORDINAL_PREFIX.sub("", s)
     return s
 
@@ -892,11 +984,168 @@ def _format_numbers(values: set[tuple[Decimal, bool]]) -> list[str]:
     return numbers
 
 
-def _extract_verified_english_numbers(text: str) -> tuple[set[tuple[Decimal, bool]], bool]:
-    cleaned = _preprocess_r12_english(text)
+def _extract_verified_english_numbers(
+    text: str,
+) -> tuple[set[tuple[Decimal, bool]], set[tuple[Decimal, bool]], list[int], bool]:
+    """Extract `(values, optional_values, abbrev_years_00_29, has_explicit)` from English text."""
+    s = _R12_ELLIPSIS.sub(" ", normalize("NFKC", text))
     values: set[tuple[Decimal, bool]] = set()
+    optional_values: set[tuple[Decimal, bool]] = set()
+    abbrev_years: list[int] = []
     has_explicit = False
-    for match in _NUMBER_EN.finditer(cleaned):
+
+    # Collect optional implicit quantity candidates before preprocessing strips/rewrites cues.
+    if _R12_EN_UNIT_ONE.search(s):
+        optional_values.add((Decimal(1), False))
+    if _R12_EN_OPT_TWO.search(s):
+        optional_values.add((Decimal(2), False))
+    if _R12_EN_OPT_THREE.search(s):
+        optional_values.add((Decimal(3), False))
+    if _R12_EN_OPT_FOUR.search(s):
+        optional_values.add((Decimal(4), False))
+    if _R12_EN_OPT_FIVE.search(s):
+        optional_values.add((Decimal(5), False))
+    if _R12_EN_OPT_QUARTER.search(s):
+        optional_values.add((Decimal("0.25"), False))
+    if _R12_EN_OPT_HALF.search(s):
+        optional_values.add((Decimal("0.5"), False))
+
+    s = _R12_EN_COVID.sub(" ", s)
+    s = _R12_EN_MONTH_DATE.sub(" ", s)
+    s = _R12_EN_DECADE.sub(" ", s)
+
+    def _extract_clock(match: re.Match) -> str:
+        nonlocal has_explicit
+        hour = int(match["h"])
+        minute = int(match["m"])
+        values.add((Decimal(hour) + Decimal(minute) / Decimal(100), False))
+        has_explicit = True
+        return " "
+
+    s = _R12_EN_CLOCK_TIME.sub(_extract_clock, s)
+    s = _R12_EN_NINETEEN_YEAR.sub(_expand_spoken_year, s)
+    s = _R12_EN_ABBREV_YEAR.sub(lambda m: f"{m.group(1)}{m.group(2)} and {m.group(1)}{m.group(3)}", s)
+
+    def _extract_prep_year(match: re.Match) -> str:
+        nonlocal has_explicit
+        yy = int(match.group(1))
+        has_explicit = True
+        if yy >= 30:
+            values.add((Decimal(1900 + yy), False))
+        else:
+            abbrev_years.append(yy)
+        return " "
+
+    s = _R12_EN_PREP_ABBREV_YEAR.sub(_extract_prep_year, s)
+
+    def _extract_couple_scale(match: re.Match) -> str:
+        scale_word = match.group(1).lower()
+        mult = 100 if scale_word == "hundred" else _SCALE_EN[scale_word]
+        optional_values.add((Decimal(2) * mult, False))
+        return " "
+
+    s = _R12_EN_COUPLE_SCALE.sub(_extract_couple_scale, s)
+    if _R12_EN_COUPLE_BARE.search(s):
+        optional_values.add((Decimal(2), False))
+
+    s = _R12_EN_SPOKEN_SCALE_TENTH.sub(_expand_spoken_scale_tenth, s)
+
+    def _normalize_for_one(match: re.Match) -> str:
+        optional_values.add((Decimal(1), False))
+        return match.group("num")
+
+    s = _R12_EN_FOR_ONE.sub(_normalize_for_one, s)
+    s = _R12_EN_HALF_PCT.sub("0.5%", s)
+
+    def _extract_mixed_frac(match: re.Match) -> str:
+        nonlocal has_explicit
+        whole = int(match.group(1))
+        num = int(match.group(2))
+        denom = int(match.group(3))
+        if not (1 <= num < denom <= 16):
+            return match.group(0)
+        values.add((Decimal(whole) + Decimal(num) / Decimal(denom), bool(match.group("percent"))))
+        has_explicit = True
+        return " "
+
+    s = _R12_EN_MIXED_FRAC.sub(_extract_mixed_frac, s)
+
+    def _extract_slash_frac(match: re.Match) -> str:
+        nonlocal has_explicit
+        num = int(match.group(1))
+        denom = int(re.sub(r"[,\s]+", "", match.group(2)))
+        if denom == 0 or num >= denom:
+            return match.group(0)
+        # Accept unit fractions (1/N), small-denominator proper fractions (denom <= 10),
+        # or power-of-10 denominators; leave calendar dates like 9/11 or 12/25 untouched.
+        is_pow10 = denom >= 100 and str(denom).startswith("1") and set(str(denom)[1:]) == {"0"}
+        if num != 1 and denom > 10 and not is_pow10:
+            return match.group(0)
+        values.add((Decimal(num) / Decimal(denom), bool(match.group("percent"))))
+        has_explicit = True
+        return " "
+
+    s = _R12_EN_SLASH_FRAC.sub(_extract_slash_frac, s)
+
+    s = _R12_EN_SHARED_COMMA_THOUSAND.sub(lambda m: f"{m.group(1)},000 or {m.group(2)},000 or {m.group(3)},000", s)
+    s = _R12_EN_APPROX_SCALE_FILLER.sub(lambda m: f"{m.group(1)} {m.group(2)}", s)
+    s = _R12_EN_BETWEEN_SCALE.sub(
+        lambda m: f"{m.group(1).lstrip('$')} {m.group(3)} or {m.group(2).lstrip('$')} {m.group(3)}", s,
+    )
+    s = _R12_EN_SHARED_SCALE_CHAIN.sub(_expand_shared_scale_chain, s)
+    s = _R12_EN_BETWEEN_PCT.sub(lambda m: f"{m.group(1)}{m.group(3)} or {m.group(2)}{m.group(3)}", s)
+    s = _R12_EN_SHARED_PCT_CHAIN.sub(_expand_shared_pct_chain, s)
+
+    s = _R12_EN_SCALE_OR_TWO.sub(lambda m: f"1 {m.group(1)} or 2 {m.group(1)}", s)
+
+    def _extract_approx_one_two(match: re.Match) -> str:
+        optional_values.add((Decimal(2), False))
+        return " "
+
+    s = _R12_EN_APPROX_ONE_TWO.sub(_extract_approx_one_two, s)
+
+    def _extract_n_to_one(match: re.Match) -> str:
+        nonlocal has_explicit
+        if _R12_EN_RANGE_PREFIX.search(s[:match.start()]):
+            return match.group(0)
+        val = _english_value(match.group("n"))
+        if val <= 1:
+            return match.group(0)
+        values.add((Decimal(1) / val, False))
+        has_explicit = True
+        return " "
+
+    def _extract_one_in_n(match: re.Match) -> str:
+        nonlocal has_explicit
+        val = _english_value(match.group("n"))
+        if val <= 1:
+            return match.group(0)
+        values.add((Decimal(1) / val, False))
+        has_explicit = True
+        return " "
+
+    s = _R12_EN_N_TO_ONE.sub(_extract_n_to_one, s)
+    s = _R12_EN_ONE_IN_N.sub(_extract_one_in_n, s)
+    s = _R12_EN_POINT_WORD.sub(lambda m: f"0.{_R12_EN_WORD_DIGITS[m.group(1).lower()]}", s)
+
+    # Symmetric ordinal normalization (guard non-ordinal time-unit 'second' and fraction 'a/one third').
+    s = _R12_EN_NON_ORDINAL_SECOND.sub(" ", s)
+
+    def _extract_frac_third(match: re.Match) -> str:
+        nonlocal has_explicit
+        values.add((Decimal(1) / Decimal(3), False))
+        has_explicit = True
+        return " "
+
+    s = _R12_EN_FRAC_THIRD.sub(_extract_frac_third, s)
+    s = _R12_EN_WEAK_FIRST.sub(" ", s)
+    s = _R12_EN_ARABIC_ORDINAL.sub(r"\1", s)
+    s = _R12_EN_COMPOUND_ORDINAL.sub(
+        lambda m: str(_TENS_EN[m.group(1).lower()] + _R12_EN_ORDINAL_UNITS[m.group(2).lower()]), s,
+    )
+    s = _R12_EN_WORD_ORDINAL.sub(lambda m: _R12_EN_ORDINAL_WORDS[m.group(1).lower()], s)
+
+    for match in _NUMBER_EN.finditer(s):
         raw = match["value"].strip().lower()
         is_arabic = any(ch.isdigit() for ch in raw)
         is_percent = bool(match["percent"])
@@ -905,17 +1154,39 @@ def _extract_verified_english_numbers(text: str) -> tuple[set[tuple[Decimal, boo
             continue
         has_explicit = True
         values.add((value, is_percent))
-    return values, has_explicit
+    return values, optional_values, abbrev_years, has_explicit
 
 
-def evaluate_r12_verified_number_mismatch(cues: tuple[CueRecord, ...]) -> tuple[RedlineFinding, ...]:
-    """R12: verified bilingual number/year/percentage/amount mismatch with zero '一' idiom FPs."""
+def _is_zh_small_integer_addition(only_zh: set[tuple[Decimal, bool]]) -> bool:
+    """Return True iff every ZH-only extra item is a bare integer in [2, 4] (non-percent)."""
+    return bool(only_zh) and all(
+        (not is_pct) and value == int(value) and Decimal(2) <= value <= Decimal(4)
+        for value, is_pct in only_zh
+    )
+
+
+def evaluate_r12_with_s1_signals(
+    cues: tuple[CueRecord, ...],
+) -> tuple[tuple[RedlineFinding, ...], tuple[NumberAdditionSignal, ...]]:
+    """R12: verified bilingual number mismatch (S0) + ZH-only small-integer addition (S1)."""
     findings: list[RedlineFinding] = []
+    s1_signals: list[NumberAdditionSignal] = []
     for group in chinese_display_groups(cues):
         en_raw = " ".join(cue.english_text for cue in group)
         zh_raw = group[0].chinese_text
-        en_vals, en_explicit = _extract_verified_english_numbers(en_raw)
+        en_vals, optional_en_vals, abbrev_years, en_explicit = _extract_verified_english_numbers(en_raw)
         zh_vals, zh_explicit = verified_chinese_numbers(_preprocess_r12_chinese(zh_raw))
+
+        # Resolve abbreviated 2-digit years (00-29) against ZH 19XX / 20XX candidates.
+        for yy in abbrev_years:
+            cand_19 = (Decimal(1900 + yy), False)
+            cand_20 = (Decimal(2000 + yy), False)
+            if cand_19 in zh_vals:
+                en_vals.add(cand_19)
+            elif cand_20 in zh_vals:
+                en_vals.add(cand_20)
+            else:
+                en_vals.add(cand_19 if yy >= 20 else cand_20)
 
         # Trigger comparison only when either side has explicit numeric signal.
         if not (en_explicit or zh_explicit):
@@ -923,11 +1194,11 @@ def evaluate_r12_verified_number_mismatch(cues: tuple[CueRecord, ...]) -> tuple[
         if en_vals == zh_vals:
             continue
 
-        # Normalize benign singular '1' when English uses 'one'/'a'/'every' and all other numbers match.
-        only_zh = zh_vals - en_vals
         only_en = en_vals - zh_vals
-        if not only_en and only_zh == {(Decimal(1), False)} and _R12_EN_UNIT_ONE.search(en_raw):
+        only_zh = zh_vals - en_vals - optional_en_vals
+        if not only_en and not only_zh:
             continue
+
         # Normalize vague English quantity words (twice/decade/billions/couple/buck) when no explicit EN digits exist.
         if not en_vals and _R12_EN_VAGUE_WORDS.search(en_raw):
             continue
@@ -938,6 +1209,23 @@ def evaluate_r12_verified_number_mismatch(cues: tuple[CueRecord, ...]) -> tuple[
 
         en_fmt = _format_numbers(en_vals)
         zh_fmt = _format_numbers(zh_vals)
+        cue_ids = tuple(cue.cue_id for cue in group)
+
+        # Plan A S1 tiering: downgrade ZH-only bare small-integer additions (2..4, non-percent) to S1.
+        if not only_en and _is_zh_small_integer_addition(only_zh):
+            s1_signals.append(NumberAdditionSignal(
+                cue_id=group[0].cue_id,
+                cue_ids=cue_ids,
+                start_ms=group[0].start_ms,
+                end_ms=group[-1].final_end_ms,
+                english_numbers=tuple(en_fmt),
+                chinese_numbers=tuple(zh_fmt),
+                added_chinese_numbers=tuple(_format_numbers(only_zh)),
+                english_text=en_raw,
+                chinese_text=zh_raw,
+            ))
+            continue
+
         findings.append(RedlineFinding(
             "R12",
             "verified_number_mismatch",
@@ -949,12 +1237,17 @@ def evaluate_r12_verified_number_mismatch(cues: tuple[CueRecord, ...]) -> tuple[
             details={
                 "english_numbers": en_fmt,
                 "chinese_numbers": zh_fmt,
-                "cue_ids": [cue.cue_id for cue in group],
+                "cue_ids": list(cue_ids),
                 "english_text": en_raw,
                 "chinese_text": zh_raw,
             },
         ))
-    return tuple(findings)
+    return tuple(findings), tuple(s1_signals)
+
+
+def evaluate_r12_verified_number_mismatch(cues: tuple[CueRecord, ...]) -> tuple[RedlineFinding, ...]:
+    """R12: verified bilingual number/year/percentage/amount mismatch with zero '一' idiom FPs."""
+    return evaluate_r12_with_s1_signals(cues)[0]
 
 
 def evaluate_r13_pass1_refiner_fallback(

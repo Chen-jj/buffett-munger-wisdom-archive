@@ -26,7 +26,7 @@ from quality_inspection.domain.redlines import (
     evaluate_r9_dirty_source_artifact,
     evaluate_r10_large_official_drop,
     evaluate_r11_severe_internal_pause,
-    evaluate_r12_verified_number_mismatch,
+    evaluate_r12_with_s1_signals,
     evaluate_r13_pass1_refiner_fallback,
 )
 from quality_inspection.domain.sampling import build_review_queue, select_preview_clips
@@ -314,7 +314,7 @@ class QualityInspectionWorkflow:
                 inputs.fusion_data, inputs.cues, confirmed_drop_keys=inputs.confirmed_official_drops,
             )
             r11, s1_pause_signals = evaluate_r11_severe_internal_pause(inputs.alignment_data, inputs.cues)
-            r12 = evaluate_r12_verified_number_mismatch(inputs.cues)
+            r12, s1_number_signals = evaluate_r12_with_s1_signals(inputs.cues)
             r13 = evaluate_r13_pass1_refiner_fallback(inputs.postprocessing_report, inputs.postprocessing_diffs)
 
             profile_hash = _profile_hash(preflight)
@@ -343,6 +343,7 @@ class QualityInspectionWorkflow:
                 findings=summary["findings"],
                 s1_lint=stats["s1_lint"],
                 s1_pause_signals=s1_pause_signals,
+                s1_number_signals=s1_number_signals,
                 chunking_diagnostics=chunking_diagnostics,
             )
             review_queue = build_review_queue(
@@ -354,6 +355,7 @@ class QualityInspectionWorkflow:
                 findings=summary["findings"],
                 s1_lint_findings=stats["s1_lint"]["findings"],
                 s1_pause_signals=s1_pause_signals,
+                s1_number_signals=s1_number_signals,
                 fusion_data=inputs.fusion_data,
                 aligned_asr_data=inputs.aligned_asr_data,
                 postprocessing_report=inputs.postprocessing_report,
@@ -404,6 +406,7 @@ class QualityInspectionWorkflow:
                 "review_queue": review_queue,
                 "review_metrics": review_metrics,
                 "s1_pause_signals": [sig.to_dict() for sig in s1_pause_signals],
+                "s1_number_signals": [sig.to_dict() for sig in s1_number_signals],
                 "comparison_summary": comparison,
                 "history_snapshots": [asdict(snapshot) for snapshot in history],
                 "clips": clips,
