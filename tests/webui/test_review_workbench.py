@@ -373,6 +373,9 @@ def test_pre_chunking_dedicated_ui_audio_slice_and_resolved_results(tmp_path):
     # Explicit static assets load cleanly
     status, _, js = _dispatch(service, "GET", "/static/pre_chunking.js")
     assert status == 200 and b"/api/media/audio_slice" in js
+    assert b'abstain: "Parakeet' in js
+    assert b"resolveCandidateAction" in js
+    assert b"delete_asr" in js
     status, _, css = _dispatch(service, "GET", "/static/pre_chunking.css")
     assert status == 200 and b".slice-deck" in css
 

@@ -21,10 +21,46 @@
 
   const ARBITER_LABELS = {
     ok: "Parakeet 已复核",
+    abstain: "Parakeet 弃权",
     abstained: "Parakeet 弃权",
     disabled: "单路模式",
     error: "复核异常",
   };
+
+  function isArbiterAbstained(item) {
+    return item?.arbiter_status === "abstain" || item?.arbiter_status === "abstained";
+  }
+
+  function isParakeetEffective(item) {
+    return item?.arbiter_status === "ok" && item?.candidates?.parakeet != null;
+  }
+
+  function resolveCandidateAction(item, srcKey) {
+    const cands = item?.candidates || {};
+    const hasWhisperText = Boolean(String(cands.whisper || "").trim());
+    const hasOfficialText = Boolean(String(cands.official || "").trim());
+    const hasAsr = Boolean((item?.asr_word_ids || []).length || hasWhisperText);
+    const hasOfficial = Boolean((item?.official_token_ids || []).length || hasOfficialText);
+
+    if (srcKey === "whisper") {
+      if (hasWhisperText) return { action: "adopt_whisper", cta: "点击采纳此版本" };
+      if (hasOfficial) return { action: "confirm_drop", cta: "点击采纳空结果（确认原声未说）" };
+      return { action: null, cta: "不可直接采纳（空文本）" };
+    }
+    if (srcKey === "parakeet") {
+      if (!isParakeetEffective(item)) return { action: null, cta: "未完成复核，不可采纳" };
+      if (String(cands.parakeet || "").trim()) return { action: "adopt_parakeet", cta: "点击采纳此版本" };
+      if (hasAsr && !hasOfficialText) return { action: "delete_asr", cta: "点击采纳空结果（删除多出 ASR 词）" };
+      if (!hasWhisperText && hasOfficial) return { action: "confirm_drop", cta: "点击采纳空结果（确认原声未说）" };
+      return { action: null, cta: "不可直接采纳（空文本）" };
+    }
+    if (srcKey === "official") {
+      if (hasOfficialText) return { action: "adopt_official", cta: "点击采纳此版本" };
+      if (hasAsr) return { action: "delete_asr", cta: "点击采纳空结果（删除多出 ASR 词）" };
+      return { action: null, cta: "不可直接采纳（空文本）" };
+    }
+    return { action: null, cta: "不可直接采纳（空文本）" };
+  }
 
   const state = {
     session: null,
@@ -616,7 +652,7 @@
   function analyzeConflict(item) {
     const cands = item.candidates || {};
     const w = normCompare(cands.whisper);
-    const p = cands.parakeet == null ? null : normCompare(cands.parakeet);
+    const p = isParakeetEffective(item) ? normCompare(cands.parakeet) : null;
     const o = normCompare(cands.official);
     const isNoOfficial = state.session?.fusion_mode === "no_official";
 
@@ -930,10 +966,12 @@
         action: "adopt_parakeet",
         hotkey: "2",
         title: "Parakeet · 第二路 ASR",
-        text: cands.parakeet == null ? "" : cands.parakeet,
-        emptyLabel: cands.parakeet == null
-          ? (item.arbiter_status === "abstained" ? "局部锚点失配（弃权）" : "未启用 / 无读数")
-          : "未听到语音（空）",
+        text: isParakeetEffective(item) ? (cands.parakeet || "") : "",
+        emptyLabel: isArbiterAbstained(item)
+          ? "局部锚点失配（弃权）"
+          : (item.arbiter_status === "error"
+            ? "第二路复核异常"
+            : (isParakeetEffective(item) ? "未听到语音（空）" : "未启用 / 无读数")),
         peers: [cands.whisper, isNoOfficial ? "" : cands.official],
         agreeTag: analysis.poAgree ? "与官网一致" : (analysis.wpAgree ? "与 Whisper 一致" : ""),
       },
@@ -953,10 +991,13 @@
 
     for (const src of sources) {
       const hasText = Boolean(String(src.text || "").trim());
-      const isSelected = dec?.action === src.action;
-      const isRecommended = item.recommended_action === src.action;
+      const resolvedCard = resolveCandidateAction(item, src.key);
+      const clickAction = resolvedCard.action;
+      const isClickable = Boolean(clickAction);
+      const isSelected = Boolean(clickAction && dec?.action === clickAction);
+      const isRecommended = Boolean(clickAction && item.recommended_action === clickAction);
       const cardEl = document.createElement("div");
-      cardEl.className = `cand-card src-${src.key}${isSelected ? " selected" : ""}${!hasText ? " disabled" : ""}`;
+      cardEl.className = `cand-card src-${src.key}${isSelected ? " selected" : ""}${!isClickable ? " disabled" : ""}`;
 
       const badges = [];
       if (isSelected) badges.push(`<span class="mini-badge chosen">✓ 已采纳</span>`);
@@ -976,12 +1017,12 @@
         </div>
         <div class="cand-text">${bodyHtml}</div>
         <div class="cand-foot">
-          <span class="cand-cta">${isSelected ? "✓ 当前人审结果" : (hasText ? `点击采纳此版本` : "不可直接采纳（空文本）")}</span>
-          ${hasText ? `<kbd>${src.hotkey}</kbd>` : ""}
+          <span class="cand-cta">${isSelected ? "✓ 当前人审结果" : escapeHtml(resolvedCard.cta)}</span>
+          ${isClickable ? `<kbd>${src.hotkey}</kbd>` : ""}
         </div>
       `;
-      if (hasText) {
-        cardEl.addEventListener("click", () => submitDecision(id, src.action, null));
+      if (isClickable) {
+        cardEl.addEventListener("click", () => submitDecision(id, clickAction, null));
       }
       grid.appendChild(cardEl);
     }
@@ -1507,18 +1548,23 @@
         jumpToNextPending({ fromCurrent: true });
       } else if (item && ev.key === "1") {
         ev.preventDefault();
-        if (String(item.candidates?.whisper || "").trim()) {
-          submitDecision(item.item_id || item.card_id, "adopt_whisper", null);
+        const act = resolveCandidateAction(item, "whisper").action;
+        if (act) {
+          submitDecision(item.item_id || item.card_id, act, null);
         }
       } else if (item && ev.key === "2") {
         ev.preventDefault();
-        if (String(item.candidates?.parakeet || "").trim()) {
-          submitDecision(item.item_id || item.card_id, "adopt_parakeet", null);
+        const act = resolveCandidateAction(item, "parakeet").action;
+        if (act) {
+          submitDecision(item.item_id || item.card_id, act, null);
         }
       } else if (item && ev.key === "3") {
         ev.preventDefault();
-        if (String(item.candidates?.official || "").trim()) {
-          submitDecision(item.item_id || item.card_id, "adopt_official", null);
+        if (state.session?.fusion_mode !== "no_official") {
+          const act = resolveCandidateAction(item, "official").action;
+          if (act) {
+            submitDecision(item.item_id || item.card_id, act, null);
+          }
         }
       } else if (item && ev.key === "4") {
         ev.preventDefault();
