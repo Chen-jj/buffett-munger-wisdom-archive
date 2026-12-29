@@ -79,7 +79,10 @@ from transcription.domain.editorial import (
     separate_editorial_breaks,
 )
 from transcription.domain.fusion import ExcludedOfficialTokens, TranscriptFusionArtifact, spoken_equivalence_units
-from transcription.domain.phonemes import evaluate_proper_noun_phoneme_guardrail
+from transcription.domain.phonemes import (
+    evaluate_proper_noun_phoneme_guardrail,
+    normalized_span_phoneme_distance,
+)
 from transcription.infrastructure.parakeet_arbiter import reconstruct_word_tokens
 from webui.interfaces import ReviewWorkbenchConfig, build_review_service
 
@@ -299,9 +302,27 @@ def test_phoneme_guardrail_protects_acronyms_and_oov_proper_nouns_not_lowercase_
     assert g_gaap.eligible is True and g_gaap.action == "preserve_official"
 
     # OOV / near-homophone capitalized proper nouns default to official spelling (no human review spam!)
-    for off, asr in (("Fauci", "Faust"), ("Marmon", "Barman"), ("PacifiCorp", "Pacific"), ("Jaksich", "Jackson"), ("Marc", "Mark")):
+    for off, asr in (
+        ("Fauci", "Faust"),
+        ("Marmon", "Barman"),
+        ("PacifiCorp", "Pacific"),
+        ("Jaksich", "Jackson"),
+        ("Jaksich.", "Jaskier."),  # adjacent phoneme transposition (Damerau-Levenshtein)
+        ("Q,", "queue,"),          # single-letter initial / filing pronunciation
+        ("Marc", "Mark"),
+    ):
         res = evaluate_proper_noun_phoneme_guardrail(off, asr)
         assert res.eligible is True and res.action == "preserve_official"
+
+    # Multi-word proper-noun span distance handles single-letter initials cleanly
+    span_dist = normalized_span_phoneme_distance(("Ajit", "Jain,"), ("G.", "Jane"))
+    assert span_dist is not None and span_dist <= 0.65
+    span_dist_p = normalized_span_phoneme_distance(("Ajit", "Jain,"), ("A", "G", "Jane,"))
+    assert span_dist_p is not None and span_dist_p <= 0.65
+
+    # Wildly divergent proper noun must still escalate (safety valve preserved)
+    div = evaluate_proper_noun_phoneme_guardrail("Bookworm", "putting")
+    assert div.eligible is True and div.action == "escalate_review"
 
     # Lowercase common words MUST NEVER be protected!
     for off, asr in (("debt", "dead"), ("makes", "takes"), ("two", "to"), ("there", "their")):
@@ -488,6 +509,108 @@ def test_arbiter_on_bypasses_ctc_scoring_and_resolves_conflict_plus_retires_asid
     assert any(i.kind is IgnoredContentKind.EDITORIAL_ASIDE and "economist" in i.text for i in result.artifact.ignored_content)
     assert result.artifact.excluded_official == ()
     assert result.review_packet is not None and result.review_packet_path is not None
+
+
+@pytest.mark.parametrize(
+    ("asr_tokens", "parakeet_tokens", "official_text", "expect_review"),
+    [
+        # Parakeet-stream rescue on single-word OOV surname (Whisper wildly off, Parakeet near-homophone)
+        (
+            ("Thank", "you", "Mr.", "Dex.", "Now", "next"),
+            ("Thank", "you", "Mr.", "Jackson.", "Now", "next"),
+            "Thank you Mr. Jaksich. Now next",
+            False,
+        ),
+        # Multi-word unequal-length proper noun rescued via Parakeet core surname match (no middle-name veto)
+        (
+            ("book.", "John", "Calvert", "describes", "it."),
+            ("book.", "John", "Calverth", "describes", "it."),
+            "book. John Kenneth Galbraith describes it.",
+            False,
+        ),
+        # Multi-word proper noun with single-letter initial (G. Jane / A G Jane, -> Ajit Jain,)
+        (
+            ("next", "year.", "G.", "Jane", "also", "leads"),
+            ("next", "year.", "A", "G", "Jane,", "also", "leads"),
+            "next year. Ajit Jain, also leads",
+            False,
+        ),
+        # Safety valve preserved: wildly divergent proper-noun mismatch MUST still escalate to human review
+        (
+            ("about", "just", "putting", "in", "Omaha."),
+            ("completely", "unmatched", "anchors"),
+            "about just put in, Bookworm in Omaha.",
+            True,
+        ),
+    ],
+)
+def test_proper_noun_guardrail_uses_parakeet_stream_and_multiword_span_without_bypassing_divergent(
+    tmp_path: Path, asr_tokens, parakeet_tokens, official_text, expect_review
+):
+    store = _MemoryStore()
+    asset_id = AssetId("cnbc", "2020", "guardrail_multi")
+    ws = build_asset_workspace(asset_id, tmp_path)
+    audio_path = str(ws / "audio.wav")
+    aligned_path = str(ws / "aligned_asr.json")
+    chapters_path = str(ws / "chapters.json")
+    manifest_path = str(ws / "transcription_manifest.json")
+
+    store.files[audio_path] = b"RIFF0000WAVE"
+    audio_sha = store.sha256(audio_path)
+
+    aligned_words = tuple(
+        AlignedAsrWord(
+            f"aw{idx}", f"rw{idx}", "seg1", text,
+            idx * 300, idx * 300 + 250, 0.9, AlignmentTimingSource.ACOUSTIC_ALIGNMENT,
+        )
+        for idx, text in enumerate(asr_tokens, start=1)
+    )
+    aligned_artifact = AlignedAsrArtifact(
+        audio_sha256=audio_sha,
+        raw_asr_sha256="b" * 64,
+        audio_duration_ms=5_000,
+        provider=ProviderIdentity("whisperx", "test"),
+        config=ForcedAlignmentConfig("wav2vec2", "v1", "cpu", InterpolationPolicy("v1")),
+        words=aligned_words,
+        cache_key="aligned-key-g",
+    )
+    store.write_json(aligned_path, aligned_artifact.to_dict(), overwrite=True)
+    transcript = StructuredTranscriptDTO(
+        "en",
+        (TranscriptChapterDTO(1, "", (TranscriptParagraphDTO(official_text),)),),
+    )
+    store.write_json(chapters_path, transcript.to_dict(), overwrite=True)
+    manifest = AudioVadAsrCacheManifest(
+        asset_id=asset_id,
+        records={
+            "audio": CacheRecord(audio_path, store.size(audio_path), audio_sha, "audio-key"),
+            "aligned_asr": CacheRecord(aligned_path, store.size(aligned_path), store.sha256(aligned_path), "aligned-key-g"),
+        },
+    )
+    store.write_json(manifest_path, manifest.to_dict(), overwrite=True)
+
+    parakeet = _FakeParakeetArbiter(
+        window_reply=tuple(
+            ArbiterToken(tok, idx * 300, idx * 300 + 250)
+            for idx, tok in enumerate(parakeet_tokens, start=1)
+        )
+    )
+    service = TranscriptFusionService(
+        checksum=store,
+        artifacts=store,
+        events=TranscriptionWorkflowEventRecorder(asset_id.value),
+        official_aligner=_ForbidCtcScoringAligner(),
+        arbiter=parakeet,
+        arbiter_config=FusionArbiterConfig(enabled=True),
+        output_root=str(tmp_path),
+    )
+    result = service.execute(
+        ForcedAlignmentResult(aligned_path, manifest_path, aligned_artifact, cache_hit=False),
+        official=OfficialTranscriptInput(chapters_path, store.sha256(chapters_path), transcript),
+        official_alignment_config=OfficialAlignmentConfig("wav2vec2", "v1", "cpu"),
+    )
+    assert " ".join(w.text for w in result.words) == official_text
+    assert bool(result.review_packet and result.review_packet.items) is expect_review
 
 
 # --- 7. No-transcript diagnostics & subword token reconstruction ---

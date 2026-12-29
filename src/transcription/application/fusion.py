@@ -75,7 +75,12 @@ from transcription.domain.fusion import (
     spoken_equivalence_units,
 )
 from transcription.domain.fusion_acoustics import AcousticCandidateEvidence
-from transcription.domain.phonemes import evaluate_proper_noun_phoneme_guardrail
+from transcription.domain.phonemes import (
+    evaluate_proper_noun_phoneme_guardrail,
+    is_oov_in_dictionary,
+    is_proper_noun_candidate,
+    normalized_span_phoneme_distance,
+)
 from transcription.domain.sentences import SentenceBoundaryPolicy, is_sentence_terminal
 
 from .alignment import ForcedAlignmentResult
@@ -2301,69 +2306,159 @@ class TranscriptFusionService:
                 _append_whisper_original()
                 return
 
-        def _evaluate_guardrail() -> tuple[str, str]:
+        def _evaluate_guardrail_for_stream(
+            cand_surfaces: Sequence[str],
+            *,
+            first_sentence_initial: bool,
+            asr_sentence_initials: Sequence[bool] | None = None,
+        ) -> tuple[str, str]:
+            if not (tokens and cand_surfaces):
+                return "none", ""
+            off_surfaces = tuple(t.text for t in tokens)
+            is_flip, _ = is_high_risk_fact_flip(cand_surfaces, off_surfaces)
+            if is_flip:
+                return "none", ""
+
+            if len(tokens) == len(cand_surfaces):
+                word_decisions = []
+                unmatched_off: list[str] = []
+                unmatched_asr: list[str] = []
+                for k, (off_tok, asr_s) in enumerate(zip(tokens, cand_surfaces, strict=True)):
+                    if is_spoken_equivalent((off_tok.text,), (asr_s,)):
+                        continue
+                    sent_initial = (
+                        asr_sentence_initials[k]
+                        if (asr_sentence_initials is not None and k < len(asr_sentence_initials))
+                        else (k == 0 and first_sentence_initial)
+                    )
+                    dec = evaluate_proper_noun_phoneme_guardrail(
+                        off_tok.text, asr_s, sentence_initial=sent_initial
+                    )
+                    word_decisions.append(dec)
+                    unmatched_off.append(off_tok.text)
+                    unmatched_asr.append(asr_s)
+                if not word_decisions:
+                    return "none", ""
+                if any(d.action == "preserve_official" for d in word_decisions) and not any(
+                    d.action == "escalate_review" for d in word_decisions
+                ):
+                    first_pres = next(d for d in word_decisions if d.action == "preserve_official")
+                    return "preserve_official", first_pres.reason
+                if (
+                    len(unmatched_off) >= 2
+                    and all(d.eligible for d in word_decisions)
+                    and any(d.action == "preserve_official" for d in word_decisions)
+                ):
+                    span_dist = normalized_span_phoneme_distance(unmatched_off, unmatched_asr)
+                    if span_dist is not None and span_dist <= 0.65:
+                        return "preserve_official", "multi_word_proper_noun_span_adopt_official"
+                if any(d.action == "escalate_review" for d in word_decisions):
+                    first_esc = next(d for d in word_decisions if d.action == "escalate_review")
+                    return "escalate_review", first_esc.reason
+                return "none", ""
+
+            if len(tokens) == 1 and len(cand_surfaces) <= 3:
+                dec = evaluate_proper_noun_phoneme_guardrail(
+                    tokens[0].text, "".join(cand_surfaces), sentence_initial=first_sentence_initial
+                )
+                if dec.action == "preserve_official":
+                    return dec.action, dec.reason
+                if is_proper_noun_candidate(tokens[0].text, sentence_initial=first_sentence_initial):
+                    span_dist = normalized_span_phoneme_distance((tokens[0].text,), cand_surfaces)
+                    limit = 0.65 if is_oov_in_dictionary(tokens[0].text) else 0.35
+                    if span_dist is not None and span_dist <= limit:
+                        return "preserve_official", "multi_token_asr_proper_noun_span_adopt_official"
+                if dec.action != "none":
+                    return dec.action, dec.reason
+                return "none", ""
+
+            # Multi-word unequal-length conflict containing proper noun(s) (e.g. "Kenneth Galbraith"
+            # vs "Calverth", "Ajit Jain," vs "A G Jane,", or "the Occidental" vs "accidental").
+            cand_unit_set = set(spoken_equivalence_units(cand_surfaces))
+            off_unit_set = set(spoken_equivalence_units(off_surfaces))
+            unmatched_off_pairs = [
+                (k_off, off_tok)
+                for k_off, off_tok in enumerate(tokens)
+                if not (
+                    (tok_units := spoken_equivalence_units((off_tok.text,)))
+                    and all(u in cand_unit_set for u in tok_units)
+                )
+            ]
+            unmatched_asr = [
+                s for s in cand_surfaces
+                if not any(u in off_unit_set for u in spoken_equivalence_units((s,)))
+            ] or list(cand_surfaces)
+            if not unmatched_off_pairs:
+                return "none", ""
+
+            per_off_best: list[tuple[bool, str, str]] = []
+            for k_off, off_tok in unmatched_off_pairs:
+                sent_initial = k_off == 0 and first_sentence_initial
+                eligible = False
+                best_action = "none"
+                best_reason = ""
+                for asr_cand in unmatched_asr:
+                    dec = evaluate_proper_noun_phoneme_guardrail(
+                        off_tok.text, asr_cand, sentence_initial=sent_initial
+                    )
+                    if dec.eligible:
+                        eligible = True
+                    if dec.action == "preserve_official":
+                        best_action = "preserve_official"
+                        best_reason = dec.reason
+                        break
+                    if dec.action == "escalate_review" and best_action == "none":
+                        best_action = "escalate_review"
+                        best_reason = dec.reason
+                per_off_best.append((eligible, best_action, best_reason))
+
+            if all(elig for elig, _, _ in per_off_best) and len(unmatched_off_pairs) <= 3:
+                span_dist = normalized_span_phoneme_distance(
+                    tuple(tok.text for _, tok in unmatched_off_pairs),
+                    unmatched_asr,
+                )
+                if span_dist is not None and span_dist <= 0.65:
+                    return "preserve_official", "multi_word_proper_noun_span_adopt_official"
+                if (
+                    abs(len(unmatched_off_pairs) - len(unmatched_asr)) <= 1
+                    and any(act == "preserve_official" for _, act, _ in per_off_best)
+                ):
+                    reason = next(r for _, act, r in per_off_best if act == "preserve_official")
+                    return "preserve_official", f"multi_word_proper_noun_core_match:{reason}"
+
+            if any(act == "escalate_review" for _, act, _ in per_off_best):
+                reason = next(r for _, act, r in per_off_best if act == "escalate_review")
+                return "escalate_review", reason
+            if any(act == "preserve_official" for _, act, _ in per_off_best):
+                reason = next(r for _, act, r in per_off_best if act == "preserve_official")
+                return "preserve_official", reason
+            return "none", ""
+
+        def _evaluate_guardrail(extra_p_surfaces: Sequence[str] = ()) -> tuple[str, str]:
             if not (original and tokens):
                 return "none", ""
             asr_surfaces = tuple(w.text for w in original)
-            off_surfaces = tuple(t.text for t in tokens)
-            is_flip, _ = is_high_risk_fact_flip(asr_surfaces, off_surfaces)
-            if is_flip:
-                return "none", ""
-            action = "none"
-            reason = ""
-            if len(tokens) == len(original):
-                for k, (off_tok, asr_w) in enumerate(zip(tokens, original, strict=True)):
-                    if is_spoken_equivalent((off_tok.text,), (asr_w.text,)):
-                        continue
-                    sent_initial = (
-                        (asr_indices[k] == 0)
-                        or asr[asr_indices[k] - 1].text.endswith((".", "?", "!"))
-                    )
-                    decision = evaluate_proper_noun_phoneme_guardrail(
-                        off_tok.text, asr_w.text, sentence_initial=sent_initial
-                    )
-                    if decision.action == "escalate_review":
-                        return "escalate_review", decision.reason
-                    if decision.action == "preserve_official" and action == "none":
-                        action = "preserve_official"
-                        reason = decision.reason
-            elif len(tokens) == 1 and len(original) <= 3:
-                sent_initial = (
-                    (asr_indices[0] == 0)
-                    or asr[asr_indices[0] - 1].text.endswith((".", "?", "!"))
+            first_si = (asr_indices[0] == 0) or asr[asr_indices[0] - 1].text.endswith((".", "?", "!"))
+            asr_sis = tuple(
+                (asr_indices[k] == 0) or asr[asr_indices[k] - 1].text.endswith((".", "?", "!"))
+                for k in range(len(original))
+            )
+            w_action, w_reason = _evaluate_guardrail_for_stream(
+                asr_surfaces, first_sentence_initial=first_si, asr_sentence_initials=asr_sis
+            )
+            if w_action == "preserve_official":
+                return w_action, w_reason
+            if extra_p_surfaces:
+                p_action, p_reason = _evaluate_guardrail_for_stream(
+                    extra_p_surfaces, first_sentence_initial=first_si, asr_sentence_initials=None
                 )
-                decision = evaluate_proper_noun_phoneme_guardrail(
-                    tokens[0].text, "".join(w.text for w in original), sentence_initial=sent_initial
-                )
-                if decision.action != "none":
-                    return decision.action, decision.reason
-            else:
-                # Multi-word unequal-length conflict containing proper noun(s) (e.g. "and John Kenneth Galbraith"
-                # vs "John Calvert", or "the Occidental" vs "accidental"): never silently discard an OOV /
-                # near-homophone proper noun just because function words or middle names changed token count.
-                asr_unit_set = set(spoken_equivalence_units(asr_surfaces))
-                unmatched_asr = [
-                    w.text for w in original
-                    if not any(u in set(spoken_equivalence_units(off_surfaces)) for u in spoken_equivalence_units((w.text,)))
-                ] or list(asr_surfaces)
-                for k_off, off_tok in enumerate(tokens):
-                    tok_units = spoken_equivalence_units((off_tok.text,))
-                    if tok_units and all(u in asr_unit_set for u in tok_units):
-                        continue
-                    sent_initial = (
-                        k_off == 0
-                        and (asr_indices[0] == 0 or asr[asr_indices[0] - 1].text.endswith((".", "?", "!")))
-                    )
-                    for asr_cand in unmatched_asr:
-                        decision = evaluate_proper_noun_phoneme_guardrail(
-                            off_tok.text, asr_cand, sentence_initial=sent_initial
-                        )
-                        if decision.action == "escalate_review":
-                            return "escalate_review", decision.reason
-                        if decision.action == "preserve_official" and action == "none":
-                            action = "preserve_official"
-                            reason = decision.reason
-            return action, reason
+                if p_action == "preserve_official":
+                    return p_action, f"parakeet_stream:{p_reason}"
+                if w_action == "escalate_review":
+                    return w_action, w_reason
+                if p_action == "escalate_review":
+                    return p_action, f"parakeet_stream:{p_reason}"
+            return w_action, w_reason
 
         # Query local Parakeet-TDT arbiter with word-anchor extraction
         status, p_text, p_toks, ext_reason = _query_arbiter()
@@ -2501,7 +2596,7 @@ class TranscriptFusionService:
                 return
 
             # Evaluate normalized phoneme proper-noun / acronym guardrail (NEVER protects lowercase words or F2 fact flips!)
-            guardrail_action, guardrail_reason = _evaluate_guardrail()
+            guardrail_action, guardrail_reason = _evaluate_guardrail(p_surfaces)
 
             if p_eq_asr:
                 # Dual ASR (Whisper + Parakeet) agrees against Official!

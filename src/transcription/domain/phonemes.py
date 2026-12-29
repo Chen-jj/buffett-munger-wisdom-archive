@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 import re
@@ -255,25 +256,79 @@ def word_phoneme_variants(surface: str, *, include_letter_by_letter: bool = Fals
             spelled.extend(_LETTER_PHONEMES.get(ch, ()))
         if spelled:
             variants.append(tuple(spelled))
+    # Single-letter initials / filings (e.g. "G.", "J.", "Q,") carry English letter pronunciation.
+    if len(alpha) == 1 and (alpha.isupper() or surface.rstrip().endswith(".")):
+        letter_ph = _LETTER_PHONEMES.get(key)
+        if letter_ph:
+            variants.append(letter_ph)
     return tuple(dict.fromkeys(variants))
 
 
 def phoneme_edit_distance(left: tuple[str, ...], right: tuple[str, ...]) -> int:
-    """Standard Levenshtein edit distance on phoneme sequences."""
+    """Optimal string alignment (Damerau-Levenshtein) edit distance on phoneme sequences."""
     if left == right:
         return 0
     if not left:
         return len(right)
     if not right:
         return len(left)
-    prev = list(range(len(right) + 1))
-    for i, ltok in enumerate(left, 1):
-        curr = [i]
-        for j, rtok in enumerate(right, 1):
-            cost = 0 if ltok == rtok else 1
-            curr.append(min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost))
-        prev = curr
-    return prev[-1]
+    m, n = len(left), len(right)
+    dp = [[0] * (n + 1) for _ in range(m + 1)]
+    for i in range(m + 1):
+        dp[i][0] = i
+    for j in range(n + 1):
+        dp[0][j] = j
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            cost = 0 if left[i - 1] == right[j - 1] else 1
+            best = min(dp[i - 1][j] + 1, dp[i][j - 1] + 1, dp[i - 1][j - 1] + cost)
+            if (
+                i > 1
+                and j > 1
+                and left[i - 1] == right[j - 2]
+                and left[i - 2] == right[j - 1]
+            ):
+                best = min(best, dp[i - 2][j - 2] + 1)
+            dp[i][j] = best
+    return dp[m][n]
+
+
+def normalized_span_phoneme_distance(
+    official_surfaces: Sequence[str],
+    asr_surfaces: Sequence[str],
+) -> float | None:
+    """Return min length-normalized Damerau-Levenshtein distance across concatenated token phonemes."""
+    def _concat_variants(surfaces: Sequence[str]) -> list[tuple[str, ...]]:
+        per_tok = [
+            word_phoneme_variants(s, include_letter_by_letter=is_all_caps_acronym(s))
+            for s in surfaces
+        ]
+        per_tok = [v for v in per_tok if v]
+        if not per_tok:
+            return []
+        acc: list[tuple[str, ...]] = [()]
+        for vs in per_tok:
+            nxt: list[tuple[str, ...]] = []
+            for prefix in acc[:8]:
+                for v in vs[:2]:
+                    nxt.append(prefix + v)
+            acc = nxt
+        return acc
+
+    off_vs = _concat_variants(official_surfaces)
+    asr_vs = _concat_variants(asr_surfaces)
+    if not off_vs or not asr_vs:
+        return None
+    best = float("inf")
+    for a in off_vs:
+        for b in asr_vs:
+            denom = max(len(a), len(b))
+            if denom == 0:
+                continue
+            dist = phoneme_edit_distance(a, b) / denom
+            if dist < best:
+                best = dist
+    return None if best == float("inf") else round(best, 4)
 
 
 def normalized_phoneme_distance(
