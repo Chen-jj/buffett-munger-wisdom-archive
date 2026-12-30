@@ -7,7 +7,7 @@ import json
 from .glossary import TranslationGlossary
 
 
-PROMPT_VERSION = "translation.contextual-chunks.zh-hans.v6"
+PROMPT_VERSION = "translation.contextual-chunks.zh-hans.v7"
 GLOSSARY_PLACEHOLDER = "{{GLOSSARY_JSON}}"
 
 

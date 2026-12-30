@@ -61,19 +61,19 @@ def test_changed_provider_identity_invalidates_reuse_without_overwrite(tmp_path)
     assert len(provider.calls)==1 and snapshot(workspace)==before
 
 
-def test_published_v5_manifest_conflicts_with_v6_without_overwrite(tmp_path, monkeypatch):
+def test_published_v6_manifest_conflicts_with_v7_without_overwrite(tmp_path, monkeypatch):
     handler, command, provider, workspace = prepared(tmp_path)
     command = replace(command, overwrite=False)
-    v5 = "translation.contextual-chunks.zh-hans.v5"
+    v6 = "translation.contextual-chunks.zh-hans.v6"
     with monkeypatch.context() as legacy:
-        legacy.setattr(translation_local, "PROMPT_VERSION", v5)
-        legacy.setattr(translation_workflow, "PROMPT_VERSION", v5)
+        legacy.setattr(translation_local, "PROMPT_VERSION", v6)
+        legacy.setattr(translation_workflow, "PROMPT_VERSION", v6)
         assert handler.handle(command).status == "succeeded"
         manifest = json.loads((workspace / "translation_manifest.json").read_bytes())
-        assert manifest["identity"]["prompt_version"] == v5
+        assert manifest["identity"]["prompt_version"] == v6
         assert handler.verify(command).status == "reused"
 
-    assert handler.workflow.prompts.load().version == "translation.contextual-chunks.zh-hans.v6"
+    assert handler.workflow.prompts.load().version == "translation.contextual-chunks.zh-hans.v7"
     before = snapshot(workspace)
     for run in (handler.verify, handler.handle):
         assert run(command).error_category == "artifact_conflict"

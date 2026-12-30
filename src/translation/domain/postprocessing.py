@@ -41,6 +41,11 @@ _HESITATION_LEADS = frozenset({"so", "and", "well", "now", "uh", "um", "yeah"})
 _SHORT_LEADS = frozenset({"yeah.", "well", "and", "so"})
 _OFFICIAL_SOURCES = frozenset({SpeakerLabelSource.EXPLICIT, SpeakerLabelSource.INHERITED})
 _BOUNDARY_TRIGGERS = frozenset({"T1", "T2", "T3", "T4"})
+_NEGATION_STYLE_RULE = (
+    "Prefer a natural affirmative or a single negation when equivalent. "
+    "Use at most two nested negations for one proposition. "
+    "Preserve distinctions between lack of obligation, prohibition, partial denial, and certainty."
+)
 
 
 @dataclass(frozen=True)
@@ -525,6 +530,7 @@ def judge_prompt(permissions):
         "Do not flag these as defects. Any guidance or transition edit must preserve v6 spoken style, full-width Chinese "
         "punctuation, half-width digits and English, cross-cue quote pairing, standard Chinese names where applicable, "
         "and original currencies and imperial units without conversion.",
+        _NEGATION_STYLE_RULE,
     ]
     if PERMISSION_REVISE_TEXT in permissions:
         prompt.append(
@@ -682,6 +688,7 @@ def refiner_prompt(mode, allow_omit=False):
         "Preserve the meaning and source-to-Chinese correspondence of each screen. Keep quantities with their units, "
         "denominators and comparisons, and preserve negation, uncertainty and qualifications. Avoid moving facts "
         "across screens or repeating them. An untimed editorial annotation is not spoken text.",
+        _NEGATION_STYLE_RULE,
         *V6_SUBTITLE_STYLE_RULES,
     ]
     if mode == PERMISSION_REVISE_TEXT:
